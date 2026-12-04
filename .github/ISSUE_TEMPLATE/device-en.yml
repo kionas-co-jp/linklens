@@ -1,0 +1,76 @@
+name: Device data not shown correctly
+description: LLDP neighbors or ports not shown correctly (English)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public.** To hide host names or IP addresses, replace each value consistently, with the same replacement
+        wherever it appears (e.g. `tokyo-core01` → `sw-a`). Do not change the OIDs, the types (`STRING:`, ...) or the number of bytes in a `Hex-STRING:` value.
+  - type: input
+    id: zabbix
+    attributes:
+      label: Zabbix version and installation
+      description: If the device is monitored through a proxy, include the proxy version as well. Also mention any MIBs you added.
+      placeholder: e.g. 7.0.21, RHEL 9 packages, no MIBs added
+    validations:
+      required: true
+  - type: input
+    id: linklens
+    attributes:
+      label: LinkLens version
+      description: Shown in Data collection > Templates (template) and Administration > General > Modules (module).
+      placeholder: e.g. template 7.0-10, module 1.2.0
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Vendor, model, firmware version and SNMP version
+      placeholder: e.g. Cisco Catalyst 9300, IOS XE 17.9.4, SNMPv2c
+    validations:
+      required: true
+  - type: textarea
+    id: macros
+    attributes:
+      label: "{$LINKLENS.*} macros set on the host"
+      description: Write "None" if there are none.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Symptom
+      description: Which device and port, what should be shown, and what is shown instead. You can paste screenshots here.
+    validations:
+      required: true
+  - type: textarea
+    id: walk
+    attributes:
+      label: SNMP values of the device
+      description: |
+        Run the commands below on the Zabbix server (or on the proxy, if the device is monitored through one) and attach the resulting
+        `linklens-walk.txt` here. If the neighbor device is also monitored by Zabbix, run the commands for it too and attach that file
+        as well (optional).
+
+        ```bash
+        TARGET=192.0.2.10               # IP address of the device
+        SNMP="-v2c -c public"           # SNMPv3 example: SNMP="-v3 -l authPriv -u zabbix -a SHA -A <authpass> -x AES -X <privpass>"
+        for oid in 1.3.6.1.2.1.1 1.3.6.1.2.1.2.2 1.3.6.1.2.1.31.1.1 \
+                   1.0.8802.1.1.2.1 1.3.111.2.802.1.1.13.1 1.3.6.1.4.1.9.9.23.1.2.1 \
+                   1.3.6.1.2.1.17.1.4 1.3.6.1.2.1.17.7.1.4.3 1.3.6.1.2.1.17.7.1.4.5; do
+          echo "# $oid"
+          snmpwalk $SNMP -m "" -On -Oe "$TARGET" "$oid"
+        done > linklens-walk.txt 2>&1
+        ```
+    validations:
+      required: true
+  - type: checkboxes
+    id: public
+    attributes:
+      label: Public disclosure
+      options:
+        - label: The contents of this issue and the attached files may be made public
+          required: true

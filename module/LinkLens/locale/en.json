@@ -1,0 +1,17 @@
+{
+	"lang": "en",
+	"name": "English",
+	"messages": {},
+	"one": {
+		"wrote {n} rows to {file}": "wrote {n} row to {file}",
+		"{n} LLDP connections": "{n} LLDP connection",
+		"{n} changes": "{n} change",
+		"{n} devices": "{n} device",
+		"{n} neighbors not in Zabbix": "{n} neighbor not in Zabbix",
+		"{n} physical ports have no usage records (template 7.0-7 or later; the items appear at the next port discovery).": "{n} physical port has no usage records (template 7.0-7 or later; the items appear at the next port discovery).",
+		"{n} ports": "{n} port",
+		"{n} problems": "{n} problem",
+		"{n} rows": "{n} row",
+		"{n} unused ports of {total} (link not up {down}, low traffic {idle}) for {days} days or more": "{n} unused port of {total} (link not up {down}, low traffic {idle}) for {days} days or more"
+	}
+}

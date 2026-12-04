@@ -1,0 +1,676 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Kionas Inc.
+# LinkLens for Zabbix: installs the frontend module (docs/guide.md / docs/guide.en.md: "インストール" / "Installation").
+#
+#   sudo ./install.sh                 finds the Zabbix frontend: installed from packages / source, or the official
+#                                     Docker image (zabbix/zabbix-web-*) of a running container
+#   sudo ./install.sh --help          options
+#
+# Zabbix from packages / source: copies module/LinkLens into <frontend>/modules/, creates the layout directory
+# (/var/lib/zabbix-linklens, config.layout_dir) for the web server user, sets the SELinux label.
+# Docker: copies the module to the host (/opt/linklens/), creates the layout directory for the user of the image,
+# writes docker-compose.override.yml next to the compose file of the container (a file of the user is never changed,
+# one written by this script gets new mounts appended) and recreates the web container, if the compose file still gives
+# the configuration it runs with. An update keeps the layouts, the layout directory setting and the mounts.
+# With ZABBIX_URL and ZABBIX_TOKEN (Super admin) in the environment, the module is also registered and enabled.
+set -eu
+
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+DEFAULT_LAYOUT_DIR=/var/lib/zabbix-linklens
+DEFAULT_HOST_DIR=/opt/linklens
+SELINUX_TYPE=httpd_sys_rw_content_t
+
+MODE=auto FRONTEND='' CONTAINER='' LAYOUT_DIR='' HOST_DIR='' WEB_USER='' YES=0 DRY=0 INSECURE=0
+# the previous version of a module is copied to a directory made by mktemp (BACKUP_TEMPLATE): /var/tmp is writable by
+# every user, and a name another user could know before (a symbolic link put there) must not be written to as root
+BACKUP_TEMPLATE=/var/tmp/linklens-backup-$(date +%Y%m%d-%H%M%S)-XXXXXX
+BACKUP_DIR=''
+STAGING='' REPLACING='' RETIRED=''
+PENDING=0  # Docker: 1 while the web container still has to be recreated with the mounts (by the user)
+MARKER='# LinkLens (written by install.sh)'
+
+JA=0
+case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ja*) JA=1 ;; esac
+
+m() { if [ "$JA" = 1 ]; then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi; }
+info() { printf '==> '; m "$@"; }
+note() { printf '    '; m "$@"; }
+warn() { printf 'WARNING: ' >&2; m "$@" >&2; }
+die() { printf 'ERROR: ' >&2; m "$@" >&2; exit 1; }
+run() { if [ "$DRY" = 1 ]; then echo "    + $*"; else "$@"; fi; }
+confirm() {
+    [ "$YES" = 1 ] || [ "$DRY" = 1 ] && return 0
+    [ -t 0 ] || die "確認が必要です。-y を付けて実行してください: $1" "confirmation needed, run with -y: $2"
+    printf '%s [y/N] ' "$(m "$1" "$2")"
+    read -r answer
+    case "$answer" in y | Y | yes | YES) return 0 ;; esac
+    return 1
+}
+
+usage() {
+    if [ "$JA" = 1 ]; then cat <<'EOF'
+使い方: sudo ./install.sh [オプション]
+
+Zabbixのフロントエンドを探して、LinkLensのモジュールをインストール(更新)します。
+  パッケージ・ソースのZabbix: <フロントエンド>/modules/ にコピーし、レイアウトの保存先を作ります。
+  Docker公式イメージ: モジュールをホストに置き、docker-compose.override.yml でWebコンテナにマウントします。
+
+  --frontend DIR      パッケージ・ソースのZabbix: zabbix.php があるディレクトリ(自動で見つからないとき)
+  --docker            Dockerのコンテナにインストールする(パッケージ版も見つかったとき)
+  --container NAME    Webコンテナの名前(Webコンテナが複数あるとき。--docker も兼ねます)
+  --layout-dir DIR    レイアウトの保存先(新規の既定: /var/lib/zabbix-linklens。更新では今の設定のまま)
+  --host-dir DIR      Docker: モジュールを置くホストのディレクトリ(既定: /opt/linklens)
+  --web-user U[:G]    Webサーバーの実行ユーザー(パッケージ版: ユーザー名、Docker: uid:gid。自動で見つからないとき)
+  --insecure          モジュール登録のAPI呼び出しで、TLS証明書を検証しない(自己署名証明書)
+  -y, --yes           確認なしで進める
+  -n, --dry-run       実行する内容を表示するだけ
+  -h, --help          このヘルプ
+
+環境変数 ZABBIX_URL と ZABBIX_TOKEN(Super adminのAPIトークン)があれば、モジュールの登録と有効化もします。
+ない場合は、管理 > 一般設定 > モジュール の「ディレクトリスキャン」で登録し、有効にしてください。
+EOF
+    else cat <<'EOF'
+Usage: sudo ./install.sh [options]
+
+Finds the Zabbix frontend and installs (or updates) the LinkLens module.
+  Zabbix from packages / source: copied into <frontend>/modules/, with a directory for the map layouts.
+  Official Docker images: kept on the host, mounted into the web container by docker-compose.override.yml.
+
+  --frontend DIR      Zabbix from packages / source: the directory of zabbix.php (when it is not found)
+  --docker            install into the Docker container (when a package installation is found too)
+  --container NAME    the web container (when there are several; implies --docker)
+  --layout-dir DIR    layout directory (new installation: /var/lib/zabbix-linklens; an update keeps the setting)
+  --host-dir DIR      Docker: host directory of the module (default: /opt/linklens)
+  --web-user U[:G]    web server user (packages: user name, Docker: uid:gid; when it is not found)
+  --insecure          do not verify the TLS certificate in the API calls of the module registration
+  -y, --yes           do not ask
+  -n, --dry-run       only show what would be done
+  -h, --help          this help
+
+With ZABBIX_URL and ZABBIX_TOKEN (API token of a Super admin) in the environment, the module is also registered and
+enabled; otherwise use Administration > General > Modules > Scan directory, and enable it.
+EOF
+    fi
+}
+
+need_arg() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 に値を指定してください" "$1 needs a value"; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --frontend) need_arg "$@"; FRONTEND=$2; MODE=package; shift ;;
+        --docker) MODE=docker ;;
+        --container) need_arg "$@"; CONTAINER=$2; MODE=docker; shift ;;
+        --layout-dir) need_arg "$@"; LAYOUT_DIR=$2; shift ;;
+        --host-dir) need_arg "$@"; HOST_DIR=$2; shift ;;
+        --web-user) need_arg "$@"; WEB_USER=$2; shift ;;
+        --insecure) INSECURE=1 ;;
+        -y | --yes) YES=1 ;;
+        -n | --dry-run) DRY=1 ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; die "不明なオプション: $1" "unknown option: $1" ;;
+    esac
+    shift
+done
+
+check_path() {  # absolute, and safe to write into manifest.json / YAML / sed
+    case "$1" in
+        /*) ;;
+        *) die "絶対パスを指定してください: $1" "not an absolute path: $1" ;;
+    esac
+    case "$1" in
+        *[\"\\\|:,\&\ ]*) die "使えない文字(空白 \" \\ | : , &)を含むパスです: $1" "path with a character not supported (space \" \\ | : , &): $1" ;;
+    esac
+}
+[ -z "$LAYOUT_DIR" ] || check_path "$LAYOUT_DIR"
+[ -z "$HOST_DIR" ] || check_path "$HOST_DIR"
+
+# the module directories of this package: LinkLens, and LinkLensMapWidget in LinkLens Pro
+[ -f "$HERE/module/LinkLens/manifest.json" ] ||
+    die "$HERE/module/LinkLens がありません。展開したパッケージの中で実行してください" "$HERE/module/LinkLens not found: run this script in the extracted package"
+SOURCES='LinkLens'
+[ -f "$HERE/module/LinkLensMapWidget/manifest.json" ] && SOURCES='LinkLens LinkLensMapWidget'
+manifest_value() { sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1" | head -n 1; }
+VERSION=$(manifest_value "$HERE/module/LinkLens/manifest.json" version)
+
+cleanup() {  # on a failure while replacing a module: the previous version is put back (or how to do it is shown)
+    status=$? restored=''
+    dest=${REPLACING%%|*}
+    if [ "$status" != 0 ] && [ -n "$RETIRED" ] && [ -d "$RETIRED" ] && [ ! -e "$dest" ]; then
+        if [ -d "$STAGING/data" ] && [ ! -e "$RETIRED/data" ]; then mv "$STAGING/data" "$RETIRED/data" || true; fi
+        mv "$RETIRED" "$dest" && restored=1
+    fi
+    [ -z "$STAGING" ] || rm -rf "$STAGING"
+    if [ "$status" != 0 ] && [ -n "$REPLACING" ]; then
+        if [ -n "$restored" ]; then
+            warn "モジュールの入れ替えに失敗したため、以前の版に戻しました: $dest" "replacing the module failed: the previous version is back in $dest"
+        else
+            warn "モジュールの入れ替えの途中で失敗しました。以前の版に戻すには: rm -rf $dest && cp -Rp ${REPLACING#*|} $dest" \
+                 "failed while replacing the module; to go back to the previous version: rm -rf $dest && cp -Rp ${REPLACING#*|} $dest"
+        fi
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# ---------------------------------------------------------------- common steps
+
+# install_module NAME DEST LAYOUT_DIR LAYOUT_DEFAULT [inplace]: module/NAME -> DEST. config.layout_dir: LAYOUT_DIR if
+# given, else that of the existing module, else LAYOUT_DEFAULT. Sets LAYOUT_SETTING.
+# An existing DEST is first copied to the backup directory (a copy: the module stays as it is if anything fails), then
+# replaced by renames in its own directory, keeping its data/ (layouts saved in the module). "inplace" (Docker: DEST is
+# mounted into the container, and data/ is the mount point of the layouts there) replaces everything but data/ in DEST.
+install_module() {
+    name=$1 dest=$2 explicit=$3 default=$4 inplace=${5:-} parent=$(dirname "$2")
+    [ ! -L "$dest" ] || die "$dest はシンボリックリンクです(リンク先: $(readlink "$dest"))。リンクを消すか、リンク先を更新してください" \
+                            "$dest is a symbolic link (to $(readlink "$dest")): remove the link, or update its target yourself"
+    old=''
+    [ -f "$dest/manifest.json" ] && old=$(manifest_value "$dest/manifest.json" layout_dir)
+    if [ -n "$explicit" ]; then LAYOUT_SETTING=$explicit
+    elif [ -d "$dest" ]; then LAYOUT_SETTING=$old
+    else LAYOUT_SETTING=$default
+    fi
+    case "$LAYOUT_SETTING" in  # the update keeps only data/ of the module directory
+        "$dest/data" | "$dest/data/") ;;
+        "$dest"/*) die "レイアウトの保存先 $LAYOUT_SETTING がモジュールのディレクトリの中にあるため、更新すると消えます。先に外へ移し、--layout-dir で指定してください" \
+                       "the layout directory $LAYOUT_SETTING is inside the module directory and would be lost by the update: move it out first and give it with --layout-dir" ;;
+    esac
+    if [ "$name" = LinkLens ] && [ -d "$dest" ] && [ "$LAYOUT_SETTING" != "$old" ]; then
+        from=${old:-$dest/data}
+        if ls "$from"/layout_* >/dev/null 2>&1; then
+            warn "保存済みのレイアウトは $from にあります。新しい保存先 $LAYOUT_SETTING に移してください(所有者とSELinuxのラベルも)" \
+                 "saved layouts are in $from: move them to the new layout directory $LAYOUT_SETTING (with owner and SELinux label)"
+        fi
+    fi
+    if [ "$DRY" = 1 ]; then
+        [ -d "$dest" ] && echo "    + cp -Rp $dest $BACKUP_TEMPLATE/$name"
+        echo "    + cp -R $HERE/module/$name $dest (data/ stays)"
+        [ "$name" = LinkLens ] && echo "    + manifest.json config.layout_dir = \"$LAYOUT_SETTING\""
+        return 0
+    fi
+    mkdir -p "$parent"
+    STAGING=$parent/.$name.new.$$  # same file system: the module is replaced by one rename
+    rm -rf "$STAGING"
+    cp -R "$HERE/module/$name" "$STAGING"
+    # data/ of the package holds only .htaccess; a checkout used by a frontend may hold its layouts too
+    [ ! -d "$STAGING/data" ] || find "$STAGING/data" -mindepth 1 ! -name .htaccess -exec rm -rf {} +
+    if [ "$name" = LinkLens ]; then
+        sed "s|\"layout_dir\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"layout_dir\": \"$LAYOUT_SETTING\"|" \
+            "$STAGING/manifest.json" >"$STAGING/manifest.json.tmp"
+        mv "$STAGING/manifest.json.tmp" "$STAGING/manifest.json"
+        [ "$(manifest_value "$STAGING/manifest.json" layout_dir)" = "$LAYOUT_SETTING" ] ||
+            die "manifest.json の layout_dir を設定できませんでした" "could not set layout_dir in manifest.json"
+    fi
+    chmod -R u=rwX,go=rX "$STAGING"
+    if [ ! -d "$dest" ]; then
+        mv "$STAGING" "$dest"
+        STAGING=''
+        return 0
+    fi
+    [ -n "$BACKUP_DIR" ] || BACKUP_DIR=$(mktemp -d "$BACKUP_TEMPLATE")  # one for the modules of this run, mode 700
+    cp -Rp "$dest" "$BACKUP_DIR/$name"
+    note "以前の版: $BACKUP_DIR/$name" "previous version: $BACKUP_DIR/$name"
+    REPLACING="$dest|$BACKUP_DIR/$name"
+    if [ "$inplace" = inplace ]; then
+        rm -rf "$STAGING/data"
+        find "$dest" -mindepth 1 -maxdepth 1 ! -name data -exec rm -rf {} +
+        for f in "$STAGING"/* "$STAGING"/.[!.]*; do
+            [ -e "$f" ] && mv "$f" "$dest/"
+        done
+        rm -rf "$STAGING"
+    else
+        RETIRED=$parent/.$name.old.$$
+        mv "$dest" "$RETIRED"
+        if [ -d "$RETIRED/data" ]; then
+            rm -rf "$STAGING/data"
+            mv "$RETIRED/data" "$STAGING/data"
+        fi
+        mv "$STAGING" "$dest"
+        STAGING=''
+        rm -rf "$RETIRED"
+    fi
+    STAGING='' REPLACING='' RETIRED=''
+}
+
+# check_new_layout_dir DIR: a directory that becomes the layout directory is given to the web server user
+# (prepare_layout_dir). One that exists must be empty or hold layouts only: not a directory in use for something else,
+# given by mistake (/var/lib/zabbix, /var/www), which would then be closed to its users.
+check_new_layout_dir() {
+    [ -d "$1" ] || return 0
+    other=$(find "$1" -mindepth 1 -maxdepth 1 ! -name 'layout_*' ! -name .lock ! -name .htaccess ! -name '.tmp_*' | head -n 3)
+    [ -z "$other" ] || die "$1 にはレイアウト以外のファイルがあります。レイアウトの保存先には、空のディレクトリか新しいディレクトリを指定してください(所有者とアクセス権を変更するため):
+$other" "$1 holds other files than layouts: give an empty or a new directory as the layout directory (its owner and permissions are changed):
+$other"
+}
+
+# prepare_layout_dir DIR OWNER(user:group or uid:gid): writable by the web server only
+prepare_layout_dir() {
+    run mkdir -p "$1"
+    run chown "$2" "$1"
+    run chmod 770 "$1"
+}
+
+selinux_on() { command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" != Disabled ]; }
+
+selinux_label() {  # DIR: the web server may write it (persistent with semanage)
+    if command -v semanage >/dev/null 2>&1; then
+        run semanage fcontext -a -t "$SELINUX_TYPE" "$1(/.*)?" 2>/dev/null ||
+            run semanage fcontext -m -t "$SELINUX_TYPE" "$1(/.*)?"
+        run restorecon -R "$1"
+    else
+        run chcon -R -t "$SELINUX_TYPE" "$1"
+        warn "semanage がないため、chcon でラベルを付けました(restorecon で戻ります)。policycoreutils-python-utils を入れて再実行すると固定されます" \
+             "semanage not found: labelled with chcon, which restorecon undoes; install policycoreutils-python-utils and run again"
+    fi
+}
+
+# register_modules ID=RELATIVE_PATH...: by the API when ZABBIX_URL / ZABBIX_TOKEN are set
+register_modules() {
+    if [ -z "${ZABBIX_URL:-}" ] || [ -z "${ZABBIX_TOKEN:-}" ]; then
+        info "管理 > 一般設定 > モジュール で「ディレクトリスキャン」を押し、LinkLens を有効にしてください" \
+             "Administration > General > Modules: Scan directory, then enable LinkLens"
+        [ "$SOURCES" = LinkLens ] || note "ダッシュボードウィジェット LinkLens map も有効にしてください" "enable the dashboard widget LinkLens map too"
+        note "(ZABBIX_URL と ZABBIX_TOKEN を設定して実行すると、登録と有効化もします)" \
+             "(with ZABBIX_URL and ZABBIX_TOKEN set, this script registers and enables it)"
+        return 0
+    fi
+    command -v python3 >/dev/null 2>&1 || {
+        warn "python3 がないため、モジュールを登録できません。管理 > 一般設定 > モジュール で登録してください" \
+             "python3 not found: register the module in Administration > General > Modules"
+        return 0
+    }
+    info "モジュールを登録します ($ZABBIX_URL)" "registering the module ($ZABBIX_URL)"
+    if [ "$DRY" = 1 ]; then echo "    + module.get / module.create / module.update: $*"; return 0; fi
+    LL_JA=$JA LL_INSECURE=$INSECURE python3 - "$@" <<'EOF' || warn "モジュールを登録できませんでした。管理 > 一般設定 > モジュール で登録してください" "the module was not registered: use Administration > General > Modules"
+import json, os, ssl, sys, time, urllib.error, urllib.request
+
+ja = os.environ.get('LL_JA') == '1'
+url = os.environ['ZABBIX_URL'].rstrip('/')
+if not url.endswith('api_jsonrpc.php'):
+    url += '/api_jsonrpc.php'
+ctx = ssl._create_unverified_context() if os.environ.get('LL_INSECURE') == '1' else None
+
+
+def call(method, params, auth=True):
+    body = json.dumps({'jsonrpc': '2.0', 'method': method, 'params': params, 'id': 1}).encode()
+    headers = {'Content-Type': 'application/json-rpc'}
+    if auth:
+        headers['Authorization'] = 'Bearer ' + os.environ['ZABBIX_TOKEN']
+    req = urllib.request.Request(url, body, headers)
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+        res = json.load(r)
+    if 'error' in res:
+        raise SystemExit('    %s: %s %s' % (method, res['error'].get('message'), res['error'].get('data')))
+    return res['result']
+
+
+try:
+    for attempt in range(20):  # a recreated web container needs a few seconds
+        try:
+            call('apiinfo.version', [], auth=False)
+            break
+        except OSError as e:  # not reachable or 5xx: retried; a wrong URL (404 ...) is not
+            if attempt == 19 or (isinstance(e, urllib.error.HTTPError) and e.code < 500):
+                raise
+            time.sleep(3)
+    for spec in sys.argv[1:]:
+        mid, path = spec.split('=', 1)
+        mods = call('module.get', {'output': ['moduleid', 'status', 'relative_path'], 'filter': {'id': mid}})
+        if not mods:
+            call('module.create', [{'id': mid, 'relative_path': path, 'status': 1}])
+            print('    %s: %s' % (mid, '登録して有効にしました' if ja else 'registered and enabled'))
+        elif mods[0]['relative_path'] != path:
+            print('    %s: %s %s' % (mid, '別の場所で登録済みです(変更しません):' if ja else 'registered with another path (not changed):',
+                                     mods[0]['relative_path']))
+        elif str(mods[0]['status']) != '1':
+            call('module.update', [{'moduleid': mods[0]['moduleid'], 'status': 1}])
+            print('    %s: %s' % (mid, '有効にしました' if ja else 'enabled'))
+        else:
+            print('    %s: %s' % (mid, '登録・有効化済みです' if ja else 'already enabled'))
+except (OSError, ValueError) as e:
+    raise SystemExit('    %s' % e)
+EOF
+}
+
+module_specs() {  # ID=modules/NAME of each module of the package
+    for name in $SOURCES; do
+        printf '%s=modules/%s ' "$(manifest_value "$HERE/module/$name/manifest.json" id)" "$name"
+    done
+}
+
+# ---------------------------------------------------------------- Zabbix from packages / source
+
+find_frontends() {
+    for dir in /usr/share/zabbix/ui /usr/share/zabbix /var/www/html/zabbix /var/www/zabbix /usr/share/nginx/html/zabbix \
+               /srv/www/htdocs/zabbix /var/www/html; do
+        # 7.2+ packages: /usr/share/zabbix/ui is the frontend; /usr/share/zabbix keeps small zabbix.php stubs that only
+        # show a "moved" notice, without include/
+        [ -f "$dir/zabbix.php" ] && [ -f "$dir/include/defines.inc.php" ] && echo "$dir"
+    done
+    return 0
+}
+
+# the user of the PHP that runs the frontend: the Zabbix php-fpm pool of the packages, a running php-fpm / Apache
+detect_web_user() {
+    for conf in /etc/php-fpm.d/zabbix.conf /etc/php/*/fpm/pool.d/zabbix-php-fpm.conf /etc/php*/php-fpm.d/zabbix.conf; do
+        [ -f "$conf" ] || continue
+        u=$(sed -n 's/^[[:space:]]*user[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$conf" | head -n 1)
+        [ -n "$u" ] && { echo "$u"; return 0; }
+    done
+    for prog in php-fpm httpd apache2; do
+        u=$(ps -eo user=,comm= 2>/dev/null | awk -v p="$prog" '$1 != "root" && index($2, p) == 1 { print $1; exit }')
+        [ -n "$u" ] && { echo "$u"; return 0; }
+    done
+    for u in apache www-data wwwrun; do
+        id "$u" >/dev/null 2>&1 && { echo "$u"; return 0; }
+    done
+    return 0
+}
+
+install_package() {
+    if [ -z "$FRONTEND" ]; then
+        found=$(find_frontends)
+        [ -n "$found" ] || die "Zabbixのフロントエンドが見つかりません。--frontend で zabbix.php のあるディレクトリを指定してください
+    (探す: find / -name zabbix.php -path '*zabbix*' -not -path '/proc/*' 2>/dev/null)" \
+            "Zabbix frontend not found: give the directory of zabbix.php with --frontend
+    (find / -name zabbix.php -path '*zabbix*' -not -path '/proc/*' 2>/dev/null)"
+        [ "$(echo "$found" | wc -l)" -eq 1 ] || die "フロントエンドが複数見つかりました。--frontend で指定してください:
+$found" "several frontends found, choose one with --frontend:
+$found"
+        FRONTEND=$found
+    fi
+    FRONTEND=${FRONTEND%/}
+    [ -f "$FRONTEND/zabbix.php" ] || die "$FRONTEND に zabbix.php がありません" "no zabbix.php in $FRONTEND"
+    [ -f "$FRONTEND/include/defines.inc.php" ] || die "$FRONTEND はZabbixのフロントエンドではありません(include/defines.inc.php がありません。7.2 以降のパッケージでは /usr/share/zabbix/ui です)" \
+        "$FRONTEND is not a Zabbix frontend (no include/defines.inc.php; with the packages of 7.2 and later it is /usr/share/zabbix/ui)"
+    zver=$(sed -n "s/.*define('ZABBIX_VERSION',[[:space:]]*'\([^']*\)').*/\1/p" "$FRONTEND/include/defines.inc.php" 2>/dev/null | head -n 1)
+    info "Zabbix ${zver:-?} のフロントエンド: $FRONTEND" "Zabbix ${zver:-?} frontend: $FRONTEND"
+    case "$zver" in [1-6].*) die "LinkLens には Zabbix 7.0 以降が必要です" "LinkLens needs Zabbix 7.0 or later" ;; esac
+
+    user=${WEB_USER%%:*}
+    [ -n "$user" ] || user=$(detect_web_user)
+    [ -n "$user" ] || die "Webサーバーの実行ユーザーがわかりません。--web-user で指定してください" "web server user not found: give it with --web-user"
+    id "$user" >/dev/null 2>&1 || die "ユーザー $user がありません" "no user $user"
+    group=${WEB_USER#*:}
+    [ -n "$WEB_USER" ] && [ "$group" != "$WEB_USER" ] || group=$(id -gn "$user")
+    info "Webサーバーの実行ユーザー: $user:$group" "web server user: $user:$group"
+
+    modules=$FRONTEND/modules
+    case "$LAYOUT_DIR" in
+        "$modules"/*) die "--layout-dir は modules/ の外にしてください(モジュールの更新で消えるため)" "--layout-dir must be outside modules/ (module updates would remove it)" ;;
+    esac
+    # a layout directory that is not the one in use (--layout-dir, or the default of a new installation)
+    current=''
+    [ ! -f "$modules/LinkLens/manifest.json" ] || current=$(manifest_value "$modules/LinkLens/manifest.json" layout_dir)
+    wanted=$LAYOUT_DIR
+    [ -n "$wanted" ] || [ -d "$modules/LinkLens" ] || wanted=$DEFAULT_LAYOUT_DIR
+    [ -z "$wanted" ] || [ "$wanted" = "$current" ] || check_new_layout_dir "$wanted"
+    for name in $SOURCES; do
+        info "$name $VERSION を $modules/$name にインストールします" "installing $name $VERSION into $modules/$name"
+        install_module "$name" "$modules/$name" "$LAYOUT_DIR" "$DEFAULT_LAYOUT_DIR"
+        [ "$name" = LinkLens ] && layout=$LAYOUT_SETTING
+    done
+    if [ "$SOURCES" = LinkLens ] && [ -d "$modules/LinkLensMapWidget" ]; then
+        warn "Pro版のウィジェット $modules/LinkLensMapWidget が残っています。使わない場合は、モジュールの一覧で無効にしてから削除してください" \
+             "the Pro widget $modules/LinkLensMapWidget is still there: disable it in the module list and delete it if it is not used"
+    fi
+
+    data=${layout:-$modules/LinkLens/data}
+    info "レイアウトの保存先: $data" "layout directory: $data"
+    prepare_layout_dir "$data" "$user:$group"
+    if selinux_on; then
+        info "SELinux: $data に $SELINUX_TYPE を設定します" "SELinux: labelling $data $SELINUX_TYPE"
+        selinux_label "$data"
+    fi
+    # shellcheck disable=SC2046
+    register_modules $(module_specs)
+}
+
+# ---------------------------------------------------------------- Docker
+
+web_containers() {
+    docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | awk '$2 ~ /zabbix-web-/ { print $1 }'
+    return 0
+}
+
+label() { v=$(docker inspect -f "{{ index .Config.Labels \"$2\" }}" "$1" 2>/dev/null) || v=''; [ "$v" = '<no value>' ] && v=''; echo "$v"; }
+
+mount_of() {  # CONTAINER DESTINATION -> "TYPE|SOURCE" of the mount there (TYPE: bind / volume)
+    docker inspect -f '{{ range .Mounts }}{{ .Destination }}|{{ .Type }}|{{ .Source }}{{ "\n" }}{{ end }}' "$1" |
+        awk -F'|' -v d="$2" '$1 == d { print $2 "|" $3; exit }'
+}
+
+compose_cmd() {
+    if docker compose version >/dev/null 2>&1; then echo 'docker compose'
+    elif command -v docker-compose >/dev/null 2>&1; then echo 'docker-compose'
+    fi
+}
+
+install_docker() {
+    command -v docker >/dev/null 2>&1 || die "docker コマンドがありません" "docker not found"
+    if [ -z "$CONTAINER" ]; then
+        found=$(web_containers)
+        [ -n "$found" ] || die "動いているZabbixのWebコンテナ(zabbix/zabbix-web-*)がありません。--container で指定してください" \
+                               "no running Zabbix web container (zabbix/zabbix-web-*): give it with --container"
+        [ "$(echo "$found" | wc -l)" -eq 1 ] || die "Webコンテナが複数あります。--container で指定してください:
+$found" "several web containers, choose one with --container:
+$found"
+        CONTAINER=$found
+    fi
+    docker inspect "$CONTAINER" >/dev/null 2>&1 || die "コンテナ $CONTAINER がありません" "no container $CONTAINER"
+    root=''
+    for dir in /usr/share/zabbix/ui /usr/share/zabbix; do
+        docker exec "$CONTAINER" test -f "$dir/zabbix.php" 2>/dev/null && { root=$dir; break; }
+    done
+    [ -n "$root" ] || die "コンテナ $CONTAINER の中にZabbixのフロントエンドが見つかりません(コンテナが動いているか確認してください)" \
+                          "no Zabbix frontend in the container $CONTAINER (is it running?)"
+    info "Webコンテナ: $CONTAINER (フロントエンド: $root)" "web container: $CONTAINER (frontend: $root)"
+
+    owner=$WEB_USER
+    case "$owner" in  # numeric: a name would be looked up on the host, where it may have another uid
+        '') ;;
+        *[!0-9:]* | *:*:*) owner=bad ;;
+        [0-9]*:[0-9]*) ;;
+        *) owner=bad ;;
+    esac
+    [ "$owner" != bad ] || die "Dockerでは --web-user に数字の uid:gid を指定してください(例: 1997:1995)" \
+                               "with Docker, --web-user is a numeric uid:gid (e.g. 1997:1995)"
+    if [ -z "$owner" ]; then
+        uid=$(docker exec "$CONTAINER" id -u) gid=$(docker exec "$CONTAINER" id -g)
+        [ "$uid" != 0 ] || die "コンテナがrootで動いています。--web-user でPHPの実行ユーザーの uid:gid を指定してください" \
+                               "the container runs as root: give the uid:gid of the PHP user with --web-user"
+        owner=$uid:$gid
+    fi
+    info "Webサーバーの実行ユーザー(コンテナ内): $owner" "web server user (in the container): $owner"
+
+    z='' zro=':ro'
+    if selinux_on; then z=':z' zro=':ro,z'; fi
+    missing=''  # mounts to add: "host:container:options" lines
+    if [ -z "$HOST_DIR" ]; then  # next to the LinkLens module mounted already (adding the widget of LinkLens Pro)
+        mount=$(mount_of "$CONTAINER" "$root/modules/LinkLens")
+        case "$mount" in bind\|*) HOST_DIR=$(dirname "${mount#bind|}") ;; *) HOST_DIR=$DEFAULT_HOST_DIR ;; esac
+    fi
+    # the layout directory is not mounted yet: the one that will be
+    [ -n "$(mount_of "$CONTAINER" "$root/modules/LinkLens/data")" ] || check_new_layout_dir "${LAYOUT_DIR:-$DEFAULT_LAYOUT_DIR}"
+    for name in $SOURCES; do
+        dest=$root/modules/$name
+        mount=$(mount_of "$CONTAINER" "$dest")
+        case "$mount" in
+            bind\|*) src=${mount#bind|} ;;
+            '') src=$HOST_DIR/$name
+                missing="$missing$src:$dest$zro
+" ;;
+            *) die "$dest はボリューム(${mount%%|*})でマウントされています。ホストのディレクトリのマウントに変えてください" \
+                   "$dest is mounted as ${mount%%|*}, not a host directory: change it to a bind mount" ;;
+        esac
+        info "$name $VERSION をホストの $src に置きます" "installing $name $VERSION on the host: $src"
+        install_module "$name" "$src" '' '' inplace  # the layouts: a mount on modules/LinkLens/data, not config.layout_dir
+    done
+    if [ "$SOURCES" = LinkLens ] && [ -n "$(mount_of "$CONTAINER" "$root/modules/LinkLensMapWidget")" ]; then
+        warn "Pro版のウィジェットが、Webコンテナにマウントされたままです($root/modules/LinkLensMapWidget)。使わない場合は、モジュールの一覧で無効にしてから、マウントの設定とホストのディレクトリを削除してください" \
+             "the Pro widget is still mounted into the web container ($root/modules/LinkLensMapWidget): if it is not used, disable it in the module list, then remove its mount and its directory on the host"
+    fi
+    data_dest=$root/modules/LinkLens/data
+    mount=$(mount_of "$CONTAINER" "$data_dest")
+    case "$mount" in
+        bind\|*) data=${mount#bind|}
+            [ -z "$LAYOUT_DIR" ] || [ "$LAYOUT_DIR" = "$data" ] ||
+                warn "レイアウトの保存先はマウント済みの $data のままです(--layout-dir は使いません)" "the layout directory stays $data, mounted already (--layout-dir is not used)"
+            info "レイアウトの保存先(ホスト): $data" "layout directory (host): $data"
+            prepare_layout_dir "$data" "$owner" ;;
+        '') data=${LAYOUT_DIR:-$DEFAULT_LAYOUT_DIR}
+            missing="$missing$data:$data_dest$z
+"
+            info "レイアウトの保存先(ホスト): $data" "layout directory (host): $data"
+            prepare_layout_dir "$data" "$owner" ;;
+        *) info "レイアウトの保存先: Dockerのボリューム(変更しません)" "layout directory: a Docker volume (not changed)" ;;
+    esac
+
+    if [ -z "$missing" ]; then
+        info "マウントは設定済みです。Webコンテナを再起動して新しい版を読み込みます" "the mounts are in place: restarting the web container for the new version"
+        if confirm "コンテナ $CONTAINER を再起動します。よろしいですか?" "restart the container $CONTAINER?"; then
+            run docker restart "$CONTAINER" >/dev/null
+        else
+            note "あとで再起動してください: docker restart $CONTAINER" "restart it later: docker restart $CONTAINER"
+        fi
+        # shellcheck disable=SC2046
+        register_modules $(module_specs)
+        return 0
+    fi
+
+    PENDING=1  # every return below leaves the mounts to the user, except the last one
+    volumes=$(printf '%s' "$missing" | sed 's/^/      - "/; s/$/"/')
+    wd=$(label "$CONTAINER" com.docker.compose.project.working_dir)
+    service=$(label "$CONTAINER" com.docker.compose.service)
+    project=$(label "$CONTAINER" com.docker.compose.project)
+    files=$(label "$CONTAINER" com.docker.compose.project.config_files)
+    if [ -z "$wd" ] || [ -z "$service" ]; then
+        info "このコンテナはComposeで起動されていません。次の -v を付けてコンテナを作り直してください:" \
+             "the container was not started by Compose: recreate it with these options:"
+        printf '%s' "$missing" | sed 's/^/    -v /'
+        return 0
+    fi
+
+    # docker-compose v1 wrote the file names as given: make them absolute
+    abs=''
+    old_ifs=$IFS IFS=,
+    for f in $files; do
+        case "$f" in /*) ;; *) f=$wd/$f ;; esac
+        abs=${abs:+$abs,}$f
+    done
+    IFS=$old_ifs
+    files=$abs
+    # The project reads an override file by itself when it was started without -f: the label then has the compose file,
+    # or the compose file and its override file. A file written by this script (MARKER) gets the new mounts appended.
+    main=${files%%,*} rest=''
+    [ "$main" = "$files" ] || rest=${files#*,}
+    override=''
+    case "$main" in
+        "$wd/compose.yaml") override=compose.override.yaml ;;
+        "$wd/compose.yml") override=compose.override.yml ;;
+        "$wd/docker-compose.yaml") override=docker-compose.override.yaml ;;
+        "$wd/docker-compose.yml") override=docker-compose.override.yml ;;
+    esac
+    [ -z "$rest" ] || [ "$rest" = "$wd/$override" ] || override=''  # other files given with -f
+    if [ -n "$override" ]; then
+        out=$wd/$override
+        for f in compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml; do
+            [ "$f" != "$override" ] && [ -e "$wd/$f" ] && { show_mounts "$wd/$f"; return 0; }
+        done
+    else
+        out=$wd/linklens.compose.yml
+    fi
+    append=''
+    if [ -e "$out" ]; then
+        if [ "$(head -n 1 "$out")" = "$MARKER" ] && grep -qx "  $service:" "$out"; then append=1
+        else show_mounts "$out"; return 0
+        fi
+    fi
+
+    if [ -z "$override" ]; then  # started with -f: the file is written, the command is shown
+        info "このプロジェクトは -f でファイルを指定して起動されています。マウントを $out に書きます" \
+             "the project was started with -f: the mounts are written to $out"
+        write_mounts "$out" "$append"
+        cmd="docker compose -p $project"
+        old_ifs=$IFS IFS=,
+        for f in $files; do cmd="$cmd -f $f"; done
+        IFS=$old_ifs
+        case ",$files," in *",$out,"*) ;; *) cmd="$cmd -f $out" ;; esac
+        note "Webコンテナを作り直してください(起動したときと同じ環境変数で):" "recreate the web container (with the environment variables of the start):"
+        note "cd $wd && $cmd up -d $service" "cd $wd && $cmd up -d $service"
+        return 0
+    fi
+
+    # Recreated only if the compose files still give the configuration the container runs with: environment variables
+    # of the original start (an image tag such as ${ZBX_VERSION}) are not here under sudo, and the container would come
+    # back with another image or settings.
+    compose=$(compose_cmd)
+    running=$(label "$CONTAINER" com.docker.compose.config-hash)
+    now=''
+    [ -z "$compose" ] || now=$(cd "$wd" && $compose -p "$project" config --hash "$service" 2>/dev/null | awk '{ print $2 }') || now=''
+    if [ -z "$running" ] || [ "$running" != "$now" ]; then
+        info "Composeファイルから組み立てた設定が、動いているコンテナと違います(起動時の環境変数や、Composeファイルの変更)。自動では作り直しません" \
+             "the compose file gives another configuration than the running container has (environment variables of the start, or a changed file): it is not recreated automatically"
+        note "サービス $service の volumes に次を追加し、いつもの方法(同じ環境変数)で作り直してください:" \
+             "add these to the volumes of the service $service and recreate it the usual way (with the same environment variables):"
+        printf '%s\n' "$volumes"
+        return 0
+    fi
+    confirm "$out にマウントを書き、Webコンテナ $CONTAINER を作り直します。よろしいですか?" "write the mounts into $out and recreate the web container $CONTAINER?" ||
+        die "中止しました(モジュールとレイアウトの保存先はホストに用意済みです)" "cancelled (the module and the layout directory are ready on the host)"
+    write_mounts "$out" "$append"
+    (cd "$wd" && run $compose -p "$project" up -d "$service")
+    PENDING=0
+    # shellcheck disable=SC2046
+    register_modules $(module_specs)
+}
+
+show_mounts() {  # FILE: not ours, not changed
+    info "$1 は書き換えません。サービス $service の volumes に次を追加し、Webコンテナを作り直してください:" \
+         "$1 is not changed: add these to the volumes of the service $service and recreate the web container:"
+    printf '%s\n' "$volumes"
+}
+
+write_mounts() {  # FILE APPEND: a new file with the service and its volumes, or the volumes appended to ours
+    if [ -n "$2" ]; then
+        info "$1 にマウントを追加します:" "adding the mounts to $1:"
+        printf '%s\n' "$volumes" | sed 's/^/    | /'
+        [ "$DRY" = 1 ] || printf '%s\n' "$volumes" >>"$1"
+    else
+        info "$1 を作ります:" "writing $1:"
+        printf '%s\n%s\n%s\n%s\n%s\n' "$MARKER" 'services:' "  $service:" '    volumes:' "$volumes" | sed 's/^/    | /'
+        [ "$DRY" = 1 ] || printf '%s\n%s\n%s\n%s\n%s\n' "$MARKER" 'services:' "  $service:" '    volumes:' "$volumes" >"$1"
+    fi
+}
+
+# ---------------------------------------------------------------- main
+
+if [ "$DRY" = 0 ] && [ "$(id -u)" != 0 ]; then
+    die "root で実行してください(sudo ./install.sh)。内容の確認だけなら -n" "run as root (sudo ./install.sh); -n only shows what would be done"
+fi
+if [ "$MODE" = auto ]; then
+    have_docker=''
+    command -v docker >/dev/null 2>&1 && have_docker=$(web_containers)
+    have_package=$(find_frontends)
+    if [ -n "$have_docker" ] && [ -n "$have_package" ]; then
+        die "Dockerのコンテナ($have_docker)と、パッケージのフロントエンド($have_package)の両方が見つかりました。--docker か --frontend を指定してください" \
+            "found a Docker container ($have_docker) and a package frontend ($have_package): choose with --docker or --frontend"
+    fi
+    if [ -n "$have_docker" ]; then MODE=docker; else MODE=package; fi
+fi
+[ "$DRY" = 0 ] || info "表示のみ(-n): 何も変更しません" "dry run (-n): nothing is changed"
+if [ "$MODE" = docker ]; then install_docker; else install_package; fi
+if [ "$PENDING" = 1 ]; then
+    info "まだ完了していません。上の表示のとおりに、Webコンテナを作り直してください" \
+         "not finished yet: recreate the web container as shown above"
+    [ "$DRY" = 1 ] || note "(モジュールとレイアウトの保存先は、ホストに用意済みです)" "(the module and the layout directory are ready on the host)"
+    note "そのあと、管理 > 一般設定 > モジュール で「ディレクトリスキャン」を押し、LinkLens を有効にしてください" \
+         "then Administration > General > Modules: Scan directory, and enable LinkLens"
+    [ "$SOURCES" = LinkLens ] || note "ダッシュボードウィジェット LinkLens map も有効にしてください" "enable the dashboard widget LinkLens map too"
+    note "(作り直したあとで、ZABBIX_URL と ZABBIX_TOKEN を設定してこのスクリプトをもう一度実行しても、登録と有効化ができます)" \
+         "(or, after recreating it, run this script again with ZABBIX_URL and ZABBIX_TOKEN set: it registers and enables it)"
+    note "テンプレート template/linklens_lldp_snmp.yaml のインポートがまだなら、README の「インストール」を参照してください" \
+         "import the template template/linklens_lldp_snmp.yaml if not done yet (README: Installation)"
+    exit 0
+fi
+info "完了しました。テンプレート template/linklens_lldp_snmp.yaml のインポートがまだなら、README の「インストール」を参照してください" \
+     "done. Import the template template/linklens_lldp_snmp.yaml if not done yet (README: Installation)"

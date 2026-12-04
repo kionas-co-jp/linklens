@@ -1,0 +1,69 @@
+{
+ "about": [
+  "L3 view: a subnet used in several places is one subnet per place (LinkLensRepository::l3Graph() / l3_graph() of",
+  "cli/linklens_cli.py; read by tests/mock_env.py and the PHP check of the test lab, which must give the same).",
+  "Islands of LLDP / CDP links: A = h:1, h:2, x:aa; B = h:3, h:4, x:bb; C = h:8, h:9. h:5, h:6, h:7 have no link",
+  "(h:5 only one to itself); the link h:2 - h:4 is inferred from the MAC address tables and joins nothing.",
+  "192.168.1.0/24: the gateway 192.168.1.1 is at A, B and C: three subnets, and h:5 (no island) apart.",
+  "10.0.0.0/30: 10.0.0.1 at A and B, each with its own neighbor 10.0.0.2: a line at each place.",
+  "10.255.0.0/30: h:1 (A) and h:3 (B) with different addresses: the line between the two sites, one subnet.",
+  "172.16.0.0/24: h:6 and h:7 with the same address but no LLDP / CDP (a pair of firewalls): one subnet.",
+  "10.9.0.0/24: the same address on h:1 and h:2 of the same island (an anycast gateway): one subnet."
+ ],
+ "hosts": {"1": {"ports": [{"ifindex": 10, "name": "Vlan10"}]}, "2": {"ports": []}, "3": {"ports": [{"ifindex": 10, "name": "Vlan20"}]}, "4": {"ports": []}, "5": {"ports": []}, "6": {"ports": []}, "7": {"ports": []}, "8": {"ports": []}, "9": {"ports": []}},
+ "nodes": {"h:1": {"id": "h:1", "kind": "host", "hostid": "1", "ip": ""}, "h:2": {"id": "h:2", "kind": "host", "hostid": "2", "ip": ""}, "h:3": {"id": "h:3", "kind": "host", "hostid": "3", "ip": ""}, "h:4": {"id": "h:4", "kind": "host", "hostid": "4", "ip": "192.168.1.3"}, "h:5": {"id": "h:5", "kind": "host", "hostid": "5", "ip": ""}, "h:6": {"id": "h:6", "kind": "host", "hostid": "6", "ip": ""}, "h:7": {"id": "h:7", "kind": "host", "hostid": "7", "ip": ""}, "h:8": {"id": "h:8", "kind": "host", "hostid": "8", "ip": ""}, "h:9": {"id": "h:9", "kind": "host", "hostid": "9", "ip": ""}, "x:aa": {"id": "x:aa", "kind": "ext", "ip": "10.0.0.2"}, "x:bb": {"id": "x:bb", "kind": "ext", "ip": "10.0.0.2"}, "m:1": {"id": "m:1", "kind": "mac", "ip": "192.168.1.77", "inferred": true}},
+ "links": [{"a": "h:1", "b": "h:2"}, {"a": "h:1", "b": "x:aa"}, {"a": "h:3", "b": "h:4"}, {"a": "x:bb", "b": "h:3"}, {"a": "h:8", "b": "h:9"}, {"a": "h:2", "b": "h:4", "inferred": true}, {"a": "h:5", "b": "h:5"}],
+ "addrs": {"1": [[10, "192.168.1.1", 24], [2, "10.255.0.1", 30], [3, "10.0.0.1", 30], [4, "172.16.0.2", 24], [5, "10.9.0.1", 24]], "2": [[1, "192.168.1.2", 24], [5, "10.9.0.1", 24]], "3": [[10, "192.168.1.1", 24], [2, "10.255.0.2", 30], [3, "10.0.0.1", 30]], "5": [[1, "192.168.1.254", 24]], "6": [[1, "172.16.0.1", 24]], "7": [[1, "172.16.0.1", 24]], "8": [[1, "192.168.1.1", 24]], "9": [[1, "192.168.1.9", 24]]},
+ "expect": {
+  "subnets": {
+   "net:10.9.0.0/24": [
+    "h:1",
+    "h:2"
+   ],
+   "net:172.16.0.0/24": [
+    "h:1",
+    "h:6",
+    "h:7"
+   ],
+   "net:192.168.1.0/24|h:1": [
+    "h:1",
+    "h:2"
+   ],
+   "net:192.168.1.0/24|h:3": [
+    "h:3",
+    "h:4"
+   ],
+   "net:192.168.1.0/24": [
+    "h:5"
+   ],
+   "net:192.168.1.0/24|h:8": [
+    "h:8",
+    "h:9"
+   ]
+  },
+  "reused": [
+   "net:192.168.1.0/24",
+   "net:192.168.1.0/24|h:1",
+   "net:192.168.1.0/24|h:3",
+   "net:192.168.1.0/24|h:8"
+  ],
+  "lines": {
+   "l3:10.0.0.0/30|h:1": [
+    "h:1",
+    "x:aa"
+   ],
+   "l3:10.0.0.0/30|h:3": [
+    "h:3",
+    "x:bb"
+   ],
+   "l3:10.255.0.0/30": [
+    "h:1",
+    "h:3"
+   ]
+  },
+  "vlans": {
+   "net:192.168.1.0/24|h:1": 10,
+   "net:192.168.1.0/24|h:3": 20
+  }
+ }
+}

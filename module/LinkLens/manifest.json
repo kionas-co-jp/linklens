@@ -1,0 +1,45 @@
+{
+	"manifest_version": 2.0,
+	"id": "linklens",
+	"name": "LinkLens",
+	"version": "1.2.0",
+	"namespace": "LinkLens",
+	"author": "Kionas Inc.",
+	"description": "LLDP/SNMP based port management map, port list (CSV) and Zabbix map generator.",
+	"actions": {
+		"linklens.view": {
+			"class": "LinkLensView",
+			"view": "linklens.view"
+		},
+		"linklens.data": {
+			"class": "LinkLensData",
+			"layout": "layout.json"
+		},
+		"linklens.layout.get": {
+			"class": "LinkLensLayoutGet",
+			"layout": "layout.json"
+		},
+		"linklens.layout.save": {
+			"class": "LinkLensLayoutSave",
+			"layout": "layout.json"
+		},
+		"linklens.layout.delete": {
+			"class": "LinkLensLayoutDelete",
+			"layout": "layout.json"
+		}
+	},
+	"assets": {
+		"css": [
+			"linklens.css"
+		],
+		"js": [
+			"linklens_i18n.js",
+			"linklens_map.js",
+			"linklens_map_edit.js",
+			"linklens.js"
+		]
+	},
+	"config": {
+		"layout_dir": ""
+	}
+}

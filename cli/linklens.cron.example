@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Kionas Inc.
+# /etc/cron.d/linklens  -- LinkLens for Zabbix
+# API token: Users > API tokens (user needs read access to the hosts)
+# This file holds the API token: make it readable by root only:
+#   chown root:root /etc/cron.d/linklens && chmod 600 /etc/cron.d/linklens
+ZABBIX_URL=https://zabbix.example.com/
+ZABBIX_TOKEN=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+# Port table saved every day (the last 90 kept)
+30 6 * * * zabbix  /usr/bin/python3 /opt/linklens/linklens_cli.py snapshot -g "Network/Core" -g "Network/Access" -d /var/lib/linklens/snapshots --keep 90 >> /var/log/linklens.log 2>&1

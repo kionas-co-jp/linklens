@@ -1,0 +1,1911 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+  - uuid: 5bb5f872cb3b4c09ae8fa056b6f119c7
+    name: Templates/LinkLens
+  templates:
+  - uuid: 95cd7b60128c482fb66e47461f31ac46
+    template: LinkLens LLDP by SNMP
+    name: LinkLens LLDP by SNMP
+    description: 'LinkLens for Zabbix: collects IF-MIB + LLDP-MIB or LLDP-V2-MIB + CISCO-CDP-MIB (+ Q-BRIDGE PVID and VLAN membership) with one SNMP walk (SNMPv1/v2c/v3) and builds the port management table / front-panel map / topology. MAC address table and ARP table: devices without LLDP / CDP on the map. IP addresses of the interfaces: L3 view (subnets and routers) of the map. Requires Zabbix 7.0+ (walk[] item).'
+    vendor:
+      name: Kionas Inc.
+      version: 7.0-10
+    groups:
+    - name: Templates/LinkLens
+    items:
+    - uuid: f777bdf2894441c7a9d0a4488f538fa2
+      name: 'LinkLens: SNMP walk (IF-MIB/LLDP-MIB/LLDP-V2-MIB/CISCO-CDP-MIB/Q-BRIDGE-MIB)'
+      type: SNMP_AGENT
+      snmp_oid: walk[1.3.6.1.2.1.1.5,1.3.6.1.2.1.2.2.1.2,1.3.6.1.2.1.2.2.1.3,1.3.6.1.2.1.2.2.1.5,1.3.6.1.2.1.2.2.1.6,1.3.6.1.2.1.2.2.1.7,1.3.6.1.2.1.2.2.1.8,1.3.6.1.2.1.2.2.1.10,1.3.6.1.2.1.2.2.1.14,1.3.6.1.2.1.2.2.1.16,1.3.6.1.2.1.2.2.1.20,1.3.6.1.2.1.31.1.1.1.1,1.3.6.1.2.1.31.1.1.1.6,1.3.6.1.2.1.31.1.1.1.10,1.3.6.1.2.1.31.1.1.1.15,1.3.6.1.2.1.31.1.1.1.18,1.0.8802.1.1.2.1.3,1.0.8802.1.1.2.1.4,{$LINKLENS.LLDPV2.OID},1.3.6.1.4.1.9.9.23.1.2.1.1,1.3.6.1.2.1.17.1.4.1.2,1.3.6.1.2.1.17.7.1.4.5.1.1,1.3.6.1.2.1.17.7.1.4.3.1]
+      key: linklens.walk
+      delay: '{$LINKLENS.INTERVAL}'
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      description: 'Master item. Bulk SNMP walk of interface, LLDP / CDP and VLAN tables. Not stored. SNMPv1 hosts: set {$LINKLENS.LLDPV2.OID} to 1.3.6.1.2.1.1.5, else the walk fails (noSuchName).'
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: raw
+    - uuid: 81520c6109624a1f8fa4d488bb4a4d2c
+      name: 'LinkLens: ports and LLDP neighbors (JSON, every poll)'
+      type: DEPENDENT
+      key: linklens.ports.live
+      delay: '0'
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      description: 'Normalized port / LLDP neighbor table, produced on every poll. Not stored: feeds linklens.ports (stored when changed) and the per-port LLDP neighbor items.'
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - SNMP walk (IF-MIB / LLDP-MIB or LLDP-V2-MIB / CISCO-CDP-MIB / Q-BRIDGE-MIB) -> normalized ports JSON
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          var IFTYPE_MATCHES = '{$LINKLENS.IFTYPE.MATCHES}';
+          var IFNAME_MATCHES = '{$LINKLENS.IFNAME.MATCHES}';
+          var IFNAME_NOT_MATCHES = '{$LINKLENS.IFNAME.NOT_MATCHES}';
+          var LOCALPORT_MODE = '{$LINKLENS.LLDP.LOCALPORT.MODE}'; // auto | ifindex | name
+
+          function isUnresolved(m) { return m.charAt(0) === '{' && m.charAt(1) === '$'; }
+          if (isUnresolved(IFTYPE_MATCHES)) { IFTYPE_MATCHES = '^(6|62|69|117)$'; }
+          if (isUnresolved(IFNAME_MATCHES)) { IFNAME_MATCHES = '.*'; }
+          if (isUnresolved(IFNAME_NOT_MATCHES)) { IFNAME_NOT_MATCHES = '^$'; }
+          if (isUnresolved(LOCALPORT_MODE)) { LOCALPORT_MODE = 'auto'; }
+
+          var OID = {
+              ifDescr: '1.3.6.1.2.1.2.2.1.2.', ifType: '1.3.6.1.2.1.2.2.1.3.', ifSpeed: '1.3.6.1.2.1.2.2.1.5.',
+              ifPhys: '1.3.6.1.2.1.2.2.1.6.', ifAdmin: '1.3.6.1.2.1.2.2.1.7.', ifOper: '1.3.6.1.2.1.2.2.1.8.',
+              ifName: '1.3.6.1.2.1.31.1.1.1.1.', ifHighSpeed: '1.3.6.1.2.1.31.1.1.1.15.', ifAlias: '1.3.6.1.2.1.31.1.1.1.18.',
+              ifHCInOctets: '1.3.6.1.2.1.31.1.1.1.6.',
+              sysName: '1.3.6.1.2.1.1.5.0',
+              locChassisSub: '1.0.8802.1.1.2.1.3.1.0', locChassis: '1.0.8802.1.1.2.1.3.2.0', locSysName: '1.0.8802.1.1.2.1.3.3.0',
+              locPort: '1.0.8802.1.1.2.1.3.7.1.', rem: '1.0.8802.1.1.2.1.4.1.1.', remMan: '1.0.8802.1.1.2.1.4.2.1.3.',
+              locChassisSubV2: '1.3.111.2.802.1.1.13.1.3.1.0', locChassisV2: '1.3.111.2.802.1.1.13.1.3.2.0',
+              locSysNameV2: '1.3.111.2.802.1.1.13.1.3.3.0',
+              remV2: '1.3.111.2.802.1.1.13.1.4.1.1.', remManV2: '1.3.111.2.802.1.1.13.1.4.2.1.3.',
+              cdp: '1.3.6.1.4.1.9.9.23.1.2.1.1.',
+              basePortIf: '1.3.6.1.2.1.17.1.4.1.2.', pvid: '1.3.6.1.2.1.17.7.1.4.5.1.1.',
+              vlanName: '1.3.6.1.2.1.17.7.1.4.3.1.1.', vlanEgress: '1.3.6.1.2.1.17.7.1.4.3.1.2.',
+              vlanUntagged: '1.3.6.1.2.1.17.7.1.4.3.1.4.'
+          };
+
+          // ---------- walk parser ----------
+          var vals = {};
+          var lines = String(value).split(/\r?\n/);
+          var last = null;
+          for (var i = 0; i < lines.length; i++) {
+              var ln = lines[i];
+              var m = ln.match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+              if (m) {
+                  last = { type: m[2] || 'STRING', raw: m[3] };
+                  vals[m[1]] = last;
+              }
+              else if (last !== null) {
+                  last.raw += '\n' + ln;
+              }
+          }
+
+          function strVal(v) {
+              if (!v) { return ''; }
+              var s = v.raw;
+              if (v.type === 'Hex-STRING') { return trimNul(hexBytes(s)).length ? hexToText(s) : ''; }
+              if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+                  s = s.substring(1, s.length - 1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+              }
+              return s;
+          }
+          function intVal(v) {
+              if (!v) { return null; }
+              var m = String(v.raw).match(/-?\d+/g);
+              if (!m) { return null; }
+              // "up(1)" style -> take number in parentheses (last number)
+              return parseInt(m[m.length - 1], 10);
+          }
+          function hexBytes(s) {
+              var parts = String(s).replace(/"/g, '').split(/[\s:]+/), out = [];
+              for (var i = 0; i < parts.length; i++) {
+                  if (/^[0-9A-Fa-f]{1,2}$/.test(parts[i])) { out.push(parseInt(parts[i], 16)); }
+              }
+              return out;
+          }
+          // bytes without the NULs some devices pad strings with (TP-Link JetStream: lldpRemSysName "sw07\0\0\0\0\0\0")
+          function trimNul(b) {
+              var n = b.length;
+              while (n > 0 && b[n - 1] === 0) { n--; }
+              return n === b.length ? b : b.slice(0, n);
+          }
+          function bytesPrintable(b) {
+              b = trimNul(b);
+              if (b.length === 0) { return false; }
+              for (var i = 0; i < b.length; i++) {
+                  if (b[i] < 0x20 || b[i] > 0x7e) { return false; }
+              }
+              return true;
+          }
+          function bytesToText(b) {
+              var s = '';
+              for (var i = 0; i < b.length; i++) { if (b[i] !== 0) { s += String.fromCharCode(b[i]); } }
+              return s;
+          }
+          // UTF-8 text (e.g. Japanese port descriptions printed as Hex-STRING), null when the bytes are not printable UTF-8
+          function utf8Text(b) {
+              b = trimNul(b);
+              var s = '', wide = false;
+              for (var i = 0; i < b.length; i++) {
+                  var c = b[i], n = 0, cp;
+                  if (c >= 0x20 && c <= 0x7e) { s += String.fromCharCode(c); continue; }
+                  if (c >= 0xc2 && c <= 0xdf) { n = 1; cp = c & 0x1f; }
+                  else if (c >= 0xe0 && c <= 0xef) { n = 2; cp = c & 0x0f; }
+                  else if (c >= 0xf0 && c <= 0xf4) { n = 3; cp = c & 0x07; }
+                  else { return null; }
+                  if (i + n >= b.length) { return null; }
+                  for (var k = 1; k <= n; k++) {
+                      if ((b[i + k] & 0xc0) !== 0x80) { return null; }
+                      cp = (cp << 6) | (b[i + k] & 0x3f);
+                  }
+                  if ((n === 2 && cp < 0x800) || (n === 3 && (cp < 0x10000 || cp > 0x10ffff)) || (cp >= 0xd800 && cp <= 0xdfff)) {
+                      return null;
+                  }
+                  if (cp >= 0x10000) {
+                      cp -= 0x10000;
+                      s += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+                  }
+                  else { s += String.fromCharCode(cp); }
+                  wide = true;
+                  i += n;
+              }
+              return wide ? s : null;
+          }
+          function bytesToMac(b) {
+              var o = [];
+              for (var i = 0; i < b.length; i++) { o.push((b[i] < 16 ? '0' : '') + b[i].toString(16)); }
+              return o.join(':');
+          }
+          function bytesText(b) {
+              if (bytesPrintable(b)) { return bytesToText(b); }
+              var u = utf8Text(b);
+              return u !== null ? u : bytesToMac(b);
+          }
+          function hexToText(s) {
+              return bytesText(hexBytes(s));
+          }
+          function rawBytes(v) {
+              if (!v) { return []; }
+              if (v.type === 'Hex-STRING') { return hexBytes(v.raw); }
+              var s = strVal(v), b = [];
+              // MAC already formatted like 0:1a:2b:... or 00-1A-...
+              if (/^([0-9A-Fa-f]{1,2}[:\- ]){5}[0-9A-Fa-f]{1,2}$/.test(s)) { return hexBytes(s.replace(/-/g, ':')); }
+              for (var i = 0; i < s.length; i++) { b.push(s.charCodeAt(i) & 0xff); }
+              return b;
+          }
+          // LLDP ID decoding by subtype (chassis: 4=mac,5=netaddr ; port: 3=mac,4=netaddr)
+          function decodeId(v, subtype, macSub, addrSub) {
+              if (!v) { return ''; }
+              var b = rawBytes(v);
+              if (subtype === macSub && b.length === 6) { return bytesToMac(b); }
+              if (subtype === addrSub && b.length === 5 && b[0] === 1) { return b[1] + '.' + b[2] + '.' + b[3] + '.' + b[4]; }
+              if (v.type !== 'Hex-STRING') { return strVal(v); }
+              return bytesText(b);
+          }
+          function suffixes(prefix) {
+              var out = [];
+              for (var k in vals) {
+                  if (vals.hasOwnProperty(k) && k.indexOf(prefix) === 0) { out.push(k.substring(prefix.length)); }
+              }
+              return out;
+          }
+          function norm(s) { return String(s || '').toLowerCase().replace(/\s+/g, ''); }
+          function trunc(s, n) { s = String(s || ''); return s.length > n ? s.substring(0, n) + '...' : s; }
+
+          // ---------- interfaces ----------
+          var IFSPEED_MAX = 4294967295;
+          var ports = {}, byName = {}, byMac = {}, macCount = {};
+          var reType = new RegExp(IFTYPE_MATCHES), reName = new RegExp(IFNAME_MATCHES), reNot = new RegExp(IFNAME_NOT_MATCHES);
+          var idxs = suffixes(OID.ifDescr).concat(suffixes(OID.ifName));
+          for (var a = 0; a < idxs.length; a++) {
+              var idx = idxs[a];
+              if (!/^\d+$/.test(idx) || ports[idx]) { continue; }
+              var hs = intVal(vals[OID.ifHighSpeed + idx]), sp = intVal(vals[OID.ifSpeed + idx]);
+              // ifSpeed at its maximum means "see ifHighSpeed": unknown without it (Ubiquiti UniFi reports it on every port)
+              var speed = (hs !== null && hs > 0) ? hs : (sp !== null && sp < IFSPEED_MAX ? Math.round(sp / 1000000) : 0);
+              var p = {
+                  ifindex: parseInt(idx, 10),
+                  name: strVal(vals[OID.ifName + idx]) || strVal(vals[OID.ifDescr + idx]),
+                  descr: strVal(vals[OID.ifDescr + idx]),
+                  alias: strVal(vals[OID.ifAlias + idx]),
+                  type: intVal(vals[OID.ifType + idx]),
+                  mac: vals[OID.ifPhys + idx] ? bytesToMac(rawBytes(vals[OID.ifPhys + idx])) : '',
+                  admin: intVal(vals[OID.ifAdmin + idx]),
+                  oper: intVal(vals[OID.ifOper + idx]),
+                  speed: speed,
+                  // counters / speed available for this port: the port discovery picks the OIDs of the per-port items
+                  // (64-bit counters, else 32-bit for SNMPv1; ifHighSpeed, else ifSpeed)
+                  hc: vals[OID.ifHCInOctets + idx] ? 1 : 0,
+                  hs: hs !== null ? 1 : 0,
+                  pvid: null,
+                  tagged_vlans: null,
+                  nbrs: []
+              };
+              p.show = (reType.test(String(p.type)) && reName.test(p.name) && !reNot.test(p.name)) ? 1 : 0;
+              ports[idx] = p;
+              byName[norm(p.name)] = p;
+              if (p.descr) { byName[norm(p.descr)] = byName[norm(p.descr)] || p; }
+              if (p.mac) { byMac[p.mac] = byMac[p.mac] || p; macCount[p.mac] = (macCount[p.mac] || 0) + 1; }
+          }
+
+          // ---------- VLAN (PVID) ----------
+          var bps = suffixes(OID.basePortIf);
+          for (var c = 0; c < bps.length; c++) {
+              var ifi = intVal(vals[OID.basePortIf + bps[c]]);
+              var pv = intVal(vals[OID.pvid + bps[c]]);
+              if (ifi !== null && ports[ifi] && pv !== null) { ports[ifi].pvid = pv; }
+          }
+
+          // ---------- VLAN membership: tagged VLANs per port from the static VLAN table ----------
+          // dot1qVlanStaticEgressPorts / UntaggedPorts are PortLists (one bit per bridge port, MSB of the first octet =
+          // port 1). Tagged = egress and not untagged (and not the PVID). Stored as ranges ("10,20,30-40") to keep the
+          // JSON small on trunks carrying many VLANs; "" = no tagged VLAN, null = the device has no static VLAN table.
+          function bitPorts(v) {
+              var b = rawBytes(v), out = [];
+              for (var i = 0; i < b.length; i++) {
+                  for (var j = 0; j < 8; j++) { if (b[i] & (0x80 >> j)) { out.push(i * 8 + j + 1); } }
+              }
+              return out;
+          }
+          function vlanRanges(list) {
+              var out = [];
+              for (var i = 0; i < list.length; i++) {
+                  var j = i;
+                  while (j + 1 < list.length && list[j + 1] === list[j] + 1) { j++; }
+                  out.push(j > i ? list[i] + '-' + list[j] : String(list[i]));
+                  i = j;
+              }
+              return out.join(',');
+          }
+          // VLAN (OID suffix = VLAN ID) as tagged on the ports that send it, not untagged and not as their PVID
+          function addTaggedVlan(suffix) {
+              var vid = parseInt(suffix, 10), untag = {}, eg = bitPorts(vals[OID.vlanEgress + suffix]);
+              var ut = bitPorts(vals[OID.vlanUntagged + suffix]);
+              for (var u = 0; u < ut.length; u++) { untag[ut[u]] = true; }
+              for (var e = 0; e < eg.length; e++) {
+                  var tp = bpPort[eg[e]];
+                  if (tp && !untag[eg[e]] && tp.pvid !== vid) { tagged[tp.ifindex].push(vid); }
+              }
+          }
+          var vids = suffixes(OID.vlanEgress), bpPort = {}, tagged = {};
+          if (vids.length > 0) {
+              for (var c2 = 0; c2 < bps.length; c2++) {
+                  var ifb = intVal(vals[OID.basePortIf + bps[c2]]);
+                  if (ifb !== null && ports[ifb]) { bpPort[bps[c2]] = ports[ifb]; tagged[ifb] = []; }
+              }
+              vids.sort(function (x, y) { return parseInt(x, 10) - parseInt(y, 10); });
+              for (var t = 0; t < vids.length; t++) { addTaggedVlan(vids[t]); }
+              for (var ti in tagged) {
+                  if (tagged.hasOwnProperty(ti)) { ports[ti].tagged_vlans = vlanRanges(tagged[ti]); }
+              }
+          }
+
+          // ---------- VLAN names (dot1qVlanStaticName): {"10": "DATA", ...} ----------
+          // For the VLAN choice of the map. Names that only repeat the number ("VLAN0010", "vlan10", "10") are left out, and
+          // the names stop at VLAN_NAMES_MAX characters in all (part 0 of the port table carries them).
+          var VLAN_NAMES_MAX = 6000;
+          var vlanNames = {}, vnSize = 0, vnIds = suffixes(OID.vlanName);
+          vnIds.sort(function (x, y) { return parseInt(x, 10) - parseInt(y, 10); });
+          for (var vn = 0; vn < vnIds.length; vn++) {
+              if (!/^\d+$/.test(vnIds[vn])) { continue; }
+              var vname = trunc(strVal(vals[OID.vlanName + vnIds[vn]]).replace(/^\s+|\s+$/g, ''), 32);
+              var vnum = parseInt(vnIds[vn], 10);
+              if (vname === '' || new RegExp('^(vlan)?\\s*0*' + vnum + '$', 'i').test(vname)) { continue; }
+              vnSize += vname.length + String(vnum).length + 6;
+              if (vnSize > VLAN_NAMES_MAX) { break; }
+              vlanNames[String(vnum)] = vname;
+          }
+
+          // ---------- LLDP local port number -> ifIndex ----------
+          var locMap = {};
+          // interfaces LLDP never runs on: softwareLoopback(24), l2vlan(135), l3ipvlan(136). Not by type list of the front
+          // panel: Junos reports neighbors on logical units (ge-0/0/0.0, propVirtual), RouterOS on wlan / EoIP interfaces
+          var NOT_LLDP_TYPES = { 24: 1, 135: 1, 136: 1 };
+          function lldpCapable(p) { return p && !NOT_LLDP_TYPES[p.type] ? p : null; }
+          function mapLocalPort(num) {
+              if (locMap.hasOwnProperty(num)) { return locMap[num]; }
+              var res = null, sub = null, pid = '';
+              if (LOCALPORT_MODE !== 'ifindex') {
+                  sub = intVal(vals[OID.locPort + '2.' + num]);
+                  var idv = vals[OID.locPort + '3.' + num];
+                  pid = (sub === 3) ? decodeId(idv, sub, 3, 4) : strVal(idv);
+                  var pdesc = strVal(vals[OID.locPort + '4.' + num]);
+                  // MAC port ID: a port-channel has the MAC of a member (NX-OS), so only the port with that MAC alone, or the
+                  // port numbered so when its MAC agrees
+                  if (sub === 3 && ports[num] && ports[num].mac === pid) { res = ports[num]; }
+                  if (!res && sub === 3 && byMac[pid] && macCount[pid] === 1) { res = byMac[pid]; }
+                  if (!res && pid && byName[norm(pid)]) { res = byName[norm(pid)]; }
+                  if (!res && pdesc && byName[norm(pdesc)]) { res = byName[norm(pdesc)]; }
+              }
+              // by number: not a VLAN interface or loopback (Cisco IE1000: lldpLocPortNum 1 = front port 1, ifIndex 1 = "VLAN 1")
+              if (!res && LOCALPORT_MODE !== 'name' && lldpCapable(ports[num])) { res = ports[num]; }
+              // last resort: a locally assigned port ID that is the ifIndex (Alcatel-Lucent OmniSwitch: lldpLocPortNum 2089,
+              // port ID "101041" = ifIndex of 2/1/41; Junos sends its ifIndex as port ID too)
+              if (!res && sub === 7 && /^\d+$/.test(pid) && lldpCapable(ports[pid])) { res = ports[pid]; }
+              locMap[num] = res;
+              return res;
+          }
+          // a local LLDP port that is a separate management port, not an interface of IF-MIB (Aruba CX "mgmt", lldpLocPortNum
+          // 4000): its neighbor has no port to be shown on and is not counted as unmapped
+          var OOB_PORT = /^(mgmt|oobm|management)[0-9]*$/i;
+          function oobPort(num) {
+              return OOB_PORT.test(strVal(vals[OID.locPort + '3.' + num])) || OOB_PORT.test(strVal(vals[OID.locPort + '4.' + num]));
+          }
+
+          // ---------- LLDP remote table: LLDP-MIB, else LLDP-V2-MIB ----------
+          // LLDP-MIB    lldpRemEntry   <column>.<timeMark>.<lldpLocPortNum>.<remIndex>, local port by mapLocalPort()
+          // LLDP-V2-MIB lldpV2RemEntry <column>.<timeMark>.<ifIndex>.<destMacAddressIndex>.<remIndex> (IEEE 802.1AB-2009;
+          //             AlaxalA AX / NEC IP8800 have no LLDP-MIB), local port = ifIndex; columns one higher than in LLDP-MIB
+          var LLDP_V1 = { rem: OID.rem, man: OID.remMan, keyLen: 3, cols: [4, 5, 6, 7, 8, 9, 10, 12] };
+          var LLDP_V2 = { rem: OID.remV2, man: OID.remManV2, keyLen: 4, cols: [5, 6, 7, 8, 9, 10, 11, 13], v2: true };
+          var remKeys = suffixes(OID.rem), lldp = LLDP_V1;
+          if (remKeys.length === 0) {
+              var remKeysV2 = suffixes(OID.remV2);
+              if (remKeysV2.length > 0) { lldp = LLDP_V2; remKeys = remKeysV2; }
+          }
+          var remotes = {};
+          for (var r = 0; r < remKeys.length; r++) {
+              var parts = remKeys[r].split('.');
+              if (parts.length < lldp.keyLen + 1) { continue; }
+              var key = parts.slice(1).join('.');
+              // id: the entry without its time mark (the management address table may carry another one)
+              if (!remotes[key]) { remotes[key] = { lport: parts[2], id: parts.slice(2, lldp.keyLen + 1).join('.'), prefix: key }; }
+          }
+          // management addresses: <column>.<entry index>.<address family>.<length>.<address> (IPv4, IPv6), the first of each
+          var manAddr = {};
+          var manKeys = suffixes(lldp.man);
+          for (var q = 0; q < manKeys.length; q++) {
+              var mp = manKeys[q].split('.');
+              if (mp.length < lldp.keyLen + 2) { continue; }
+              var mid = mp.slice(1, lldp.keyLen).join('.');
+              var st = parseInt(mp[lldp.keyLen], 10), rest = mp.slice(lldp.keyLen + 1);
+              var ma = manAddr[mid] || (manAddr[mid] = { v4: '', v6: '' });
+              if (st === 1 && !ma.v4) {
+                  var ip4 = (rest.length === 5 && rest[0] === '4') ? rest.slice(1) : (rest.length === 4 ? rest : null);
+                  if (ip4) { ma.v4 = ip4.join('.'); }
+              }
+              else if (st === 2 && !ma.v6) {
+                  var b6 = rest.length === 17 ? rest.slice(1) : rest, h = [];
+                  for (var z = 0; z + 1 < b6.length; z += 2) {
+                      h.push(((parseInt(b6[z], 10) << 8) | parseInt(b6[z + 1], 10)).toString(16));
+                  }
+                  ma.v6 = h.join(':');
+              }
+          }
+          // capabilities (BITS): bit0 other,1 repeater,2 bridge,3 wlan-ap,4 router,5 phone,6 docsis,7 station
+          function capabilityNames(bytes) {
+              var names = ['other', 'repeater', 'bridge', 'wlan', 'router', 'phone', 'docsis', 'station'], out = [];
+              if (bytes.length === 0) { return out; }
+              for (var cb = 0; cb < 8; cb++) { if (bytes[0] & (0x80 >> cb)) { out.push(names[cb]); } }
+              return out;
+          }
+          // management address of a remote entry: its IPv4 address, else its IPv6 address ('' when it has none)
+          function mgmtAddress(rem) {
+              var a = manAddr[rem.id];
+              return a ? (a.v4 || a.v6) : '';
+          }
+          var unmapped = 0, seen = {};
+          for (var rkey in remotes) {
+              if (!remotes.hasOwnProperty(rkey)) { continue; }
+              var R = remotes[rkey], cols = lldp.cols;
+              var findCol = function (col) { return vals[lldp.rem + col + '.' + R.prefix]; };
+              var csub = intVal(findCol(cols[0])), psub = intVal(findCol(cols[2]));
+              var n = {
+                  sysname: strVal(findCol(cols[5])),
+                  chassis_id: decodeId(findCol(cols[1]), csub, 4, 5),
+                  chassis_subtype: csub,
+                  port_id: decodeId(findCol(cols[3]), psub, 3, 4),
+                  port_subtype: psub,
+                  port_desc: strVal(findCol(cols[4])),
+                  sys_desc: trunc(strVal(findCol(cols[6])).replace(/\s+/g, ' '), 160),
+                  caps: findCol(cols[7]) ? hexBytes(String(findCol(cols[7]).raw).replace(/[a-z\-]+\(\d+\)/gi, '')) : [],
+                  mgmt_ip: ''
+              };
+              n.caps = capabilityNames(n.caps);
+              n.mgmt_ip = mgmtAddress(R);
+              var lp = lldp.v2 ? (ports[R.lport] || null) : mapLocalPort(R.lport);
+              if (!lp) {
+                  if (lldp.v2 || !oobPort(R.lport)) { unmapped++; }
+                  continue;
+              }
+              if (lldp.v2) {  // the same neighbor once per port, also when it is seen by several agents (destination MACs)
+                  var sk = lp.ifindex + '|' + n.chassis_id + '|' + n.port_id;
+                  if (seen[sk]) { continue; }
+                  seen[sk] = true;
+              }
+              lp.nbrs.push(n);
+          }
+
+          // ---------- CDP (CISCO-CDP-MIB cdpCacheTable) ----------
+          // cdpCacheEntry <column>.<ifIndex>.<deviceIndex>: 3 address type (1 = IPv4, 20 = IPv6), 4 address, 6 device ID,
+          // 7 device port, 8 platform, 9 capabilities. Added as neighbors with proto "cdp", except where LLDP already shows the
+          // same device on that port (devices that run both).
+          function shortName(s) { return norm(String(s).replace(/\(.*\)\s*$/, '')).split('.')[0]; }
+          function cdpAddress(type, v) {
+              if (!v) { return ''; }
+              var s = strVal(v), b;
+              if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) { return s; }
+              b = (v.type === 'Hex-STRING' || /^([0-9A-Fa-f]{1,2}[: ]){3,15}[0-9A-Fa-f]{1,2}$/.test(s)) ? hexBytes(s) : rawBytes(v);
+              if (type === 1 && b.length === 4) { return b.join('.'); }
+              if (type === 20 && b.length === 16) {
+                  var h = [];
+                  for (var i = 0; i < 16; i += 2) { h.push(((b[i] << 8) | b[i + 1]).toString(16)); }
+                  return h.join(':');
+              }
+              return '';
+          }
+          // capabilities (4 octets, big endian): 0x01 router, 0x02 / 0x04 bridge, 0x08 switch, 0x10 host, 0x40 repeater, 0x80 phone
+          function cdpCaps(v, platform) {
+              var b = rawBytes(v), c = 0, out = [];
+              for (var i = 0; i < b.length; i++) { c = (c * 256 + b[i]) % 4294967296; }
+              if (c & 0x01) { out.push('router'); }
+              if (c & 0x0e) { out.push('bridge'); }
+              if (/\bAIR-|Aironet|C9[12]\d\dAX|Access ?Point/i.test(platform)) { out.push('wlan'); }
+              if (c & 0x80) { out.push('phone'); }
+              if ((c & 0x10) && !(c & 0x80)) { out.push('station'); }
+              if (c & 0x40) { out.push('repeater'); }
+              return out;
+          }
+          var cdpKeys = suffixes(OID.cdp + '6.');
+          for (var ck = 0; ck < cdpKeys.length; ck++) {
+              var cix = cdpKeys[ck].split('.');
+              var cp = cix.length === 2 ? lldpCapable(ports[cix[0]]) : null;
+              if (!cp) { continue; }
+              var cdpCol = function (col) { return vals[OID.cdp + col + '.' + cdpKeys[ck]]; };
+              var devId = strVal(cdpCol(6)), platform = strVal(cdpCol(8));
+              var cn = {
+                  sysname: devId.replace(/\s*\([^)]*\)\s*$/, ''),
+                  chassis_id: '',
+                  chassis_subtype: null,
+                  port_id: strVal(cdpCol(7)),
+                  port_subtype: 5,
+                  port_desc: '',
+                  sys_desc: trunc(platform.replace(/\s+/g, ' '), 160),
+                  caps: cdpCaps(cdpCol(9), platform),
+                  mgmt_ip: cdpAddress(intVal(cdpCol(3)), cdpCol(4)),
+                  proto: 'cdp'
+              };
+              var dup = false;
+              for (var cl = 0; cl < cp.nbrs.length; cl++) {
+                  var ln2 = cp.nbrs[cl];
+                  if ((cn.sysname && shortName(ln2.sysname) === shortName(cn.sysname)) || (cn.mgmt_ip && ln2.mgmt_ip === cn.mgmt_ip)) {
+                      dup = true;
+                      break;
+                  }
+              }
+              if (!dup && (cn.sysname || cn.port_id)) { cp.nbrs.push(cn); }
+          }
+
+          // ---------- output ----------
+          function natCmp(x, y) {
+              var ax = String(x.name).match(/(\d+|\D+)/g) || [], ay = String(y.name).match(/(\d+|\D+)/g) || [];
+              for (var i = 0; i < Math.min(ax.length, ay.length); i++) {
+                  var nx = /^\d/.test(ax[i]), ny = /^\d/.test(ay[i]);
+                  if (nx && ny) { var d = parseInt(ax[i], 10) - parseInt(ay[i], 10); if (d !== 0) { return d; } }
+                  else if (ax[i] !== ay[i]) { return ax[i] < ay[i] ? -1 : 1; }
+              }
+              return ax.length - ay.length;
+          }
+          var list = [];
+          for (var pk in ports) {
+              if (!ports.hasOwnProperty(pk)) { continue; }
+              var P = ports[pk];
+              P.nbrs.sort(function (u, v) { return (u.sysname + u.port_id) < (v.sysname + v.port_id) ? -1 : 1; });
+              var labels = [];
+              for (var w = 0; w < P.nbrs.length; w++) {
+                  var nb = P.nbrs[w];
+                  labels.push((nb.sysname || nb.chassis_id) + ' (' + (nb.port_desc && nb.port_subtype === 3 ? nb.port_desc : nb.port_id) + ')');
+              }
+              P.nbr_label = labels.join(', ');
+              list.push(P);
+          }
+          list.sort(natCmp);
+
+          // own chassis ID / LLDP system name: LLDP-MIB, else LLDP-V2-MIB
+          var v1loc = vals.hasOwnProperty(OID.locChassis);
+          var lcsub = intVal(vals[v1loc ? OID.locChassisSub : OID.locChassisSubV2]);
+          return JSON.stringify({
+              v: 1,
+              local: {
+                  chassis_id: decodeId(vals[v1loc ? OID.locChassis : OID.locChassisV2], lcsub, 4, 5),
+                  sysname: strVal(vals[OID.locSysName]) || strVal(vals[OID.locSysNameV2]) || strVal(vals[OID.sysName]),
+                  vlans: vlanNames
+              },
+              lldp_unmapped: unmapped,
+              ports: list
+          });
+      master_item:
+        key: linklens.walk
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: raw
+    - uuid: e63334e7c82542aab2f3f24d4f36a491
+      name: 'LinkLens: ports and LLDP neighbors (JSON)'
+      type: DEPENDENT
+      key: linklens.ports
+      delay: '0'
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      description: 'Normalized port / LLDP neighbor table, passed on only when changed (heartbeat 1h): feeds the port discovery and the neighbor counters. Not stored: Zabbix keeps at most 65,535 bytes of a text value (about 200 ports), so the table is stored in parts (linklens.ports.part[*]), which the LinkLens frontend module and CLI read.'
+      preprocessing:
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.ports.live
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: ports
+    - uuid: 84f582cdf23c49f893009b1e7e8c9b89
+      name: 'LinkLens: port table statistics (JSON)'
+      type: DEPENDENT
+      key: linklens.ports.stats
+      delay: '0'
+      history: 7d
+      value_type: TEXT
+      trends: '0'
+      description: Counts of the port table (ports, up / down, LLDP neighbors, port list rows) and the chassis ID of the switch. Read by the LinkLens frontend module for the summary and for paging, so that only the hosts of the requested page are loaded.
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - per-host statistics of the port table (linklens.ports JSON -> small JSON).
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          // The frontend module reads these instead of every port: summary counts, row counts of the port list (paging
+          // without loading the hosts before the requested page), and the switch's own chassis ID / sysName (neighbor
+          // matching for hosts that are not loaded).
+          var d = JSON.parse(value), local = d.local || {};
+          var s = {
+              v: 1, ports: 0, up: 0, down: 0, admin_down: 0, nbr_ports: 0, nbrs: 0, rows: 0, rows_all: 0,
+              chassis_id: local.chassis_id || '', sysname: local.sysname || ''
+          };
+          for (var i = 0; i < d.ports.length; i++) {
+              var p = d.ports[i], n = (p.nbrs || []).length;
+              s.rows_all += n || 1; // port list rows: one per neighbor, at least one per port
+              if (!p.show) { continue; }
+              s.ports++;
+              s.rows += n || 1;
+              s.nbrs += n;
+              if (n) { s.nbr_ports++; }
+              if (p.admin === 2) { s.admin_down++; }
+              else if (p.oper === 1) { s.up++; }
+              else if (p.oper === 2 || p.oper === 6 || p.oper === 7) { s.down++; }
+          }
+          return JSON.stringify(s);
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.ports
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: ports
+    - uuid: 0d66059388e14b1595e6388c7a61abad
+      name: 'LinkLens: LLDP neighbor count'
+      type: DEPENDENT
+      key: linklens.lldp.neighbors
+      delay: '0'
+      history: 30d
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |-
+          var d = JSON.parse(value), c = 0;
+          for (var i = 0; i < d.ports.length; i++) { c += d.ports[i].nbrs.length; }
+          return c;
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.ports
+      tags:
+      - tag: component
+        value: linklens
+    - uuid: 2296d2cf9d8c4626a12eaf8baad89978
+      name: 'LinkLens: LLDP entries not mapped to ifIndex'
+      type: DEPENDENT
+      key: linklens.lldp.unmapped
+      delay: '0'
+      history: 7d
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - '$.lldp_unmapped'
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.ports
+      tags:
+      - tag: component
+        value: linklens
+      triggers:
+      - uuid: 83289ee69110420ea3b67f5f97543410
+        expression: last(/LinkLens LLDP by SNMP/linklens.lldp.unmapped)>0
+        name: 'LinkLens: {ITEM.LASTVALUE1} LLDP neighbor(s) cannot be mapped to a local port'
+        priority: INFO
+        description: lldpRemLocalPortNum could not be matched to ifIndex/ifName. Try {$LINKLENS.LLDP.LOCALPORT.MODE}=ifindex or name on this host.
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: 4b817fef8dd7449a8fe3af2756f6121f
+      name: 'LinkLens: MAC address table (JSON)'
+      type: SNMP_AGENT
+      snmp_oid: walk[1.3.6.1.2.1.17.7.1.2.2.1.2,1.3.6.1.2.1.17.7.1.2.2.1.3,1.3.6.1.2.1.17.4.3.1,1.3.6.1.2.1.17.1.4.1.2,1.3.6.1.2.1.2.2.1.1,1.3.6.1.2.1.1.3]
+      key: linklens.fdb
+      delay: '{$LINKLENS.MAC.INTERVAL}'
+      history: '{$LINKLENS.MAC.HISTORY}'
+      value_type: TEXT
+      trends: '0'
+      description: 'MAC addresses learned per port (Q-BRIDGE-MIB / BRIDGE-MIB): the address on ports with at most 8, else their number. The LinkLens map shows devices without LLDP / CDP from it (display setting). Empty on Cisco IOS (MAC address table per VLAN only) and devices with the table in a vendor MIB only.'
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - SNMP walk of the MAC address table (Q-BRIDGE-MIB / BRIDGE-MIB) -> MAC addresses per port
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          //
+          // Output (stored, read by the LinkLens frontend module and CLI to place devices without LLDP / CDP on the map):
+          //   {"v": 1, "ports": {"<ifIndex>": entry, ...}, "macs": <addresses>, "unmapped": <entries without a port>,
+          //    "trunc": <ports whose addresses were left out for the size>}
+          //   entry: "001122334455" (one address), [n, ["001122334455", ...]] (2..EDGE_MAX addresses) or n (more: only the count)
+          // Addresses learned (or of status "other": some devices report static entries so); not the switch's own ones
+          // (self / mgmt), not invalid ones. Q-BRIDGE-MIB first (per VLAN: an address counts once per port), BRIDGE-MIB for
+          // devices without it. The address is the last 6 octets of the index (some devices put its length, 6, before it:
+          // ZyXEL GS1900, Aruba CX), or, where the index is a row number (FortiSwitch, Netonix), the dot1dTpFdbAddress column.
+          // Bridge port -> ifIndex: dot1dBasePortIfIndex; a port number that is not a bridge port there is taken as the ifIndex
+          // when it is one (Ruijie), else as the n-th bridge port (TP-Link JetStream: ports 1.. for bridge ports 49153..);
+          // without that table, as the ifIndex. Cisco IOS answers BRIDGE-MIB per VLAN only (community@vlan): not readable with
+          // one walk, the table stays empty there; so do devices with the table in a vendor MIB only.
+          var EDGE_MAX = 8;          // addresses listed per port at most (more: the port leads to further switches / a hypervisor)
+          var SIZE_MAX = 60000;      // Zabbix keeps at most 65,535 bytes of a text value
+
+          var OID = {
+              qPort: '1.3.6.1.2.1.17.7.1.2.2.1.2.', qStatus: '1.3.6.1.2.1.17.7.1.2.2.1.3.',
+              dAddr: '1.3.6.1.2.1.17.4.3.1.1.', dPort: '1.3.6.1.2.1.17.4.3.1.2.', dStatus: '1.3.6.1.2.1.17.4.3.1.3.',
+              basePortIf: '1.3.6.1.2.1.17.1.4.1.2.', ifIndex: '1.3.6.1.2.1.2.2.1.1.'
+          };
+
+          var vals = {}, types = {};
+          var lines = String(value).split(/\r?\n/);
+          for (var i = 0; i < lines.length; i++) {
+              var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+              if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
+          }
+
+          function intVal(s) {
+              if (s === undefined) { return null; }
+              var m = String(s).match(/-?\d+/g);
+              return m ? parseInt(m[m.length - 1], 10) : null;   // "learned(3)" -> 3
+          }
+          function hex2(n) { return (n < 16 ? '0' : '') + n.toString(16); }
+
+          // the 6 octets of a MAC address value (Hex-STRING "00 50 56 AA BB CC", "0:50:56:aa:bb:cc") as decimal strings
+          function macOctets(oid) {
+              var s = String(vals[oid] || '').replace(/"/g, '').replace(/^\s+|\s+$/g, ''), b = null;
+              if (types[oid] === 'Hex-STRING' || /^[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}$/.test(s)) { b = s.split(/\s+/); }
+              else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s)) { b = s.split(':'); }
+              if (!b || b.length !== 6) { return null; }
+              for (var j = 0; j < 6; j++) { b[j] = String(parseInt(b[j], 16)); }
+              return b;
+          }
+
+          // bridge port -> ifIndex; the ifIndexes of the device
+          var bp = {}, bpKeys = [], hasBp = false, ifx = {};
+          for (var k in vals) {
+              if (k.indexOf(OID.basePortIf) === 0) {
+                  bp[k.substring(OID.basePortIf.length)] = intVal(vals[k]);
+                  bpKeys.push(parseInt(k.substring(OID.basePortIf.length), 10));
+                  hasBp = true;
+              }
+              else if (k.indexOf(OID.ifIndex) === 0) { ifx[k.substring(OID.ifIndex.length)] = true; }
+          }
+          bpKeys.sort(function (a, b) { return a - b; });
+          function ifIndexOf(port) {
+              if (!hasBp) { return port; }
+              if (bp[String(port)] !== undefined) { return bp[String(port)]; }
+              if (ifx[String(port)]) { return port; }
+              return port <= bpKeys.length ? bp[String(bpKeys[port - 1])] : null;
+          }
+
+          // MAC address (6 decimal index octets) -> bridge port
+          var seen = {};          // "ifIndex|mac" -> true
+          var ports = {};         // ifIndex -> [mac, ...]
+          var unmapped = 0, total = {};
+          function add(port, status, octets) {
+              if (port === null || port <= 0 || status === 2 || status === 4 || status === 5) { return; }
+              var mac = '';
+              for (var j = 0; j < 6; j++) { mac += hex2(parseInt(octets[j], 10) & 255); }
+              if (mac === '000000000000' || (parseInt(mac.substring(0, 2), 16) & 1)) { return; }  // multicast / broadcast
+              var x = ifIndexOf(port);
+              if (x === undefined || x === null) { unmapped++; return; }
+              var key = x + '|' + mac;
+              if (seen[key]) { return; }
+              seen[key] = true;
+              total[mac] = true;
+              (ports[x] = ports[x] || []).push(mac);
+          }
+          var hasQ = false;
+          for (var q in vals) {
+              if (q.indexOf(OID.qPort) === 0) {
+                  hasQ = true;
+                  var idx = q.substring(OID.qPort.length), parts = idx.split('.');   // fdbId.m1..m6 (fdbId.6.m1..m6)
+                  if (parts.length >= 7) { add(intVal(vals[q]), intVal(vals[OID.qStatus + idx]), parts.slice(-6)); }
+              }
+          }
+          if (!hasQ) {
+              for (var d in vals) {
+                  if (d.indexOf(OID.dPort) === 0) {
+                      var didx = d.substring(OID.dPort.length), dparts = didx.split('.');   // m1..m6 (6.m1..m6, or a row number)
+                      var octets = dparts.length >= 6 ? dparts.slice(-6) : macOctets(OID.dAddr + didx);
+                      if (octets) { add(intVal(vals[d]), intVal(vals[OID.dStatus + didx]), octets); }
+                  }
+              }
+          }
+
+          var out = {}, n = 0, keys = [];
+          for (var p in ports) {
+              var list = ports[p].sort();
+              out[p] = list.length === 1 ? list[0] : list.length <= EDGE_MAX ? [list.length, list] : list.length;
+              keys.push(p);
+          }
+          for (var t in total) { n++; }
+          var res = { v: 1, ports: out, macs: n, unmapped: unmapped, trunc: 0 };
+          var json = JSON.stringify(res);
+          if (json.length > SIZE_MAX) {
+              // too large (a switch with very many end devices): the lists of the ports with the most addresses go first
+              keys.sort(function (a, b) { return ports[b].length - ports[a].length; });
+              var size = json.length;
+              for (var x = 0; x < keys.length && size > SIZE_MAX; x++) {
+                  var e = out[keys[x]];
+                  if (typeof e === 'number') { continue; }
+                  size -= JSON.stringify(e).length - String(ports[keys[x]].length).length;
+                  out[keys[x]] = ports[keys[x]].length;
+                  res.trunc++;
+              }
+              json = JSON.stringify(res);
+          }
+          return json;
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: mac
+    - uuid: cea66bf821904734a5af33258e7569ff
+      name: 'LinkLens: SNMP walk (ARP table, IP addresses)'
+      type: SNMP_AGENT
+      snmp_oid: walk[1.3.6.1.2.1.4.35.1.4,1.3.6.1.2.1.4.22.1.2,1.3.6.1.2.1.4.22.1.4,1.3.6.1.2.1.4.20.1.2,1.3.6.1.2.1.4.20.1.3,1.3.6.1.2.1.1.3]
+      key: linklens.arp.walk
+      delay: '{$LINKLENS.MAC.INTERVAL}'
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      description: 'Master item: ARP table of routers / L3 switches and the IPv4 addresses of the interfaces (IP-MIB). Not stored.'
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: raw
+    - uuid: def0a1fc5c034d2995d816776832af22
+      name: 'LinkLens: IP addresses (JSON)'
+      type: DEPENDENT
+      key: linklens.ipaddr
+      delay: '0'
+      history: '{$LINKLENS.MAC.HISTORY}'
+      value_type: TEXT
+      trends: '0'
+      description: IPv4 addresses and prefix lengths of the interfaces (IP-MIB ipAddrTable). The L3 view of the LinkLens map draws the subnets and the routers / L3 switches between them from it.
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - SNMP walk of the IP address table (IP-MIB ipAddrTable) -> IPv4 addresses per interface
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          //
+          // Output (stored, read by the LinkLens frontend module and CLI for the L3 view of the map: the subnets of the routers /
+          // L3 switches and the devices in them):
+          //   {"v": 1, "a": [[ifIndex, "10.0.0.1", 24], ...], "trunc": <addresses left out for the size>}
+          // ipAdEntIfIndex (index = the address) and ipAdEntNetMask; sorted by ifIndex, then address. Addresses without an
+          // interface or with a mask that is not contiguous are left out; loopback (127/8), 0.0.0.0 and link-local (169.254/16)
+          // too. The rows of the same walk (ARP table) are ignored.
+          var SIZE_MAX = 60000;
+
+          var OID = { ifIndex: '1.3.6.1.2.1.4.20.1.2.', mask: '1.3.6.1.2.1.4.20.1.3.' };
+
+          var vals = {};
+          var lines = String(value).split(/\r?\n/);
+          for (var i = 0; i < lines.length; i++) {
+              var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:[A-Za-z0-9\-]+:\s?)?(.*)$/);
+              if (m) { vals[m[1]] = m[2]; }
+          }
+
+          // "255.255.255.0" (IpAddress, with or without MIB), "FF FF FF 00" (Hex-STRING) -> prefix length, null when invalid
+          function prefixOf(raw) {
+              var s = String(raw || '').replace(/"/g, '').replace(/^\s+|\s+$/g, ''), b;
+              if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) { b = s.split('.'); }
+              else if (/^[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){3}$/.test(s)) {
+                  b = s.split(' ');
+                  for (var h = 0; h < 4; h++) { b[h] = parseInt(b[h], 16); }
+              }
+              else { return null; }
+              var bits = '';
+              for (var j = 0; j < 4; j++) {
+                  var n = parseInt(b[j], 10);
+                  if (n > 255) { return null; }
+                  bits += ('00000000' + n.toString(2)).slice(-8);
+              }
+              return /^1*0*$/.test(bits) ? bits.indexOf('0') < 0 ? 32 : bits.indexOf('0') : null;
+          }
+          function intOf(raw) {
+              var d = String(raw || '').match(/-?\d+/g);
+              return d ? parseInt(d[d.length - 1], 10) : null;
+          }
+
+          var rows = [];
+          for (var k in vals) {
+              if (k.indexOf(OID.ifIndex) !== 0) { continue; }
+              var ip = k.substring(OID.ifIndex.length), o = ip.split('.');
+              if (o.length !== 4 || o[0] === '127' || o[0] === '0' || (o[0] === '169' && o[1] === '254')) { continue; }
+              var idx = intOf(vals[k]), len = prefixOf(vals[OID.mask + ip]);
+              if (idx === null || idx <= 0 || len === null) { continue; }
+              rows.push([idx, ip, len]);
+          }
+          function ipNum(s) {
+              var p = s.split('.');
+              return ((+p[0]) * 16777216) + ((+p[1]) * 65536) + ((+p[2]) * 256) + (+p[3]);
+          }
+          rows.sort(function (x, y) { return x[0] - y[0] || ipNum(x[1]) - ipNum(y[1]); });
+
+          var out = [], size = 30, trunc = 0;
+          for (var r = 0; r < rows.length; r++) {
+              var add = String(rows[r][0]).length + rows[r][1].length + 10;
+              if (size + add > SIZE_MAX) { trunc++; continue; }
+              out.push(rows[r]);
+              size += add;
+          }
+          return JSON.stringify({ v: 1, a: out, trunc: trunc });
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.arp.walk
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: l3
+    - uuid: 21e99ad92bfd4cd794c64bb1f205ba5b
+      name: 'LinkLens: ARP table, part 0 (JSON)'
+      type: DEPENDENT
+      key: linklens.arp[0]
+      delay: '0'
+      history: '{$LINKLENS.MAC.HISTORY}'
+      value_type: TEXT
+      trends: '0'
+      description: IPv4 address per MAC address, the part of the MAC addresses ending in 0 modulo 4 (a router can have more addresses than one text value holds). Names the devices found in the MAC address tables on the LinkLens map.
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - SNMP walk of the ARP table (IP-MIB) -> IPv4 address per MAC address, one part of it
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          //
+          // The table of a router can be large: the addresses are split by MAC address into PARTS items
+          // (linklens.arp[0..PARTS-1], '0' is replaced by the part number), each at most SIZE_MAX bytes:
+          //   {"v": 1, "part": k, "parts": PARTS, "m": {"001122334455": "10.0.0.1", ...}, "trunc": <left out for the size>}
+          // ipNetToPhysicalTable (RFC 4293; index ifIndex.type.length.address, IPv4 only) and the older ipNetToMediaTable
+          // (index ifIndex.a.b.c.d), entries of type invalid left out; multicast / broadcast / empty MAC addresses left out.
+          var PART = parseInt('0', 10);
+          var PARTS = 4;
+          var SIZE_MAX = 60000;
+
+          var OID = {
+              phys: '1.3.6.1.2.1.4.35.1.4.', media: '1.3.6.1.2.1.4.22.1.2.', mediaType: '1.3.6.1.2.1.4.22.1.4.'
+          };
+
+          var vals = {}, types = {};
+          var lines = String(value).split(/\r?\n/);
+          for (var i = 0; i < lines.length; i++) {
+              var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+              if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
+          }
+
+          // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
+          // with the MIB loaded), else null
+          function macOf(oid) {
+              var s = String(vals[oid]).replace(/"/g, ''), b;
+              if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
+                  b = s.replace(/^\s+|\s+$/g, '').split(/\s+/);
+              }
+              else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
+                  b = s.replace(/^\s+|\s+$/g, '').split(':');
+              }
+              else { return null; }
+              if (b.length !== 6) { return null; }
+              var mac = '';
+              for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }
+              if (mac === '000000000000' || (parseInt(mac.substring(0, 2), 16) & 1)) { return null; }
+              return mac;
+          }
+
+          var map = {}, count = 0, trunc = 0, size = 60;
+          function put(mac, ip) {
+              if (mac === null || parseInt(mac.substring(10), 16) % PARTS !== PART || map[mac] !== undefined) { return; }
+              var add = mac.length + ip.length + 6;
+              if (size + add > SIZE_MAX) { trunc++; return; }
+              map[mac] = ip;
+              size += add;
+              count++;
+          }
+          for (var k in vals) {
+              var parts;
+              if (k.indexOf(OID.phys) === 0) {
+                  parts = k.substring(OID.phys.length).split('.');   // ifIndex.type.len.a.b.c.d
+                  if (parts.length === 7 && parts[1] === '1' && parts[2] === '4') {
+                      put(macOf(k), parts.slice(3).join('.'));
+                  }
+              }
+              else if (k.indexOf(OID.media) === 0) {
+                  parts = k.substring(OID.media.length).split('.');  // ifIndex.a.b.c.d
+                  var type = String(vals[OID.mediaType + parts.join('.')] || '').match(/\d+/g);   // "invalid(2)" / "2"
+                  if (parts.length === 5 && !(type && parseInt(type[type.length - 1], 10) === 2)) {
+                      put(macOf(k), parts.slice(1).join('.'));
+                  }
+              }
+          }
+          return JSON.stringify({ v: 1, part: PART, parts: PARTS, m: map, trunc: trunc });
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.arp.walk
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: mac
+    - uuid: f611c61a3c814e39bb767ce42a4cdd1f
+      name: 'LinkLens: ARP table, part 1 (JSON)'
+      type: DEPENDENT
+      key: linklens.arp[1]
+      delay: '0'
+      history: '{$LINKLENS.MAC.HISTORY}'
+      value_type: TEXT
+      trends: '0'
+      description: IPv4 address per MAC address, the part of the MAC addresses ending in 1 modulo 4 (a router can have more addresses than one text value holds). Names the devices found in the MAC address tables on the LinkLens map.
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - SNMP walk of the ARP table (IP-MIB) -> IPv4 address per MAC address, one part of it
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          //
+          // The table of a router can be large: the addresses are split by MAC address into PARTS items
+          // (linklens.arp[0..PARTS-1], '1' is replaced by the part number), each at most SIZE_MAX bytes:
+          //   {"v": 1, "part": k, "parts": PARTS, "m": {"001122334455": "10.0.0.1", ...}, "trunc": <left out for the size>}
+          // ipNetToPhysicalTable (RFC 4293; index ifIndex.type.length.address, IPv4 only) and the older ipNetToMediaTable
+          // (index ifIndex.a.b.c.d), entries of type invalid left out; multicast / broadcast / empty MAC addresses left out.
+          var PART = parseInt('1', 10);
+          var PARTS = 4;
+          var SIZE_MAX = 60000;
+
+          var OID = {
+              phys: '1.3.6.1.2.1.4.35.1.4.', media: '1.3.6.1.2.1.4.22.1.2.', mediaType: '1.3.6.1.2.1.4.22.1.4.'
+          };
+
+          var vals = {}, types = {};
+          var lines = String(value).split(/\r?\n/);
+          for (var i = 0; i < lines.length; i++) {
+              var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+              if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
+          }
+
+          // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
+          // with the MIB loaded), else null
+          function macOf(oid) {
+              var s = String(vals[oid]).replace(/"/g, ''), b;
+              if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
+                  b = s.replace(/^\s+|\s+$/g, '').split(/\s+/);
+              }
+              else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
+                  b = s.replace(/^\s+|\s+$/g, '').split(':');
+              }
+              else { return null; }
+              if (b.length !== 6) { return null; }
+              var mac = '';
+              for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }
+              if (mac === '000000000000' || (parseInt(mac.substring(0, 2), 16) & 1)) { return null; }
+              return mac;
+          }
+
+          var map = {}, count = 0, trunc = 0, size = 60;
+          function put(mac, ip) {
+              if (mac === null || parseInt(mac.substring(10), 16) % PARTS !== PART || map[mac] !== undefined) { return; }
+              var add = mac.length + ip.length + 6;
+              if (size + add > SIZE_MAX) { trunc++; return; }
+              map[mac] = ip;
+              size += add;
+              count++;
+          }
+          for (var k in vals) {
+              var parts;
+              if (k.indexOf(OID.phys) === 0) {
+                  parts = k.substring(OID.phys.length).split('.');   // ifIndex.type.len.a.b.c.d
+                  if (parts.length === 7 && parts[1] === '1' && parts[2] === '4') {
+                      put(macOf(k), parts.slice(3).join('.'));
+                  }
+              }
+              else if (k.indexOf(OID.media) === 0) {
+                  parts = k.substring(OID.media.length).split('.');  // ifIndex.a.b.c.d
+                  var type = String(vals[OID.mediaType + parts.join('.')] || '').match(/\d+/g);   // "invalid(2)" / "2"
+                  if (parts.length === 5 && !(type && parseInt(type[type.length - 1], 10) === 2)) {
+                      put(macOf(k), parts.slice(1).join('.'));
+                  }
+              }
+          }
+          return JSON.stringify({ v: 1, part: PART, parts: PARTS, m: map, trunc: trunc });
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.arp.walk
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: mac
+    - uuid: 0a90c2ba22cf402f8e9c95e136d7cc00
+      name: 'LinkLens: ARP table, part 2 (JSON)'
+      type: DEPENDENT
+      key: linklens.arp[2]
+      delay: '0'
+      history: '{$LINKLENS.MAC.HISTORY}'
+      value_type: TEXT
+      trends: '0'
+      description: IPv4 address per MAC address, the part of the MAC addresses ending in 2 modulo 4 (a router can have more addresses than one text value holds). Names the devices found in the MAC address tables on the LinkLens map.
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - SNMP walk of the ARP table (IP-MIB) -> IPv4 address per MAC address, one part of it
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          //
+          // The table of a router can be large: the addresses are split by MAC address into PARTS items
+          // (linklens.arp[0..PARTS-1], '2' is replaced by the part number), each at most SIZE_MAX bytes:
+          //   {"v": 1, "part": k, "parts": PARTS, "m": {"001122334455": "10.0.0.1", ...}, "trunc": <left out for the size>}
+          // ipNetToPhysicalTable (RFC 4293; index ifIndex.type.length.address, IPv4 only) and the older ipNetToMediaTable
+          // (index ifIndex.a.b.c.d), entries of type invalid left out; multicast / broadcast / empty MAC addresses left out.
+          var PART = parseInt('2', 10);
+          var PARTS = 4;
+          var SIZE_MAX = 60000;
+
+          var OID = {
+              phys: '1.3.6.1.2.1.4.35.1.4.', media: '1.3.6.1.2.1.4.22.1.2.', mediaType: '1.3.6.1.2.1.4.22.1.4.'
+          };
+
+          var vals = {}, types = {};
+          var lines = String(value).split(/\r?\n/);
+          for (var i = 0; i < lines.length; i++) {
+              var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+              if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
+          }
+
+          // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
+          // with the MIB loaded), else null
+          function macOf(oid) {
+              var s = String(vals[oid]).replace(/"/g, ''), b;
+              if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
+                  b = s.replace(/^\s+|\s+$/g, '').split(/\s+/);
+              }
+              else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
+                  b = s.replace(/^\s+|\s+$/g, '').split(':');
+              }
+              else { return null; }
+              if (b.length !== 6) { return null; }
+              var mac = '';
+              for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }
+              if (mac === '000000000000' || (parseInt(mac.substring(0, 2), 16) & 1)) { return null; }
+              return mac;
+          }
+
+          var map = {}, count = 0, trunc = 0, size = 60;
+          function put(mac, ip) {
+              if (mac === null || parseInt(mac.substring(10), 16) % PARTS !== PART || map[mac] !== undefined) { return; }
+              var add = mac.length + ip.length + 6;
+              if (size + add > SIZE_MAX) { trunc++; return; }
+              map[mac] = ip;
+              size += add;
+              count++;
+          }
+          for (var k in vals) {
+              var parts;
+              if (k.indexOf(OID.phys) === 0) {
+                  parts = k.substring(OID.phys.length).split('.');   // ifIndex.type.len.a.b.c.d
+                  if (parts.length === 7 && parts[1] === '1' && parts[2] === '4') {
+                      put(macOf(k), parts.slice(3).join('.'));
+                  }
+              }
+              else if (k.indexOf(OID.media) === 0) {
+                  parts = k.substring(OID.media.length).split('.');  // ifIndex.a.b.c.d
+                  var type = String(vals[OID.mediaType + parts.join('.')] || '').match(/\d+/g);   // "invalid(2)" / "2"
+                  if (parts.length === 5 && !(type && parseInt(type[type.length - 1], 10) === 2)) {
+                      put(macOf(k), parts.slice(1).join('.'));
+                  }
+              }
+          }
+          return JSON.stringify({ v: 1, part: PART, parts: PARTS, m: map, trunc: trunc });
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.arp.walk
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: mac
+    - uuid: 2b3e3a4b221a4875b37a36fe89904649
+      name: 'LinkLens: ARP table, part 3 (JSON)'
+      type: DEPENDENT
+      key: linklens.arp[3]
+      delay: '0'
+      history: '{$LINKLENS.MAC.HISTORY}'
+      value_type: TEXT
+      trends: '0'
+      description: IPv4 address per MAC address, the part of the MAC addresses ending in 3 modulo 4 (a router can have more addresses than one text value holds). Names the devices found in the MAC address tables on the LinkLens map.
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - SNMP walk of the ARP table (IP-MIB) -> IPv4 address per MAC address, one part of it
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          //
+          // The table of a router can be large: the addresses are split by MAC address into PARTS items
+          // (linklens.arp[0..PARTS-1], '3' is replaced by the part number), each at most SIZE_MAX bytes:
+          //   {"v": 1, "part": k, "parts": PARTS, "m": {"001122334455": "10.0.0.1", ...}, "trunc": <left out for the size>}
+          // ipNetToPhysicalTable (RFC 4293; index ifIndex.type.length.address, IPv4 only) and the older ipNetToMediaTable
+          // (index ifIndex.a.b.c.d), entries of type invalid left out; multicast / broadcast / empty MAC addresses left out.
+          var PART = parseInt('3', 10);
+          var PARTS = 4;
+          var SIZE_MAX = 60000;
+
+          var OID = {
+              phys: '1.3.6.1.2.1.4.35.1.4.', media: '1.3.6.1.2.1.4.22.1.2.', mediaType: '1.3.6.1.2.1.4.22.1.4.'
+          };
+
+          var vals = {}, types = {};
+          var lines = String(value).split(/\r?\n/);
+          for (var i = 0; i < lines.length; i++) {
+              var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+              if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
+          }
+
+          // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
+          // with the MIB loaded), else null
+          function macOf(oid) {
+              var s = String(vals[oid]).replace(/"/g, ''), b;
+              if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
+                  b = s.replace(/^\s+|\s+$/g, '').split(/\s+/);
+              }
+              else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
+                  b = s.replace(/^\s+|\s+$/g, '').split(':');
+              }
+              else { return null; }
+              if (b.length !== 6) { return null; }
+              var mac = '';
+              for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }
+              if (mac === '000000000000' || (parseInt(mac.substring(0, 2), 16) & 1)) { return null; }
+              return mac;
+          }
+
+          var map = {}, count = 0, trunc = 0, size = 60;
+          function put(mac, ip) {
+              if (mac === null || parseInt(mac.substring(10), 16) % PARTS !== PART || map[mac] !== undefined) { return; }
+              var add = mac.length + ip.length + 6;
+              if (size + add > SIZE_MAX) { trunc++; return; }
+              map[mac] = ip;
+              size += add;
+              count++;
+          }
+          for (var k in vals) {
+              var parts;
+              if (k.indexOf(OID.phys) === 0) {
+                  parts = k.substring(OID.phys.length).split('.');   // ifIndex.type.len.a.b.c.d
+                  if (parts.length === 7 && parts[1] === '1' && parts[2] === '4') {
+                      put(macOf(k), parts.slice(3).join('.'));
+                  }
+              }
+              else if (k.indexOf(OID.media) === 0) {
+                  parts = k.substring(OID.media.length).split('.');  // ifIndex.a.b.c.d
+                  var type = String(vals[OID.mediaType + parts.join('.')] || '').match(/\d+/g);   // "invalid(2)" / "2"
+                  if (parts.length === 5 && !(type && parseInt(type[type.length - 1], 10) === 2)) {
+                      put(macOf(k), parts.slice(1).join('.'));
+                  }
+              }
+          }
+          return JSON.stringify({ v: 1, part: PART, parts: PARTS, m: map, trunc: trunc });
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: linklens.arp.walk
+      tags:
+      - tag: component
+        value: linklens
+      - tag: linklens
+        value: mac
+    discovery_rules:
+    - uuid: 2381897a4b9f4006ba4d7726ec988711
+      name: 'LinkLens: physical port discovery'
+      type: DEPENDENT
+      key: linklens.port.discovery
+      delay: '0'
+      lifetime: 7d
+      description: Ports from linklens.ports filtered by {$LINKLENS.IFTYPE.MATCHES} / {$LINKLENS.IFNAME.*}.
+      filter:
+        conditions:
+        - macro: '{#SHOW}'
+          value: ^1$
+          formulaid: A
+      item_prototypes:
+      - uuid: 9c16704e1b124280b93157899f4c0bbf
+        name: 'Port {#IFNAME}: Operational status'
+        type: DEPENDENT
+        key: linklens.if.oper[{#IFINDEX}]
+        delay: '0'
+        history: 30d
+        trends: '0'
+        valuemap:
+          name: IF-MIB::ifOperStatus
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.8.{#IFINDEX}
+          - '0'
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: linklens.walk
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: status
+      - uuid: 6f9d6c2106d2454c941d1f35a8e86278
+        name: 'Port {#IFNAME}: Admin status'
+        type: DEPENDENT
+        key: linklens.if.admin[{#IFINDEX}]
+        delay: '0'
+        history: 30d
+        trends: '0'
+        valuemap:
+          name: IF-MIB::ifAdminStatus
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.7.{#IFINDEX}
+          - '0'
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: linklens.walk
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: status
+      - uuid: be8dda2bdbf44ec9902f563797e5160f
+        name: 'Port {#IFNAME}: Speed'
+        type: DEPENDENT
+        key: linklens.if.speed[{#IFINDEX}]
+        delay: '0'
+        history: 7d
+        units: bps
+        description: ifHighSpeed (Mbps); ifSpeed when the port has no ifHighSpeed (no ifXTable, old SNMPv1 devices). Chosen per port by the discovery ({#SPEEDOID}, {#SPEEDMULT}); 0 when missing, and when ifSpeed is at its maximum 4294967295 ("see ifHighSpeed") on a port without ifHighSpeed.
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - '{#SPEEDOID}.{#IFINDEX}'
+          - '0'
+          error_handler: CUSTOM_VALUE
+          error_handler_params: '0'
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - '4294967294'
+          error_handler: CUSTOM_VALUE
+          error_handler_params: '0'
+        - type: MULTIPLIER
+          parameters:
+          - '{#SPEEDMULT}'
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: linklens.walk
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: speed
+      - uuid: ce4ed0cb896c488bbe2105a265f9838f
+        name: 'Port {#IFNAME}: Bits received'
+        type: DEPENDENT
+        key: linklens.if.in.bps[{#IFINDEX}]
+        delay: '0'
+        history: 7d
+        value_type: FLOAT
+        units: bps
+        description: 'ifHCInOctets (64-bit); ifInOctets (32-bit) when the port has no Counter64 (SNMPv1), chosen per port by the discovery. 32-bit counters wrap in ~34 s at 1 Gbps: lower {$LINKLENS.INTERVAL} on such hosts.'
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - '{#INOID}.{#IFINDEX}'
+          - '0'
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        - type: MULTIPLIER
+          parameters:
+          - '8'
+        master_item:
+          key: linklens.walk
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: traffic
+      - uuid: 1cb6bdce6e2c4af587a458ebbbc5a5e4
+        name: 'Port {#IFNAME}: Bandwidth utilization (in)'
+        type: CALCULATED
+        key: linklens.if.util.in[{#IFINDEX}]
+        delay: '{$LINKLENS.INTERVAL}'
+        history: 7d
+        value_type: FLOAT
+        units: '%'
+        params: 100*last(//linklens.if.in.bps[{#IFINDEX}])/(last(//linklens.if.speed[{#IFINDEX}])+(last(//linklens.if.speed[{#IFINDEX}])=0))
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: util
+      - uuid: ea03fb7761c44bbdacac905eba36e25d
+        name: 'Port {#IFNAME}: Bits sent'
+        type: DEPENDENT
+        key: linklens.if.out.bps[{#IFINDEX}]
+        delay: '0'
+        history: 7d
+        value_type: FLOAT
+        units: bps
+        description: 'ifHCOutOctets (64-bit); ifOutOctets (32-bit) when the port has no Counter64 (SNMPv1), chosen per port by the discovery. 32-bit counters wrap in ~34 s at 1 Gbps: lower {$LINKLENS.INTERVAL} on such hosts.'
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - '{#OUTOID}.{#IFINDEX}'
+          - '0'
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        - type: MULTIPLIER
+          parameters:
+          - '8'
+        master_item:
+          key: linklens.walk
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: traffic
+      - uuid: aded8ba4b6d84a2a80f01e769d24c6e4
+        name: 'Port {#IFNAME}: Bandwidth utilization (out)'
+        type: CALCULATED
+        key: linklens.if.util.out[{#IFINDEX}]
+        delay: '{$LINKLENS.INTERVAL}'
+        history: 7d
+        value_type: FLOAT
+        units: '%'
+        params: 100*last(//linklens.if.out.bps[{#IFINDEX}])/(last(//linklens.if.speed[{#IFINDEX}])+(last(//linklens.if.speed[{#IFINDEX}])=0))
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: util
+      - uuid: 92b1110c2ad8498a8684bf42d1b8e7bc
+        name: 'Port {#IFNAME}: Inbound errors'
+        type: DEPENDENT
+        key: linklens.if.in.errors[{#IFINDEX}]
+        delay: '0'
+        history: 7d
+        value_type: FLOAT
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.14.{#IFINDEX}
+          - '0'
+          error_handler: DISCARD_VALUE
+          error_handler_params: ''
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        units: errors/s
+        master_item:
+          key: linklens.walk
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: errors
+      - uuid: 42d418db078847c4b2f7d849e7dd7654
+        name: 'Port {#IFNAME}: Outbound errors'
+        type: DEPENDENT
+        key: linklens.if.out.errors[{#IFINDEX}]
+        delay: '0'
+        history: 7d
+        value_type: FLOAT
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.20.{#IFINDEX}
+          - '0'
+          error_handler: DISCARD_VALUE
+          error_handler_params: ''
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        units: errors/s
+        master_item:
+          key: linklens.walk
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: errors
+      - uuid: f5288cb08a61447eb0074228a4feb144
+        name: 'Port {#IFNAME}: Last day link up'
+        type: DEPENDENT
+        key: linklens.if.lastup[{#IFINDEX}]
+        delay: '0'
+        history: '{$LINKLENS.UNUSED.HISTORY}'
+        trends: '0'
+        units: unixtime
+        description: 'A value on each day the link was up (ifOperStatus up): the day (00:00 UTC), stored once a day. For the unused port inventory of LinkLens Pro.'
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.8.{#IFINDEX}
+          - '0'
+        - type: IN_RANGE
+          parameters:
+          - '1'
+          - '1.5'
+          error_handler: DISCARD_VALUE
+          error_handler_params: ''
+        - type: JAVASCRIPT
+          parameters:
+          - return Math.floor(Date.now() / 86400000) * 86400;
+        - type: DISCARD_UNCHANGED
+          parameters:
+          - ''
+        master_item:
+          key: linklens.walk
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: usage
+      - uuid: 602cec5770994f0ca149c463422904b4
+        name: 'Port {#IFNAME}: Last day with traffic'
+        type: DEPENDENT
+        key: linklens.if.lastused[{#IFINDEX}]
+        delay: '0'
+        history: '{$LINKLENS.UNUSED.HISTORY}'
+        trends: '0'
+        units: unixtime
+        description: 'A value on each day the port received at least {$LINKLENS.UNUSED.BPS} bps (one poll): the day (00:00 UTC), stored once a day. For the unused port inventory of LinkLens Pro.'
+        preprocessing:
+        - type: IN_RANGE
+          parameters:
+          - '{$LINKLENS.UNUSED.BPS}'
+          - ''
+          error_handler: DISCARD_VALUE
+          error_handler_params: ''
+        - type: JAVASCRIPT
+          parameters:
+          - return Math.floor(Date.now() / 86400000) * 86400;
+        - type: DISCARD_UNCHANGED
+          parameters:
+          - ''
+        master_item:
+          key: linklens.if.in.bps[{#IFINDEX}]
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: usage
+      - uuid: 320a3bf4e50f4a849fc1100ca2fef129
+        name: 'Port {#IFNAME}: LLDP neighbor'
+        type: DEPENDENT
+        key: linklens.nbr[{#IFINDEX}]
+        delay: '0'
+        history: '{$LINKLENS.HISTORY}'
+        value_type: CHAR
+        trends: '0'
+        description: Neighbor "sysname (port)" learned via LLDP (or CDP) on this port. Empty when nothing is connected.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - '$.ports[?(@.ifindex=={#IFINDEX})].nbr_label.first()'
+          error_handler: DISCARD_VALUE
+          error_handler_params: ''
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: linklens.ports.live
+        tags:
+        - tag: component
+          value: linklens
+        - tag: port
+          value: '{#IFNAME}'
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: linklens
+          value: neighbor
+      trigger_prototypes:
+      - uuid: 180c76532b1144ada9c68cbcb45ba268
+        expression: '{$LINKLENS.LINKDOWN.ENABLED:"{#IFNAME}"}=1 and last(/LinkLens LLDP by SNMP/linklens.if.oper[{#IFINDEX}])=2 and last(/LinkLens LLDP by SNMP/linklens.if.admin[{#IFINDEX}])=1 and (last(/LinkLens LLDP by SNMP/linklens.if.oper[{#IFINDEX}],#1)<>last(/LinkLens LLDP by SNMP/linklens.if.oper[{#IFINDEX}],#2))'
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: last(/LinkLens LLDP by SNMP/linklens.if.oper[{#IFINDEX}])<>2 or {$LINKLENS.LINKDOWN.ENABLED:"{#IFNAME}"}=0
+        name: 'Port {#IFNAME}: Link down'
+        priority: AVERAGE
+        manual_close: 'YES'
+        description: Port went down while admin status is up. Disable per port with {$LINKLENS.LINKDOWN.ENABLED:"<ifName>"}=0.
+        tags:
+        - tag: component
+          value: linklens
+        - tag: linklens
+          value: linkdown
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: port
+          value: '{#IFNAME}'
+      - uuid: 2ccce321bf6f4cbbb2db37ec3458fe2e
+        expression: '{$LINKLENS.NBRCHANGE.ENABLED}=1 and change(/LinkLens LLDP by SNMP/linklens.nbr[{#IFINDEX}])=1'
+        name: 'Port {#IFNAME}: LLDP neighbor changed to "{ITEM.LASTVALUE1}"'
+        type: MULTIPLE
+        priority: INFO
+        manual_close: 'YES'
+        description: Wiring change detected (one event per change). Resolves automatically on the next unchanged value (<=1h).
+        tags:
+        - tag: component
+          value: linklens
+        - tag: linklens
+          value: nbrchange
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: port
+          value: '{#IFNAME}'
+      - uuid: 8a907be6205541c49643164eab48d0b6
+        expression: (min(/LinkLens LLDP by SNMP/linklens.if.util.in[{#IFINDEX}],15m)>{$LINKLENS.UTIL.WARN} or min(/LinkLens LLDP by SNMP/linklens.if.util.out[{#IFINDEX}],15m)>{$LINKLENS.UTIL.WARN})
+        name: 'Port {#IFNAME}: High bandwidth usage (>{$LINKLENS.UTIL.WARN}%)'
+        priority: WARNING
+        manual_close: 'YES'
+        tags:
+        - tag: component
+          value: linklens
+        - tag: linklens
+          value: util
+        - tag: ifindex
+          value: '{#IFINDEX}'
+        - tag: port
+          value: '{#IFNAME}'
+      graph_prototypes:
+      - uuid: 203de5aeb72d47d6ab95c7da718e6e08
+        name: 'Port {#IFNAME}: Traffic'
+        graph_items:
+        - color: 1A7C11
+          item:
+            host: LinkLens LLDP by SNMP
+            key: linklens.if.in.bps[{#IFINDEX}]
+        - sortorder: '1'
+          color: 2774A4
+          item:
+            host: LinkLens LLDP by SNMP
+            key: linklens.if.out.bps[{#IFINDEX}]
+      master_item:
+        key: linklens.ports
+      lld_macro_paths:
+      - lld_macro: '{#IFINDEX}'
+        path: '$.ifindex'
+      - lld_macro: '{#IFNAME}'
+        path: '$.name'
+      - lld_macro: '{#IFDESCR}'
+        path: '$.descr'
+      - lld_macro: '{#IFALIAS}'
+        path: '$.alias'
+      - lld_macro: '{#IFTYPE}'
+        path: '$.type'
+      - lld_macro: '{#SHOW}'
+        path: '$.show'
+      - lld_macro: '{#INOID}'
+        path: '$.in_oid'
+      - lld_macro: '{#OUTOID}'
+        path: '$.out_oid'
+      - lld_macro: '{#SPEEDOID}'
+        path: '$.speed_oid'
+      - lld_macro: '{#SPEEDMULT}'
+        path: '$.speed_mult'
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - port discovery rows (linklens.ports JSON -> LLD rows with the OIDs of the per-port items).
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          // The per-port items read their values natively from the walk (SNMP walk value). The OIDs are chosen here, once per
+          // discovery, instead of a JavaScript step per item and poll (a 2,304-port switch would run 6,912 scripts per poll,
+          // each with its own copy in the Zabbix configuration cache).
+          var d = JSON.parse(value), rows = [];
+          for (var i = 0; i < d.ports.length; i++) {
+              var p = d.ports[i];
+              var hc = p.hc !== 0, hs = p.hs !== 0; // older JSON without the flags: 64-bit counters, ifHighSpeed
+              rows.push({
+                  ifindex: p.ifindex, name: p.name, descr: p.descr, alias: p.alias, type: p.type, show: p.show,
+                  in_oid: hc ? '1.3.6.1.2.1.31.1.1.1.6' : '1.3.6.1.2.1.2.2.1.10',    // ifHCInOctets / ifInOctets
+                  out_oid: hc ? '1.3.6.1.2.1.31.1.1.1.10' : '1.3.6.1.2.1.2.2.1.16',  // ifHCOutOctets / ifOutOctets
+                  speed_oid: hs ? '1.3.6.1.2.1.31.1.1.1.15' : '1.3.6.1.2.1.2.2.1.5', // ifHighSpeed (Mbps) / ifSpeed (bps)
+                  speed_mult: hs ? 1000000 : 1
+              });
+          }
+          return JSON.stringify(rows);
+    - uuid: 1ac68dbefa39410ca33732b86ee34f6f
+      name: 'LinkLens: port table parts'
+      type: DEPENDENT
+      key: linklens.ports.parts
+      delay: '0'
+      lifetime: 1d
+      description: 'One item per part of the port table: Zabbix keeps at most 65,535 bytes of a text value, so the table of a large switch is stored in parts of about 48 KB (one part up to about 150 ports).'
+      master_item:
+        key: linklens.ports.live
+      lld_macro_paths:
+      - lld_macro: '{#PART}'
+        path: '$.part'
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LinkLens for Zabbix - split the ports JSON (linklens.ports.live) into parts that fit a Zabbix text value.
+          // Zabbix keeps at most 65,535 bytes of a text value: a switch with more than about 200 ports does not fit into one.
+          // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+          // PART is injected by tools/build_template.py: '' in the parts discovery rule (returns one LLD row per part),
+          // '{#PART}' in the part item prototype (returns that part). Both split the same value the same way.
+          var PART = '';
+          var BUDGET = 48000; // UTF-8 bytes of port entries per part: leaves room for the wrapper and the host data
+
+          function utf8Len(s) {
+              try { return unescape(encodeURIComponent(s)).length; } catch (e) { return s.length * 3; }
+          }
+
+          var d = JSON.parse(value), parts = [[]], size = 0;
+          for (var i = 0; i < d.ports.length; i++) {
+              var s = JSON.stringify(d.ports[i]), n = utf8Len(s) + 1;
+              if (size + n > BUDGET && parts[parts.length - 1].length > 0) {
+                  parts.push([]);
+                  size = 0;
+              }
+              parts[parts.length - 1].push(s);
+              size += n;
+          }
+
+          if (PART === '') {
+              var rows = [];
+              for (var r = 0; r < parts.length; r++) { rows.push({ part: String(r) }); }
+              return JSON.stringify(rows);
+          }
+          // part 0 also carries the host data; a part beyond the current count (the switch got smaller) is empty until
+          // the discovery rule removes it. "parts" lets the reader ignore such leftovers.
+          var k = parseInt(PART, 10);
+          var out = '{"v":1,"part":' + k + ',"parts":' + parts.length;
+          if (k === 0) {
+              out += ',"local":' + JSON.stringify(d.local || {}) + ',"lldp_unmapped":' + (d.lldp_unmapped || 0);
+          }
+          return out + ',"ports":[' + (k < parts.length ? parts[k].join(',') : '') + ']}';
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      item_prototypes:
+      - uuid: 6e6e04594ec6418bbcd5305cc038d8c7
+        name: 'LinkLens: port table, part {#PART} (JSON)'
+        type: DEPENDENT
+        key: linklens.ports.part[{#PART}]
+        delay: '0'
+        history: '{$LINKLENS.HISTORY}'
+        value_type: TEXT
+        trends: '0'
+        description: Part of the normalized port / LLDP neighbor table, read by the LinkLens frontend module and CLI. Stored only when changed (heartbeat 1h), so history doubles as a wiring change log.
+        preprocessing:
+        - type: JAVASCRIPT
+          parameters:
+          - |
+            // LinkLens for Zabbix - split the ports JSON (linklens.ports.live) into parts that fit a Zabbix text value.
+            // Zabbix keeps at most 65,535 bytes of a text value: a switch with more than about 200 ports does not fit into one.
+            // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
+            // PART is injected by tools/build_template.py: '' in the parts discovery rule (returns one LLD row per part),
+            // '{#PART}' in the part item prototype (returns that part). Both split the same value the same way.
+            var PART = '{#PART}';
+            var BUDGET = 48000; // UTF-8 bytes of port entries per part: leaves room for the wrapper and the host data
+
+            function utf8Len(s) {
+                try { return unescape(encodeURIComponent(s)).length; } catch (e) { return s.length * 3; }
+            }
+
+            var d = JSON.parse(value), parts = [[]], size = 0;
+            for (var i = 0; i < d.ports.length; i++) {
+                var s = JSON.stringify(d.ports[i]), n = utf8Len(s) + 1;
+                if (size + n > BUDGET && parts[parts.length - 1].length > 0) {
+                    parts.push([]);
+                    size = 0;
+                }
+                parts[parts.length - 1].push(s);
+                size += n;
+            }
+
+            if (PART === '') {
+                var rows = [];
+                for (var r = 0; r < parts.length; r++) { rows.push({ part: String(r) }); }
+                return JSON.stringify(rows);
+            }
+            // part 0 also carries the host data; a part beyond the current count (the switch got smaller) is empty until
+            // the discovery rule removes it. "parts" lets the reader ignore such leftovers.
+            var k = parseInt(PART, 10);
+            var out = '{"v":1,"part":' + k + ',"parts":' + parts.length;
+            if (k === 0) {
+                out += ',"local":' + JSON.stringify(d.local || {}) + ',"lldp_unmapped":' + (d.lldp_unmapped || 0);
+            }
+            return out + ',"ports":[' + (k < parts.length ? parts[k].join(',') : '') + ']}';
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: linklens.ports.live
+        tags:
+        - tag: component
+          value: linklens
+        - tag: linklens
+          value: ports
+    tags:
+    - tag: component
+      value: linklens
+    macros:
+    - macro: '{$LINKLENS.INTERVAL}'
+      value: 1m
+      description: SNMP walk interval (traffic resolution). Larger = less device load.
+    - macro: '{$LINKLENS.HISTORY}'
+      value: 90d
+      description: History of port/neighbor JSON (wiring change log).
+    - macro: '{$LINKLENS.IFTYPE.MATCHES}'
+      value: ^(6|62|69|117)$
+      description: ifType regex of physical ports. No backslashes.
+    - macro: '{$LINKLENS.IFNAME.MATCHES}'
+      value: .*
+      description: ifName regex to include. No backslashes or quotes.
+    - macro: '{$LINKLENS.IFNAME.NOT_MATCHES}'
+      value: ^(Vl|Vlan|vlan|VLAN|Lo|lo|Null|Nu|Po|Port-channel|port-channel|Tunnel|Tu|StackPort|StackSub|CPU|Bluetooth|bridge|Bridge|cmif[0-9]|enif[0-9]|swif[0-9])
+      description: 'ifName regex to exclude (cmif / enif / swif: internal interfaces of ZyXEL ZyNOS). No backslashes or quotes.'
+    - macro: '{$LINKLENS.LLDPV2.OID}'
+      value: '1.3.111.2.802.1.1.13.1'
+      description: 'LLDP-V2-MIB subtree walked by linklens.walk. SNMPv1 hosts: set to 1.3.6.1.2.1.1.5 (sysName, walked anyway): with SNMPv1 the device answers noSuchName past its last OID and the whole walk fails. SNMPv1 is not recommended.'
+    - macro: '{$LINKLENS.LLDP.LOCALPORT.MODE}'
+      value: auto
+      description: 'lldpLocPortNum mapping: auto (name, then ifIndex) | name | ifindex'
+    - macro: '{$LINKLENS.LINKDOWN.ENABLED}'
+      value: '1'
+      description: Link down trigger. Context per ifName is supported.
+    - macro: '{$LINKLENS.NBRCHANGE.ENABLED}'
+      value: '1'
+      description: LLDP neighbor change trigger.
+    - macro: '{$LINKLENS.UTIL.WARN}'
+      value: '80'
+      description: Bandwidth utilization warning threshold (%).
+    - macro: '{$LINKLENS.UNUSED.BPS}'
+      value: '10000'
+      description: 'Unused port inventory: received bps (one poll) that count as a day with traffic.'
+    - macro: '{$LINKLENS.UNUSED.HISTORY}'
+      value: 400d
+      description: 'Unused port inventory: how long the days of use are kept.'
+    - macro: '{$LINKLENS.MAC.INTERVAL}'
+      value: 10m
+      description: MAC address table / ARP table / IP address walk interval (devices without LLDP and the L3 view on the map).
+    - macro: '{$LINKLENS.MAC.HISTORY}'
+      value: 7d
+      description: History of the MAC address table / ARP table / IP address JSON.
+    valuemaps:
+    - uuid: 151eb693ede144618d4a6c3d0a778227
+      name: IF-MIB::ifOperStatus
+      mappings:
+      - value: '1'
+        newvalue: up
+      - value: '2'
+        newvalue: down
+      - value: '3'
+        newvalue: testing
+      - value: '4'
+        newvalue: unknown
+      - value: '5'
+        newvalue: dormant
+      - value: '6'
+        newvalue: notPresent
+      - value: '7'
+        newvalue: lowerLayerDown
+    - uuid: 4abe342e74ec449fa784578461db58d6
+      name: IF-MIB::ifAdminStatus
+      mappings:
+      - value: '1'
+        newvalue: up
+      - value: '2'
+        newvalue: down
+      - value: '3'
+        newvalue: testing

@@ -1,0 +1,450 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Copyright (c) 2026 Kionas Inc. */
+/* LinkLens for Zabbix
+ * Colors follow the Zabbix theme: Zabbix renders <html theme=".." color-scheme="light|dark">. Themes: blue-theme,
+ * dark-theme, hc-light, hc-dark (7.0 and later); blue-classic-theme, dark-blue-theme, dark-classic-theme (8.0).
+ * The "classic" themes have the colors of blue-theme / dark-theme (only the font differs); a theme not known here gets
+ * the light or dark tokens from its color-scheme. The same theme selectors are used by the map (linklens_map.js).
+ * Tokens live on <html> so that elements attached to <body> (tooltip, dialogs, toasts) get them too.
+ * Values are taken from the Zabbix theme stylesheets (page, containers, borders, links, buttons, status colors).
+ */
+html {
+	/* blue-theme, blue-classic-theme (default) */
+	--ll-page: #ebeef0;
+	--ll-card: #ffffff;
+	--ll-border: #dfe4e7;
+	--ll-border-strong: #acbbc2;
+	--ll-text: #1f2c33;
+	--ll-dim: #768d99;
+	--ll-hover: #f3f6f8;
+	--ll-link: #0275b8;
+	--ll-accent: #0275b8;
+	--ll-accent-text: #ffffff;
+	--ll-accent-hover: #02659f;
+	--ll-input-bg: #ffffff;
+	--ll-ok: #2f8f3a;
+	--ll-info: #1f5fa8;
+	--ll-warn: #a25e00;
+	--ll-bad: #d64e4e;
+	--ll-tip-bg: #ffffff;
+	--ll-tip-text: #1f2c33;
+	--ll-tip-dim: #768d99;
+	--ll-tip-border: #ccd5d9;
+	--ll-shadow: rgba(0, 0, 0, .18);
+	--ll-swatch-border: rgba(0, 0, 0, .25);
+	--ll-chg-bg: rgba(255, 196, 0, .35);
+	--ll-note-bg: rgba(255, 196, 0, .12);
+	--ll-note-border: #e6a100;
+	/* front panel */
+	--ll-port-up: #34af67;
+	--ll-port-down: #aab4be;
+	--ll-port-admin: #4a5560;
+	--ll-port-admin-stroke: #11171c;
+	--ll-port-unknown: #dfe4e8;
+	--ll-port-stroke: #11171c;
+	--ll-port-num: #e8edf1;
+	--ll-port-sel: #ffd400;
+	--ll-nbr: #1f78d1;
+	--ll-chassis: #2f3a44;
+	--ll-chassis-stroke: #1d252c;
+	--ll-grp-label: #b9c3cb;
+	--ll-led: #39424a;
+	--ll-led-on: #b6ff9e;
+}
+/* dark-theme, dark-classic-theme and any other dark theme */
+html[color-scheme="dark"], html[theme="dark-theme"], html[theme="dark-classic-theme"] {
+	--ll-page: #0e1012;
+	--ll-card: #2b2b2b;
+	--ll-border: #383838;
+	--ll-border-strong: #4f4f4f;
+	--ll-text: #f2f2f2;
+	--ll-dim: #9aa5ad;
+	--ll-hover: #343434;
+	--ll-link: #4796c4;
+	--ll-accent: #4796c4;
+	--ll-accent-text: #ffffff;
+	--ll-accent-hover: #3a83ad;
+	--ll-input-bg: #383838;
+	--ll-ok: #59db8f;
+	--ll-info: #6fb3e0;
+	--ll-warn: #f0a830;
+	--ll-bad: #e45959;
+	--ll-tip-bg: #2b2b2b;
+	--ll-tip-text: #f2f2f2;
+	--ll-tip-dim: #9aa5ad;
+	--ll-tip-border: #4f4f4f;
+	--ll-shadow: rgba(0, 0, 0, .55);
+	--ll-swatch-border: rgba(255, 255, 255, .25);
+	--ll-chg-bg: rgba(255, 196, 0, .28);
+	--ll-note-bg: rgba(255, 196, 0, .10);
+	--ll-note-border: #f0a830;
+	--ll-port-up: #2f9f5e;
+	--ll-port-down: #6b7680;
+	--ll-port-admin: #2b3036;
+	--ll-port-admin-stroke: #8d99a2;
+	--ll-port-unknown: #50575d;
+	--ll-port-stroke: #000000;
+	--ll-port-num: #e6e6e6;
+	--ll-nbr: #4796c4;
+	--ll-chassis: #161a1d;
+	--ll-chassis-stroke: #000000;
+	--ll-grp-label: #8d99a2;
+	--ll-led: #2b3036;
+}
+/* Zabbix 8.0 "Dark blue": navy page and containers, blue borders and buttons */
+html[theme="dark-blue-theme"] {
+	--ll-page: #001833;
+	--ll-card: #001f42;
+	--ll-border: #003a7a;
+	--ll-border-strong: #0058bb;
+	--ll-text: #e5f1ff;
+	--ll-dim: #939ca4;
+	--ll-hover: #002a59;
+	--ll-link: #3d98ff;
+	--ll-accent: #0066d9;
+	--ll-accent-text: #e5f1ff;
+	--ll-accent-hover: #004fa8;
+	--ll-input-bg: #001f42;
+	--ll-ok: #51cf66;
+	--ll-info: #3d98ff;
+	--ll-warn: #f5c800;
+	--ll-bad: #ff6b6b;
+	--ll-tip-bg: #002247;
+	--ll-tip-text: #e5f1ff;
+	--ll-tip-dim: #939ca4;
+	--ll-tip-border: #003a7a;
+	--ll-shadow: rgba(0, 0, 0, .55);
+	--ll-swatch-border: rgba(229, 241, 255, .3);
+	--ll-chg-bg: rgba(245, 200, 0, .25);
+	--ll-note-bg: rgba(245, 200, 0, .10);
+	--ll-note-border: #f5c800;
+	--ll-port-up: #2f9f5e;
+	--ll-port-down: #5d7290;
+	--ll-port-admin: #0d2747;
+	--ll-port-admin-stroke: #7f9bbd;
+	--ll-port-unknown: #34507a;
+	--ll-port-stroke: #000a17;
+	--ll-port-num: #e5f1ff;
+	--ll-nbr: #3d98ff;
+	--ll-chassis: #00101f;
+	--ll-chassis-stroke: #003a7a;
+	--ll-grp-label: #93a8c2;
+	--ll-led: #0d2747;
+}
+html[theme="hc-light"] {
+	--ll-page: #ffffff;
+	--ll-card: #ffffff;
+	--ll-border: #9f9f9f;
+	--ll-border-strong: #555555;
+	--ll-text: #000000;
+	--ll-dim: #333333;
+	--ll-hover: #f0f0f0;
+	--ll-link: #000000;
+	--ll-accent: #555555;
+	--ll-accent-text: #ffffff;
+	--ll-accent-hover: #000000;
+	--ll-input-bg: #ffffff;
+	--ll-ok: #006600;
+	--ll-info: #003f9e;
+	--ll-warn: #7a4100;
+	--ll-bad: #990000;
+	--ll-tip-bg: #ffffff;
+	--ll-tip-text: #000000;
+	--ll-tip-dim: #333333;
+	--ll-tip-border: #000000;
+	--ll-shadow: rgba(0, 0, 0, .3);
+	--ll-swatch-border: #000000;
+	--ll-chg-bg: #ffe066;
+	--ll-note-bg: #fff8d6;
+	--ll-note-border: #000000;
+	--ll-port-up: #009900;
+	--ll-port-down: #9f9f9f;
+	--ll-port-admin: #555555;
+	--ll-port-admin-stroke: #ffffff;
+	--ll-port-unknown: #e0e0e0;
+	--ll-port-stroke: #ffffff;
+	--ll-port-num: #ffffff;
+	--ll-nbr: #0050ff;
+	--ll-chassis: #000000;
+	--ll-chassis-stroke: #000000;
+	--ll-grp-label: #ffffff;
+	--ll-led: #555555;
+}
+html[theme="hc-dark"] {
+	--ll-page: #111111;
+	--ll-card: #000000;
+	--ll-border: #444444;
+	--ll-border-strong: #e0e0e0;
+	--ll-text: #ffffff;
+	--ll-dim: #cacaca;
+	--ll-hover: #1f1f1f;
+	--ll-link: #f8f8f8;
+	--ll-accent: #e0e0e0;
+	--ll-accent-text: #000000;
+	--ll-accent-hover: #ffffff;
+	--ll-input-bg: #383838;
+	--ll-ok: #23d545;
+	--ll-info: #8cc8ff;
+	--ll-warn: #ffb347;
+	--ll-bad: #ff5050;
+	--ll-tip-bg: #000000;
+	--ll-tip-text: #ffffff;
+	--ll-tip-dim: #cacaca;
+	--ll-tip-border: #ffffff;
+	--ll-shadow: rgba(0, 0, 0, .7);
+	--ll-swatch-border: #ffffff;
+	--ll-chg-bg: #5c4a00;
+	--ll-note-bg: #2a2200;
+	--ll-note-border: #ffb347;
+	--ll-port-up: #23d545;
+	--ll-port-down: #7d7d7d;
+	--ll-port-admin: #333333;
+	--ll-port-admin-stroke: #ffffff;
+	--ll-port-unknown: #cacaca;
+	--ll-port-stroke: #000000;
+	--ll-port-num: #ffffff;
+	--ll-nbr: #66b3ff;
+	--ll-chassis: #000000;
+	--ll-chassis-stroke: #ffffff;
+	--ll-grp-label: #ffffff;
+	--ll-led: #333333;
+}
+
+.pm-app {
+	color: var(--ll-text);
+	font-size: 12px;
+	margin-top: 8px;
+}
+/* top-aligned: a multiselect with selected items grows downwards; labels, inputs and buttons stay on their lines */
+.pm-filter { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; padding: 10px 12px;
+	border: 1px solid var(--ll-border); background: var(--ll-card); margin-bottom: 6px; }
+.pm-filter-field { display: flex; flex-direction: column; gap: 4px; }
+.pm-filter-buttons { display: flex; gap: 6px; }
+.pm-filter-label-spacer { visibility: hidden; }
+
+.pm-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+/* tabs at the left; status, auto refresh, refresh and the map generation at the right */
+.pm-toolbar .pm-status { margin-left: auto; }
+.pm-toolbar .pm-status:empty { margin-right: -8px; }
+.pm-seg { display: inline-flex; border: 1px solid var(--ll-border-strong); border-radius: 4px; overflow: hidden;
+	box-sizing: border-box; height: 24px; }
+/* Zabbix themes give every <button> a fixed height (24px) and line-height (22px): vertical padding would push the
+   label down, so center it with flexbox instead and keep the padding horizontal only. The group (border included) is
+   24px high like the other toolbar controls; Zabbix 8.0 also rounds every button, so the segments are reset to square
+   corners (the group's own border-radius rounds the ends). */
+.pm-seg button { border: 0; background: var(--ll-card); color: var(--ll-text); padding: 0 14px; cursor: pointer;
+	border-right: 1px solid var(--ll-border-strong); border-radius: 0; font-size: 12px; margin: 0;
+	display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; height: 22px; line-height: normal; }
+.pm-seg button:last-child { border-right: 0; }
+.pm-seg button:hover { background: var(--ll-hover); }
+.pm-seg button.active { background: var(--ll-accent); color: var(--ll-accent-text); }
+.pm-btn { border: 1px solid var(--ll-border-strong); background: var(--ll-card); color: var(--ll-text); padding: 0 12px;
+	border-radius: 4px; cursor: pointer; font-size: 12px;
+	display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; height: 24px; line-height: normal; }
+.pm-btn:hover { background: var(--ll-hover); }
+.pm-btn-primary { background: var(--ll-accent); border-color: var(--ll-accent); color: var(--ll-accent-text); }
+.pm-btn-primary:hover { background: var(--ll-accent-hover); border-color: var(--ll-accent-hover); }
+.pm-btn:disabled { opacity: .6; cursor: wait; }
+.pm-seg button:focus-visible, .pm-btn:focus-visible { outline: 2px solid var(--ll-accent); outline-offset: 1px; }
+/* select boxes and inputs: as high as the buttons (24px), 1px border and 4px corners like them; the map's are the same
+   (linklens_map.js: .pmx-sel-layout / .pmx-search) */
+.pm-refresh, .pm-search, .pm-input { box-sizing: border-box; height: 24px; padding: 0 6px; border-radius: 4px; font-size: 12px;
+	background: var(--ll-input-bg); color: var(--ll-text); border: 1px solid var(--ll-border-strong); }
+.pm-refresh:focus, .pm-search:focus, .pm-input:focus { border-color: var(--ll-accent); outline: none; }
+/* a label before its control ("Auto refresh", "From", "Unused for") */
+.pm-field { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--ll-dim); }
+.pm-status { color: var(--ll-dim); }
+.pm-error { color: var(--ll-bad) !important; font-weight: bold; }
+.pm-dim { color: var(--ll-dim); }
+.pm-empty { padding: 24px; color: var(--ll-dim); text-align: center; }
+.pm-app a { color: var(--ll-link); }
+html[theme^="hc-"] .pm-app a { text-decoration: underline; }
+
+.pm-summary { display: flex; flex-wrap: wrap; gap: 18px; padding: 8px 12px; border: 1px solid var(--ll-border);
+	background: var(--ll-card); border-radius: 4px; margin-bottom: 10px; }
+.pm-summary b { font-size: 15px; margin-right: 2px; }
+.pm-c-up b { color: var(--ll-ok); }
+.pm-c-down b { color: var(--ll-dim); }
+.pm-c-nbr b { color: var(--ll-info); }
+.pm-c-prob, .pm-c-prob b { color: var(--ll-bad); }
+
+/* legend */
+.pm-legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 4px 0 10px; color: var(--ll-dim); }
+.pm-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.pm-sw { display: inline-block; width: 18px; height: 13px; border-radius: 2px; border: 1px solid var(--ll-swatch-border); }
+.pm-sw.pm-p-up { background: var(--ll-port-up); }
+.pm-sw.pm-p-down { background: var(--ll-port-down); }
+.pm-sw.pm-p-admin-down { background: var(--ll-port-admin); }
+.pm-sw.pm-p-unknown { background: var(--ll-port-unknown); }
+.pm-sw-nbr { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ll-nbr);
+	border: 1px solid var(--ll-card); box-shadow: 0 0 0 1px var(--ll-swatch-border); }
+.pm-sw-prob { display: inline-block; width: 16px; height: 12px; border: 2px solid var(--ll-bad); border-radius: 2px; }
+
+/* host card */
+.pm-card { background: var(--ll-card); border: 1px solid var(--ll-border); border-radius: 6px; padding: 10px 12px;
+	margin-bottom: 12px; transition: box-shadow .3s; }
+.pm-card.pm-flash { box-shadow: 0 0 0 3px var(--ll-accent); }
+.pm-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px; }
+.pm-host { font-size: 14px; font-weight: bold; }
+.pm-badge { padding: 1px 8px; border-radius: 10px; font-size: 11px; color: var(--ll-ok);
+	background: color-mix(in srgb, var(--ll-ok) 15%, transparent); }
+.pm-badge-nbr { color: var(--ll-info); background: color-mix(in srgb, var(--ll-info) 14%, transparent); }
+.pm-badge-warn { color: var(--ll-warn); background: color-mix(in srgb, var(--ll-warn) 17%, transparent); }
+.pm-badge-mnt { color: var(--ll-warn); background: color-mix(in srgb, var(--ll-warn) 28%, transparent); }
+html[theme^="hc-"] .pm-badge { background: transparent; border: 1px solid currentColor; }
+.pm-panel-wrap { overflow-x: auto; }
+.pm-panel { display: block; }
+.pm-chassis { fill: var(--ll-chassis); stroke: var(--ll-chassis-stroke); stroke-width: 2; }
+.pm-grp-label { fill: var(--ll-grp-label); font-size: 10px; }
+.pm-port { cursor: pointer; outline: none; }
+.pm-port-body { fill: var(--ll-port-unknown); stroke: var(--ll-port-stroke); stroke-width: 1; }
+.pm-p-up .pm-port-body { fill: var(--ll-port-up); }
+.pm-p-down .pm-port-body { fill: var(--ll-port-down); }
+.pm-p-admin-down .pm-port-body { fill: var(--ll-port-admin); stroke: var(--ll-port-admin-stroke); stroke-dasharray: 3 2; }
+.pm-notch { fill: rgba(0, 0, 0, .35); }
+.pm-led { fill: var(--ll-led); }
+.pm-p-up .pm-led { fill: var(--ll-led-on); }
+.pm-nbr-dot { fill: var(--ll-nbr); stroke: #fff; stroke-width: 1.2; }
+.pm-port-num { fill: var(--ll-port-num); font-size: 9.5px; text-anchor: middle; pointer-events: none; }
+.pm-port:hover .pm-port-body, .pm-port:focus .pm-port-body { stroke: #fff; stroke-width: 2; }
+html[theme="hc-light"] .pm-port:hover .pm-port-body, html[theme="hc-light"] .pm-port:focus .pm-port-body { stroke: var(--ll-port-sel); }
+.pm-port.pm-sel .pm-port-body { stroke: var(--ll-port-sel); stroke-width: 3; }
+.pm-port.pm-prob .pm-port-body { stroke: var(--ll-bad); stroke-width: 3; }
+
+.pm-detail:not(:empty) { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--ll-border); border-radius: 4px;
+	background: var(--ll-hover); }
+.pm-detail-head { margin-bottom: 6px; font-size: 13px; }
+.pm-detail-head a { margin-left: 8px; font-size: 12px; }
+.pm-kv { border-collapse: collapse; margin-bottom: 6px; }
+.pm-kv th { text-align: left; color: var(--ll-dim); font-weight: normal; padding: 2px 6px 2px 0; white-space: nowrap; }
+.pm-kv td { padding: 2px 16px 2px 0; white-space: nowrap; }
+
+.pm-conn { margin-top: 8px; }
+.pm-conn summary { cursor: pointer; color: var(--ll-dim); margin-bottom: 4px; }
+.pm-conn-wrap { overflow-x: auto; }
+
+/* tables */
+.pm-table { border-collapse: collapse; width: 100%; }
+.pm-table th { text-align: left; font-weight: normal; color: var(--ll-dim); border-bottom: 2px solid var(--ll-border);
+	padding: 4px 8px; white-space: nowrap; }
+/* cells stay on one line (host names, speeds, "80.33 Mbps", "admin-down"); free text (descriptions, VLAN lists, neighbors,
+   acknowledgements) wraps (.pm-wrap). A table wider than its box scrolls (.pm-table-wrap / .pm-panel-wrap). */
+.pm-table td { border-bottom: 1px solid var(--ll-border); padding: 3px 8px; vertical-align: top; white-space: nowrap; }
+.pm-table td.pm-wrap { white-space: normal; min-width: 8em; overflow-wrap: break-word; }
+.pm-table td.pm-vlans { max-width: 260px; }
+.pm-table tbody tr:hover { background: var(--ll-hover); }
+.pm-list th[data-sort] { cursor: pointer; user-select: none; }
+.pm-table-wrap { overflow-x: auto; background: var(--ll-card); border: 1px solid var(--ll-border); border-radius: 4px; }
+.pm-count { padding: 6px 8px; }
+.pm-row-prob td { background: color-mix(in srgb, var(--ll-bad) 9%, transparent); }
+.pm-row-add td { background: color-mix(in srgb, var(--ll-ok) 16%, transparent); }
+.pm-row-chg td.pm-cell-chg { background: var(--ll-chg-bg); }
+/* a changed cell as a diff: "− before" (struck out) over "+ now" */
+.pm-diff-old, .pm-diff-new { display: flex; align-items: baseline; text-decoration: none; }
+.pm-diff-old { color: var(--ll-dim); }
+.pm-diff-old .pm-diff-val { text-decoration: line-through; }
+.pm-diff-old .pm-st { opacity: .75; }
+.pm-diff-new { font-weight: bold; }
+.pm-diff-sign { flex: none; width: 1.1em; font-weight: bold; }
+.pm-diff-old .pm-diff-sign { color: var(--ll-bad); }
+.pm-diff-new .pm-diff-sign { color: var(--ll-ok); }
+.pm-diff-empty { color: var(--ll-dim); font-weight: normal; }
+.pm-row-del td { background: color-mix(in srgb, var(--ll-bad) 13%, transparent); text-decoration: line-through; color: var(--ll-dim); }
+html[theme^="hc-"] .pm-row-add td { box-shadow: inset 3px 0 0 var(--ll-ok); }
+html[theme^="hc-"] .pm-row-chg td.pm-cell-chg { outline: 2px solid var(--ll-warn); outline-offset: -2px; }
+html[theme^="hc-"] .pm-row-del td { box-shadow: inset 3px 0 0 var(--ll-bad); }
+.pm-st { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 11px; }
+.pm-st-up { color: var(--ll-ok); background: color-mix(in srgb, var(--ll-ok) 18%, transparent); }
+.pm-st-down { color: var(--ll-dim); background: color-mix(in srgb, var(--ll-dim) 20%, transparent); }
+.pm-st-admin-down { background: var(--ll-port-admin); color: #fff; }
+.pm-st-unknown { color: var(--ll-dim); background: color-mix(in srgb, var(--ll-dim) 12%, transparent); }
+html[theme^="hc-"] .pm-st { border: 1px solid currentColor; }
+.pm-ubar { display: inline-block; width: 46px; height: 7px; background: color-mix(in srgb, var(--ll-dim) 25%, transparent);
+	border-radius: 3px; vertical-align: middle; overflow: hidden; }
+.pm-ubar span { display: block; height: 100%; }
+
+/* controls of a tab: filters at the left, then the actions (CSV), the pager at the right end */
+.pm-list-ctl, .pm-topo-ctl { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-bottom: 8px; }
+.pm-list-ctl label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+.pm-list-ctl label.pm-field { cursor: default; }
+.pm-list-ctl input[type=checkbox] { margin: 0; }
+.pm-ctl-sep { width: 1px; height: 20px; background: var(--ll-border-strong); }
+.pm-search { width: 300px; }
+/* paging (front panel cards / port list rows) */
+.pm-pager { display: inline-flex; align-items: center; gap: 6px; }
+.pm-list-ctl .pm-pager { margin-left: auto; }
+.pm-pager .pm-page-size { width: auto; }
+.pm-pager .pm-btn { min-width: 28px; padding: 0 6px; font-size: 15px; }
+.pm-pager .pm-btn:disabled { cursor: default; opacity: .4; }
+.pm-pager-range { min-width: 90px; text-align: center; font-variant-numeric: tabular-nums; }
+.pm-pager-row { display: flex; justify-content: flex-end; }
+/* the upper pager of a table: at the right end of the tab's controls */
+.pm-pager-slot { margin-left: auto; }
+.pm-pager-slot:empty { display: none; }
+.pm-pager-row:not(:empty) { margin-bottom: 8px; }
+.pm-pager-bottom:not(:empty) { margin: 8px 0 0; }
+.pm-notice { display: none; padding: 6px 10px; margin-bottom: 10px; border-left: 4px solid var(--ll-note-border);
+	background: var(--ll-note-bg); }
+.pm-diff-info { display: none; padding: 6px 10px; margin-bottom: 8px; border-left: 4px solid var(--ll-note-border);
+	background: var(--ll-note-bg); }
+
+/* cabling change history (Pro) */
+.pm-hist-hint { margin-bottom: 8px; font-size: 12px; }
+.pm-hist-info { padding: 6px 10px; margin-bottom: 8px; border-left: 4px solid var(--ll-border-strong); background: var(--ll-card); }
+.pm-hist td { vertical-align: top; }
+/* neighbors ("core-sw02.example.local (Te1/1/4)") on one or two lines, not squeezed by long acknowledgement messages */
+.pm-hist td.pm-wrap { min-width: 16em; }
+.pm-hist td.pm-hist-acks { min-width: 18em; }
+.pm-hist-kind { display: inline-block; padding: 0 6px; border-radius: 3px; white-space: nowrap; }
+.pm-hist-connected { color: var(--ll-ok); background: color-mix(in srgb, var(--ll-ok) 16%, transparent); }
+.pm-hist-disconnected { color: var(--ll-bad); background: color-mix(in srgb, var(--ll-bad) 13%, transparent); }
+.pm-hist-changed { color: var(--ll-warn); background: var(--ll-chg-bg); }
+.pm-hist-unack { color: var(--ll-bad); font-weight: bold; }
+.pm-hist-ack + .pm-hist-ack { margin-top: 3px; }
+html[theme^="hc-"] .pm-hist-kind { outline: 1px solid currentColor; }
+
+/* unused port inventory (Pro) */
+/* per host: as wide as its table (not a box over the whole width with an empty right part) */
+.pm-unused-sum { width: fit-content; max-width: 100%; box-sizing: border-box; }
+.pm-unused-sum:not(:empty) { margin-bottom: 10px; max-height: 260px; overflow-y: auto; }
+.pm-unused-sum:empty { display: none; }
+.pm-unused-hosts { width: auto; }
+.pm-unused-hosts th:first-child { min-width: 14em; }
+.pm-unused-hosts th:not(:first-child) { min-width: 8em; text-align: right; }
+.pm-unused .pm-num, .pm-unused-hosts td:not(:first-child) { text-align: right; }
+.pm-unused-down { color: var(--ll-bad); background: color-mix(in srgb, var(--ll-bad) 13%, transparent); }
+.pm-unused-idle { color: var(--ll-warn); background: var(--ll-chg-bg); }
+
+/* free edition: Pro features */
+.pm-pro { max-width: 640px; margin: 16px auto; padding: 14px 18px; border: 1px solid var(--ll-accent); border-radius: 6px;
+	background: var(--ll-card); line-height: 1.5; }
+.pm-list-ctl + .pm-pro { margin: 0 0 10px; }
+.pm-pro-title { font-weight: bold; font-size: 13px; margin-bottom: 6px; }
+.pm-pro-link { margin-top: 8px; }
+.pm-pro-badge { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 3px; font-size: 10px; line-height: 15px;
+	font-weight: bold; vertical-align: 1px; background: var(--ll-accent); color: var(--ll-accent-text); }
+.pm-seg button.active .pm-pro-badge, .pm-btn-primary .pm-pro-badge { background: var(--ll-accent-text); color: var(--ll-accent); }
+.pm-btn-pro:disabled { cursor: not-allowed; }
+
+/* tooltip (attached to <body>) */
+.pm-tooltip { position: absolute; z-index: 10000; display: none; max-width: 460px; background: var(--ll-tip-bg); color: var(--ll-tip-text);
+	border: 1px solid var(--ll-tip-border); padding: 8px 10px; border-radius: 5px; font-size: 12px;
+	box-shadow: 0 4px 14px var(--ll-shadow); pointer-events: none; }
+.pm-tooltip table { border-collapse: collapse; }
+.pm-tooltip th { color: var(--ll-tip-dim); font-weight: normal; text-align: left; padding: 1px 10px 1px 0; vertical-align: top;
+	white-space: nowrap; }
+.pm-tooltip td { padding: 1px 0; }
+.pm-tooltip .pm-dim { color: var(--ll-tip-dim); }
+.pm-tip-title { font-weight: bold; margin-bottom: 4px; }
+.pm-tooltip .pm-st-up { background: var(--ll-port-up); color: #fff; }
+.pm-tooltip .pm-st-down { background: var(--ll-port-down); color: #fff; }
+html[theme="hc-dark"] .pm-tooltip .pm-st-up, html[theme="hc-dark"] .pm-tooltip .pm-st-down { color: #000; }
+
+/* generate dialog */
+.pm-gen { border: 1px solid var(--ll-accent); background: var(--ll-card); border-radius: 6px; padding: 10px 14px; margin-bottom: 10px; }
+.pm-gen-title { font-weight: bold; font-size: 13px; margin-bottom: 8px; }
+.pm-gen-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 8px; }
+.pm-gen-row > span:first-child { width: 130px; color: var(--ll-dim); }
+.pm-gen-name { box-sizing: border-box; height: 24px; border-radius: 4px; background: var(--ll-input-bg); color: var(--ll-text);
+	border: 1px solid var(--ll-border-strong); padding: 0 6px; }
+.pm-gen-result ul { margin: 4px 0 0 18px; padding: 0; list-style: disc; }
