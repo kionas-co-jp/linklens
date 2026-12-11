@@ -1,0 +1,71 @@
+name: Device data not shown correctly
+description: LLDP neighbors or ports not shown correctly (English)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public.** To hide host names, IP addresses or MAC addresses, replace each value consistently, with the same replacement
+        wherever it appears (e.g. `tokyo-core01` → `sw-a`). Do not change the OIDs, the types (`STRING:`, ...) or the number of bytes in a `Hex-STRING:` value.
+  - type: input
+    id: zabbix
+    attributes:
+      label: Zabbix version and installation
+      description: If the device is monitored through a proxy, include the proxy version as well. Also mention any MIBs you added.
+      placeholder: e.g. 7.0.21, RHEL 9 packages, no MIBs added
+    validations:
+      required: true
+  - type: input
+    id: linklens
+    attributes:
+      label: LinkLens version
+      description: Shown in Data collection > Templates (template) and Administration > General > Modules (module).
+      placeholder: e.g. template 7.0-10, module 1.2.0
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Vendor, model, firmware version and SNMP version
+      placeholder: e.g. Cisco Catalyst 9300, IOS XE 17.9.4, SNMPv2c
+    validations:
+      required: true
+  - type: textarea
+    id: macros
+    attributes:
+      label: "{$LINKLENS.*} macros set on the host"
+      description: Write "None" if there are none.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Symptom
+      description: Which device and port, what should be shown, and what is shown instead. You can paste screenshots here.
+    validations:
+      required: true
+  - type: textarea
+    id: walk
+    attributes:
+      label: SNMP values of the device
+      description: |
+        Run `cli/linklens_snmpdump.sh` of LinkLens ([GitHub](https://github.com/kionas-co-jp/linklens/blob/main/cli/linklens_snmpdump.sh)) on the Zabbix server (or on the proxy, if the device is
+        monitored through one) and attach the `linklens-walk.txt` it writes here. It reads, in one run, every value LinkLens reads
+        and the private MIB of the maker of the device. If the neighbor device is also monitored by Zabbix, run it for that device
+        too and attach that file as well (optional).
+
+        ```bash
+        sh cli/linklens_snmpdump.sh -v2c -c public 192.0.2.10
+        sh cli/linklens_snmpdump.sh -v3 -l authPriv -u zabbix -a SHA -A <authpass> -x AES -X <privpass> 192.0.2.10
+        ```
+    validations:
+      required: true
+  - type: checkboxes
+    id: public
+    attributes:
+      label: Public disclosure
+      options:
+        - label: The contents of this issue and the attached files may be made public
+          required: true

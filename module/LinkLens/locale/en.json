@@ -1,0 +1,16 @@
+{
+	"lang": "en",
+	"name": "English",
+	"messages": {},
+	"one": {
+		"Create {n} hosts in Zabbix?": "Create {n} host in Zabbix?",
+		"Created {n} hosts.": "Created {n} host.",
+		"wrote {n} rows to {file}": "wrote {n} row to {file}",
+		"{n} LLDP connections": "{n} LLDP connection",
+		"{n} devices": "{n} device",
+		"{n} neighbors not in Zabbix": "{n} neighbor not in Zabbix",
+		"{n} ports": "{n} port",
+		"{n} problems": "{n} problem",
+		"{n} rows": "{n} row"
+	}
+}

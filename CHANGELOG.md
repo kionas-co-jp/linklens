@@ -1,0 +1,319 @@
+# Changelog
+
+## 1.5.1 (template 7.0-14)
+
+Import the new template after updating the module.
+
+- Front panel layouts: users whose role allows "Create and edit maps" can change how the ports of a device they have
+  write permission to are arranged on its front panel, with the pencil button of the device on the Front panel tab.
+  The editor shows the panel as it will be drawn, starting as it is drawn now, and the ports are rearranged in it.
+  They are in groups of the same name prefix (`Gi1/0/`, `Te1/1/`, ...): a group is moved by dragging its name onto
+  another one, the ports from a port on by dragging that port (next to another group they are a group of their own;
+  next to the ports before or after them, ports of that group); a click on a port hides it or starts a new group from
+  it. Below the panel is one set of settings, of all groups or of the group clicked in the panel: the rows of the
+  ports (two rows alternating, as before; two rows with the first half on top; one row), a gap after every so many
+  ports and the chassis: for all groups of a stack or a chassis with slots, one chassis or one per stack member or
+  slot (each first number of the port names, 2 in `Gi2/0/1`, on a chassis of its own, with its number; the
+  arrangement of one member is then used for all, so that a layout fits stacks of any size; onto a group of another
+  member or slot only what is dragged goes, and the members have arrangements of their own from then on); for one
+  group, its label and "Start a new chassis with this group". A layout is
+  saved for the model of the device (used for every device of the model) or for the host only (which comes first), and
+  can be deleted again; ports it does not name follow in the automatic arrangement. It is used for the front panels of every user and by the dashboard widget.
+  In LinkLens Pro the front panel maps of Zabbix map generation follow it too (the page, and the CLI command `maps`,
+  which reads the layouts from the layout directory). New actions
+  `linklens.panel.save` and `linklens.panel.delete` ("Create and edit maps" and write permission to the host; the
+  hosts of the view `face` have `editable` for such a user); the layouts are `panel_<hash>.php` files in the layout
+  directory. The automatic front panel is as before. 32 new messages in every language. `tests/test_panel.py` checks
+  how the page arranges the ports of a layout, and what the module saves of a layout.
+- Template 7.0-14: a very long text from a device (its description, the name of a VLAN or an LLDP capabilities value)
+  or from a CDP neighbor (Device ID, platform) could keep the preprocessing of the walk busy for seconds. These texts
+  are now cut to their length in the MIB before they are read.
+
+## 1.5.0 (template 7.0-13)
+
+Import the new template after updating the module.
+
+- SNMPv1 is no longer supported: use SNMPv2c or v3. The macro `{$LINKLENS.LLDPV2.OID}`, which SNMPv1 hosts needed,
+  stays: set to `1.3.6.1.2.1.1.5` it leaves LLDP-V2-MIB out of the walk on a host where that walk is slow.
+- Reporting problems: `cli/linklens_snmpdump.sh` reads, in one run, the SNMP values a report needs: every OID the
+  template reads and the private MIB of the maker of the device, each table stopped after 60 s or 20,000 lines and the
+  run after 5 minutes, with its progress shown. The guide ("Reporting problems": how to run it, its limits) and the
+  issue templates use it instead of a list of OIDs without the device model, the port details, the VLANs of Cisco, the
+  MAC address and ARP tables, the routes and the private MIBs. The guide has no section for developers any more.
+- Editions: the CSV export of the port list is a LinkLens Pro feature now, on the page (the "CSV" menu of the port
+  list) and in the CLI (`csv`, `snapshot`), like the comparison with an earlier CSV. In the free edition the "CSV" menu
+  shows "Export CSV" and "Load CSV to compare" marked "Pro" (they open the Pro notice) and the CLI commands end with
+  the Pro notice (exit code 2). The text of the Pro notice names the CSV export (every language).
+- Editions: the code of the Pro features is in files of their own, which the free edition does not have: on the page
+  `linklens_pro.js` (CSV export and comparison, change history, unused ports, location history, Zabbix map
+  generation), `linklens_map_pro.js` (JSON, draw.io and Excel exports of the map) and `linklens_pro.css` (their
+  styles); on the server the actions `linklens.csv` and `linklens.compare` (before: the views `csv` and `compare` of
+  `linklens.data`, which no longer has them); in the CLI the rows and files of the port CSV (in `linklens_pro.py`).
+  What only the dashboard widget uses is in the widget module: its map data (problems by the widget's filter, item
+  values, traffic over a time period: `includes/MapData.php`) and what it draws on the map (problem names, the
+  hosts to highlight, item values: `assets/js/linklens_map_overlays.js`). The build of the editions also checks that
+  the free edition defines no function that only Pro files use. The demo page of the public repository shows the
+  free edition.
+- Editions: the network devices not in Zabbix are in the free edition now: the list on the Find tab, "Add to Zabbix",
+  and the CLI command `discover` (with `--register`). The cron example of the free edition keeps its `discover` line.
+- Map: the "..." button is now "Export", with an icon and its name like "Display" beside it. Its menu is grouped by
+  use, with a line between the groups: "Save as image" and the draw.io and Excel exports; "Generate Zabbix maps"; the
+  JSON export and "Import layout from JSON". "Reset view" left the menu: "Fit to view" with the zoom buttons on the
+  map does the same. One new message in every language ("Export").
+- Map: "Generate Zabbix maps" moved from the toolbar of the page into the "Export" menu of the Map tab (users whose
+  role allows "Create and edit maps"; grayed out and marked "Pro" in the free edition). The dialog opens above the
+  map and closes when another tab is chosen.
+- Map (LinkLens Pro): "Export as Excel workbook" in the "Export" menu saves a document of the network as an .xlsx file,
+  in the language of the page (with the font Excel uses for Japanese, Korean and Chinese; right to left in Hebrew
+  and Persian; 43 new messages in every language), laid out as network documents usually are: a cover (A4
+  portrait, one page wide), the map image of the view shown (light colors, one A3 page), the device list
+  (management IP, model, product name, serial number, software version, port counts, host, host groups, system
+  description, Notes; the long texts wrap), the cabling table (one row per line of the physical view: End A and End
+  B side by side under their names, each with device, port, management IP, VLAN and tagged VLANs; then speed, LAG,
+  how the line was found, label, Notes) and one sheet per device: its fields (host, management IP, model, serial
+  number, host groups, software version) above its port management table (one row per physical port: port,
+  description, status, speed, port mode (trunk with tagged VLANs, else access), VLAN, tagged VLANs, under "Neighbor"
+  its name, port and management IP, and an empty Notes column to write in). Device names link to their sheets.
+  Every sheet starts with a dark title band (the port counts of a device on its sheet); the tables have a blue header
+  (two rows where columns are grouped: the group names above, merged over their columns) with a filter, light
+  borders and alternate rows shaded, no grid lines, port states in color (up green, down gray, disabled red) and the
+  Notes columns shaded as fields to write in. The header (and the device and port columns) stay in view when
+  scrolling; printed, the tables are landscape, fitted to the page width, with the header on every page. New action `linklens.workbook` (Pro). The "CSV" menu of the port list ends with a note that the workbook
+  (with the port management table of each device) is in the "Export" menu of the Map tab, marked "Pro" in the free
+  edition (one new message in every language).
+- Map editor: lines with right angles. A line's "Line shape" is "Curved" (as before: straight, or bent with the handle in
+  its middle) or "Right angle" (horizontal and vertical segments with rounded corners; the handle moves its middle
+  segment); "Right-angle lines" in the edit bar gives right angles to the lines whose shape was not chosen. Which way
+  a line turns first follows the arrangement (layered top to bottom: down first; left to right: sideways first);
+  parallel lines between two devices run side by side without crossing. Also in the L3 view, the dashboard widget and
+  the draw.io export (orthogonal edges); Zabbix map generation keeps straight lines. "Straighten" makes a line
+  straight whatever its shape. Layouts keep the shape of their lines (links, custom_links, l3_links: "shape") and the
+  setting (settings.elbow). Four new messages in every language.
+- README: `README.md` and `demo/README.md` are in English now, the Japanese ones are `README.jp.md` and
+  `demo/README.jp.md` (they were `README.md`, with the English ones in `README.en.md`).
+- Traffic: a rate of more than 110 % of the port speed is discarded instead of stored (bits received / sent, and so
+  the utilization). The limit is set per port by the port discovery (`{#MAXBPS}`); ports without a known speed have
+  none. Items already discovered get it at the next run of the discovery (at the latest after an hour).
+- Front panel: a click on the model of a device keeps its tooltip open, so that the serial number, the software
+  version and the other values can be selected and copied. A click elsewhere or Escape closes it.
+- Map: a click on a device (or a line) keeps its tooltip open in the same way. The tooltip of a device has a button
+  "Open front panel" ("Open link" for a device with a link), and a double-click on a device opens its front panel at
+  once, as a click did before. The link badge of a device and the title of an area still open their link on a click.
+- Map editor: Shift+click selects several devices (Shift+click on a selected one takes it out). Dragging one of them,
+  or the arrow keys, moves them together in one undo step; Delete removes them all (devices found by LLDP are hidden).
+  A click without moving on one of them selects that device alone.
+- Map: automatic arrangement. The core of a network (the first layer) is its center now: the switch or router with
+  the fewest hops to the other switches and routers, with the other switch of a redundant core pair. Before, it was
+  every device with the most links to switches, which put the phones and APs of a lone switch above it, and all the
+  switches of a cascade side by side in one row with long lines between them. Devices linked within a layer (two
+  access switches linked to each other) stay side by side; the layers are further apart where a line to a device far
+  to the side would cross the device next to it. "Radial" gives each switch a part of the circle in proportion to its
+  devices, so they are around it instead of anywhere on their ring. Zabbix maps generated with the automatic layout
+  (page and CLI) have the same layers.
+- Map: in the arrangements "top to bottom" and "left to right", the routers, firewalls and Internet lines next to the
+  core (by their icon) are placed above it (left of it), with what is behind them further up, when nothing else hangs
+  under them: the way out first, as a network diagram is usually drawn. Give a device the router or firewall icon and
+  arrange again to put it there.
+- Map: a Zabbix host has the capabilities its LLDP neighbors see it advertise (map data: "caps", shown in its tooltip);
+  one advertised as a router only (not also as a bridge) gets the router icon instead of the switch icon.
+- Port list, cabling change history, unused ports and the connection lists of the front panel: the header of the
+  table stays at the top of the page while the table is scrolled.
+- Front panel: a button next to the filter opens or closes the connection lists of all the devices on the page.
+- Wide tables (port list, connection lists, cabling change history, unused ports) and long front panels: while the
+  table goes on below the window, a scroll bar at the bottom of the window scrolls it sideways, so that the columns at
+  the right (traffic, utilization) can be reached without scrolling down to the table's end first.
+- Map: the map reaches down to the bottom of the window (it was the window's height minus a fixed amount, which left
+  an empty band below it or made the page scroll), also after the window is resized.
+- Front panel: old data of a device shows as "Data updated 5 h ago" or "Data updated 16 days ago" instead of a number
+  of minutes ("23401 min ago"); the badge's tooltip gives the time of the data.
+- Port list: the CSV buttons are in one menu, "CSV". It exports the ports as shown (search, filters and sort) or all of
+  them, with the columns chosen there (grouped as port, VLAN, neighbor, traffic and details; the choice is kept in the
+  browser). The host and the port are always exported, so that the CSV can be loaded to compare. Loading a CSV to
+  compare, exporting the differences and ending the comparison are in the same menu; the comparison can also be ended
+  from the line that tells about it.
+- The buttons that open a menu ("Display", "Auto arrange", "Background image" and the menu of "Save" on the map,
+  "CSV" on the port list) and the select boxes of the bars (auto refresh, rows per page, the layout and the VLAN of the
+  map, the unused ports' days and kind) have the same arrow at the same distance from their text (it was a text
+  character on the buttons and the browser's arrow on the select boxes, which looked different on each). The select
+  boxes are as wide as the value shown (in browsers without CSS `field-sizing`, e.g. Firefox: as the longest one).
+- Tabs: the arrow keys (and Home / End) move between the tabs, and screen readers announce them as tabs.
+- Host names of neighbors break after a dot in a narrow column ("core-sw01." / "example.local"), not at a hyphen
+  ("core-" / "sw01.example.local").
+- Utilization of a port without traffic: "0 %" instead of "0.00 %".
+- Network devices not in Zabbix: "Add to Zabbix" and `linklens_cli.py discover --register` create the host
+  disabled, without the SNMP credentials of the switch that sees the device (community, SNMPv3 credentials, the macros
+  `{$SNMP_…}` and `{$LINKLENS.CISCO.FDB.OPTIONS}`); the SNMP version and port, the template, host groups and proxy are
+  those of the switch. To monitor a device, set its SNMP credentials or other settings if needed and enable the host.
+  Every device can be added now: the macro `{$LINKLENS.DISCOVER.NETWORKS}`, which limited the devices that could be
+  added (their SNMP credentials were copied), is no longer used and can be deleted.
+- Front panel: the built-in switching hubs of Yamaha RTX routers, which IF-MIB has as one interface each (LAN1 and LAN2
+  of an RTX3510: 4 ports each), are drawn as their ports "LAN1.1" .. "LAN1.4" with the link state of each, read from
+  YAMAHA-RT-INTERFACES (yrIfPhysicalPortTable) by a new item, `linklens.hub` (every `{$LINKLENS.INTERVAL}`). The
+  traffic, the details and the port list stay per interface; the number of ports up in the header of the device
+  counts the ports of the hubs.
+- Network devices not in Zabbix: IP phones that announce a bridge for their PC port (LLDP "Bridge, Telephone")
+  and devices that announce a station are no longer listed.
+
+Fixes:
+
+- Front panel: the names of narrow groups of ports (the two ports of "FortyGigE1/0" on each member of an NEC QX
+  stack) ran into each other, the last one past the edge of the panel; and when the groups took several rows, the
+  names of a row touched the port numbers of the row above; the names of the top row touched the frame of the panel.
+  A group is now at least as wide as its name, the rows of groups are further apart, and there is more space above
+  the top row. Also in the dashboard widget.
+- Map: in the hand-drawn style ("Sketch"), a straight horizontal or vertical line was not drawn at all: most often a
+  right-angle line between two devices in line with each other, also a straight line between them. The filter of the
+  style covered an area relative to the line, which is empty for a line without width or height. Also in the
+  dashboard widget, the image of the map and the Excel workbook.
+- Yamaha RTX / SWX: no model was shown ("RTX3510 Rev.23.01.03 (...)" in sysDescr); the model is read from there now, and
+  the software version ("Rev.23.01.03") where ENTITY-MIB has none.
+- Yamaha RTX: the bridge interfaces (BRIDGE1, ...) were shown as front panel ports; the default of
+  `{$LINKLENS.IFNAME.NOT_MATCHES}` excludes them now (`BRIDGE`, as `bridge` and `Bridge` already were). A host or
+  template where the macro was changed keeps its value.
+- Buffalo BS series (BS-MS2008P): the ports named "Port 1", "Port 2", ... were not shown, as the default of
+  `{$LINKLENS.IFNAME.NOT_MATCHES}` excluded every name starting with `Po` (meant for port channels such as Po1). It
+  excludes `Po` followed by a digit now, and `Port-Channel` (Arista) as `Port-channel` already was. A host or template
+  where the macro was changed keeps its value. These switches report the name set on a port as its ifName: such a
+  port is shown as "Port 8" with the name ("CCTV") as its description, in its place among the others, and the SFP+
+  port, which they report as fibre channel, is shown too.
+- Front panel: when the connection lists of some devices were open and the others closed, a refresh opened all of
+  them (they all followed the last one opened or closed). Each list now stays as it was, also when the page is
+  loaded again; the button for all the connection lists sets them all, also those of devices on other pages.
+- Dark themes: the "admin-down" status and its legend swatch were hardly visible (dark gray on the dark card); they
+  have an edge now.
+- Device model: the serial number is read by an item of its own, `linklens.device.serial`. Some devices answer the
+  serial numbers of their transceivers slowly or not at all (NEC QX stacks: none for the ports of the other members),
+  and the walk of the model failed with them; now only the serial number is missing there.
+- LLDP-V2-MIB: the walk reads only the remote data of LLDP-V2-MIB (`{$LINKLENS.LLDPV2.OID}` is
+  `1.3.111.2.802.1.1.13.1.4` now, was `1.3.111.2.802.1.1.13.1`). The whole subtree included the extension tables,
+  which are huge on Comware switches (NEC QX: a row per port and VLAN 1-4094, more than 20 minutes for one walk), so
+  the walk of these devices timed out and their ports and neighbors were missing. A host where the macro was changed
+  keeps its value. The own chassis ID of a device that has LLDP-V2-MIB only (AlaxalA AX, NEC IP8800) is no longer
+  read (its neighbors still find it by name or address); its system name is sysName.
+- VLANs: on Comware switches (H3C, HPE FlexNetwork, NEC QX) and Alcatel-Lucent AOS6 the PVID of a port was missing
+  or the one of another port, and with it the tagged VLANs. These devices number the PVID table (dot1qPvid) by the
+  ifIndex instead of the bridge port; where the two differ (on NEC QX the link aggregations, on other models every
+  port) the PVID was read for the wrong port. The table is now read by the ifIndex when more of its rows match the
+  ifIndex of a bridge port than a bridge port.
+- Buttons such as "Refresh" and the pagers no longer get white text when hovered (hard to read on their light
+  background), and no longer stay blue after a click as if pressed.
+- A tab remembered by the browser that the page does not have (from another version) showed "Loading..." forever with
+  no tab selected; the Front panel tab is shown instead.
+- CLI, free edition: `find --history` now answers that it is a LinkLens Pro feature (exit code 2) at once, as the other
+  Pro commands do, instead of asking for ZABBIX_URL / ZABBIX_TOKEN or reading every host first.
+- Map: "Save as image" failed ("Failed to create the image"), and the Excel workbook had no map image, when a name on
+  the map had a character XML does not allow (a control character such as a vertical tab in an LLDP name, or a broken
+  character); the draw.io export then made a file draw.io could not open. Such characters are left out of these files
+  now. The Excel workbook also removed the character before a broken one.
+- Excel workbook: a device whose name starts or ends with spaces and a quote (" 'sw1") got a sheet name Excel refuses
+  (it starts with a quote once the spaces are trimmed), and Excel had to repair the file.
+- Map editor: a layout JSON file with a setting of another type (`"arrange": true`) was taken as it was, which left
+  the automatic arrangement without a style; such a setting gets its default now. Numbers written as text in a layout
+  file are read as LayoutStore (PHP) reads them in the browser and the CLI too: decimal only (not `0x10` in the
+  browser, nor `1_000` or digits of other scripts in the CLI).
+- CLI: a layout file with an integer of hundreds of digits stopped `maps --layout` with a Python error.
+- Find tab: when more than 100 addresses match (a part of a MAC address), the addresses listed are those of the
+  switches in hostid order, as the CLI lists them, whatever the order of the hosts in the filter.
+
+## 1.4.0 (template 7.0-12)
+
+Import the new template after updating the module (`install.sh` does it when given the API token, see below): the
+transceiver types, the timeout of the SNMP walks and the new ways of finding the model need it.
+
+- The type of the transceiver of a port, as the device reports it in ENTITY-MIB ("1000BaseLX SFP", "SFP-10G-SR") or,
+  without it, the fiber connector in MAU-MIB ("LC"). It is shown in the port details and the tooltip and in the new CSV
+  column "Transceiver" (after "Tx dBm"). On the front panel, a light blue diamond marks the ports with a transceiver
+  type or optical levels. The optical levels item reads it and now also walks entPhysicalModelName and ifJackType.
+  Ports of devices that report none of these have no mark (the front panel does not tell RJ45 from SFP ports).
+- The model of the device is found on more devices that do not report it in ENTITY-MIB: on a later line of sysDescr
+  (Comware: NEC QX, H3C), in parentheses before "By" (Ruijie, FS), after the vendor names NEC, H3C, PLANET, EnGenius
+  and FS, and when the model is followed by a series, a power supply or "Device" ("GS324TP S350 Series ...",
+  "MES2424B AC ...", "SNR-S2985G-8T Device, ...").
+- The SNMP walks of the template have their own timeout, set by the new macro `{$LINKLENS.SNMP.TIMEOUT}` (15 s).
+  Zabbix applies the timeout to the whole walk of an item, not to each request, and its default of 3 s was too short
+  for slow devices or devices with many ports: their items failed with `only partial data received, cannot retrieve
+  OID ... timed out`.
+- `install.sh` with `ZABBIX_URL` and `ZABBIX_TOKEN` also imports the template, or updates an older version of it.
+  Nothing is deleted (items a new version no longer has stay, with their history), the values set on the template's
+  macros stay, and the template before the update is exported to `/var/tmp`. A renamed template is not updated.
+
+Security and fixes:
+
+- Network devices not in Zabbix (Pro): a `{$LINKLENS.DISCOVER.NETWORKS}` value set on a template now also applies to
+  users who cannot read its template group, as when Zabbix resolves the macro. Before, the module used the global
+  value for them. The CLI reads the macro with the permissions of the API token's user, so that user needs read
+  access to the template group.
+- Map: hovering over a device no longer makes a map with many devices and animated lines flicker. The rest of the map
+  is now dimmed immediately, without an animation, and the dimmed lines stop their traffic animation.
+- The command that collects the SNMP values for a bug report walks only the LLDP-MIB tables LinkLens reads (some
+  devices return tens of thousands of rows of LLDP extension tables).
+- A neighbor whose LLDP / CDP system name is only dots or blanks (such as ".") no longer makes the module and the CLI
+  read every host in Zabbix (Zabbix ignores an empty search).
+- CSV export: cells such as `1/1`, `1/1/1`, `12/31` or `1:1` (port names, for example) are now prefixed with `'`, as
+  `10-13` already was, so that Excel keeps them as text instead of turning them into a date or a time.
+- Saving a layout whose name is not valid UTF-8 now fails with "Invalid layout name." instead of reporting that the
+  layout directory is not writable.
+
+## 1.3.0 (template 7.0-11)
+
+Import the new template after updating the module: the new data comes from its new items.
+
+- Port details: link aggregation (LACP / PAgP), duplex, spanning tree state, PoE and the receive / transmit levels of
+  optical transceivers per port, on the front panel, in the "Details" column of the port list and in new CSV columns
+  (LAG, Duplex, STP, PoE, Rx dBm, Tx dBm, after "Utilization %"). New trigger for ports that are up in half duplex.
+- Cisco IOS / IOS XE: VLANs per port (CISCO-VTP-MIB, CISCO-VLAN-MEMBERSHIP-MIB) and, with the external check
+  `linklens_ciscofdb.sh` and the macro `{$LINKLENS.CISCO.FDB}`, the MAC address table read VLAN by VLAN.
+  `install.sh --external-scripts DIR` installs the script.
+- New "Find" tab and CLI commands `find` and `path`: the switch port a device is connected to, from its MAC address, IP
+  address or host name, and the path between two IPv4 addresses following the routing tables (IP-FORWARD-MIB, read on
+  devices with at most `{$LINKLENS.ROUTE.MAX}` routes). For that, the MAC address table item now lists up to 64
+  addresses per port (8 before).
+- L3 view of the map: lines between OSPF / BGP neighbors, with the state of sessions that are not up.
+- The model of the device next to the host name and on the map (ENTITY-MIB, else the model in sysDescr), with the
+  serial number, software version and system description on hover.
+- Faster with many switches and ports: the map, the port list (also sorted by traffic or neighbor), the CSV export,
+  the unused port inventory and the CLI read the latest traffic values from the history instead of one database query
+  per item. With 66 switches and 5,558 ports, the CSV of every port takes 0.55 s instead of 4 s.
+
+Security and fixes:
+
+- Network devices not in Zabbix (Pro): a device is added as a host only when its management address is in the networks
+  of the new macro `{$LINKLENS.DISCOVER.NETWORKS}` (on the host, a template or global; not set by default: none
+  can be added). This is because the host gets the SNMP settings of the switch that sees it, and any device on a port
+  can announce any address in LLDP / CDP.
+- `linklens_ciscofdb.sh` accepts only the Net-SNMP options of the SNMP version and the SNMPv3 security (and `port=`)
+  in `{$LINKLENS.CISCO.FDB.OPTIONS}`, and only an address or a DNS name as the device.
+- CLI `work verify` (Pro): the acknowledgements in Zabbix are checked on every host of the period, so a work record
+  whose hosts or change count were edited no longer passes.
+- LLDP / CDP neighbors: at most 32 per port and texts of at most 255 characters (a port flooded with announcements no
+  longer makes the port table too large to store); the module and the CLI also check the stored values.
+- The NetBox comparison follows the pages of the answer only on the NetBox server given in `NETBOX_URL`.
+- Layouts: link ids of up to 1,024 bytes (long port names of neighbors); a layout saved by someone else at the same
+  time no longer loses entries hidden from the user, and an entry sent with the id of a hidden one does not replace
+  it; ids such as `constructor` are replaced when a layout is loaded; the names of the users who saved a layout are
+  not shown to the guest user and not sent to the dashboard widget.
+- A CSV export that fails halfway ends with the error as its last line (no JSON appended to the rows).
+- Columns that mix numbers and text sort in a consistent order (empty, numbers, text).
+- The unused port inventory reads the hosts in batches and the history in pages of 10,000 values (less memory with
+  many ports).
+- LLDP / CDP neighbors are matched to Zabbix hosts by name also when their short name starts the names of more than
+  5,000 hosts.
+- The MAC address tables and the tagged VLANs of the port details are checked when read (tagged VLANs: at most 16,384
+  characters).
+
+## 1.2.0 (template 7.0-10)
+
+First public release.
+
+- Template "LinkLens LLDP by SNMP" for Zabbix 7.0 and later: collects IF-MIB, LLDP-MIB / LLDP-V2-MIB, CISCO-CDP-MIB and
+  Q-BRIDGE-MIB with a single `walk[]` item and creates per-port items and triggers (link down, high utilization, LLDP
+  neighbor changed); also collects MAC address tables, ARP tables and interface IP addresses. Supports SNMPv2c / v3
+  (v1 with a host macro).
+- Frontend module (Monitoring > Port map): front panels; a port list with CSV export; a map drawn from LLDP / CDP with
+  Zabbix problems, maintenance, device search, the Zabbix host menu, a VLAN view, an L3 view and devices inferred from
+  the MAC address tables; a map editor with shared layouts, links between layouts, background images and PNG export.
+- CLI: port list CSV export (`csv`) and time-stamped snapshots (`snapshot`).
+- `install.sh`: installs or updates the module on Zabbix installed from packages or source, and on the official Docker
+  images.
+- Available in all 35 languages of the Zabbix frontend (following the user's language setting) and in the four Zabbix
+  themes.

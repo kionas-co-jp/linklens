@@ -1,0 +1,557 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Copyright (c) 2026 Kionas Inc. */
+/* LinkLens for Zabbix
+ * Colors follow the Zabbix theme: Zabbix renders <html theme=".." color-scheme="light|dark">. Themes: blue-theme,
+ * dark-theme, hc-light, hc-dark (7.0 and later); blue-classic-theme, dark-blue-theme, dark-classic-theme (8.0).
+ * The "classic" themes have the colors of blue-theme / dark-theme (only the font differs); a theme not known here gets
+ * the light or dark tokens from its color-scheme. The same theme selectors are used by the map (linklens_map.js).
+ * Tokens live on <html> so that elements attached to <body> (tooltip, dialogs, toasts) get them too.
+ * Values are taken from the Zabbix theme stylesheets (page, containers, borders, links, buttons, status colors).
+ */
+html {
+	/* blue-theme, blue-classic-theme (default) */
+	--ll-page: #ebeef0;
+	--ll-card: #ffffff;
+	--ll-border: #dfe4e7;
+	--ll-border-strong: #acbbc2;
+	--ll-text: #1f2c33;
+	--ll-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%231f2c33' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 3.75L5 6.25 7.5 3.75'/%3E%3C/svg%3E");
+	--ll-dim: #768d99;
+	--ll-hover: #f3f6f8;
+	--ll-link: #0275b8;
+	--ll-accent: #0275b8;
+	--ll-accent-text: #ffffff;
+	--ll-accent-hover: #02659f;
+	--ll-input-bg: #ffffff;
+	--ll-ok: #2f8f3a;
+	--ll-info: #1f5fa8;
+	--ll-warn: #a25e00;
+	--ll-bad: #d64e4e;
+	--ll-tip-bg: #ffffff;
+	--ll-tip-text: #1f2c33;
+	--ll-tip-dim: #768d99;
+	--ll-tip-border: #ccd5d9;
+	--ll-shadow: rgba(0, 0, 0, .18);
+	--ll-swatch-border: rgba(0, 0, 0, .25);
+	--ll-chg-bg: rgba(255, 196, 0, .35);
+	--ll-note-bg: rgba(255, 196, 0, .12);
+	--ll-note-border: #e6a100;
+	/* front panel */
+	--ll-port-up: #34af67;
+	--ll-port-down: #aab4be;
+	--ll-port-admin: #4a5560;
+	--ll-port-admin-stroke: #11171c;
+	--ll-port-unknown: #dfe4e8;
+	--ll-port-stroke: #11171c;
+	--ll-port-num: #e8edf1;
+	--ll-port-sel: #ffd400;
+	--ll-nbr: #1f78d1;
+	--ll-chassis: #2f3a44;
+	--ll-chassis-stroke: #1d252c;
+	--ll-grp-label: #b9c3cb;
+	--ll-led: #39424a;
+	--ll-led-on: #b6ff9e;
+}
+/* dark-theme, dark-classic-theme and any other dark theme */
+html[color-scheme="dark"], html[theme="dark-theme"], html[theme="dark-classic-theme"] {
+	--ll-page: #0e1012;
+	--ll-card: #2b2b2b;
+	--ll-border: #383838;
+	--ll-border-strong: #4f4f4f;
+	--ll-text: #f2f2f2;
+	--ll-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23f2f2f2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 3.75L5 6.25 7.5 3.75'/%3E%3C/svg%3E");
+	--ll-dim: #9aa5ad;
+	--ll-hover: #343434;
+	--ll-link: #4796c4;
+	--ll-accent: #4796c4;
+	--ll-accent-text: #ffffff;
+	--ll-accent-hover: #3a83ad;
+	--ll-input-bg: #383838;
+	--ll-ok: #59db8f;
+	--ll-info: #6fb3e0;
+	--ll-warn: #f0a830;
+	--ll-bad: #e45959;
+	--ll-tip-bg: #2b2b2b;
+	--ll-tip-text: #f2f2f2;
+	--ll-tip-dim: #9aa5ad;
+	--ll-tip-border: #4f4f4f;
+	--ll-shadow: rgba(0, 0, 0, .55);
+	--ll-swatch-border: rgba(255, 255, 255, .25);
+	--ll-chg-bg: rgba(255, 196, 0, .28);
+	--ll-note-bg: rgba(255, 196, 0, .10);
+	--ll-note-border: #f0a830;
+	--ll-port-up: #2f9f5e;
+	--ll-port-down: #6b7680;
+	--ll-port-admin: #2b3036;
+	--ll-port-admin-stroke: #8d99a2;
+	--ll-port-unknown: #50575d;
+	--ll-port-stroke: #000000;
+	--ll-port-num: #e6e6e6;
+	--ll-nbr: #4796c4;
+	--ll-chassis: #161a1d;
+	--ll-chassis-stroke: #000000;
+	--ll-grp-label: #8d99a2;
+	--ll-led: #2b3036;
+}
+/* Zabbix 8.0 "Dark blue": navy page and containers, blue borders and buttons */
+html[theme="dark-blue-theme"] {
+	--ll-page: #001833;
+	--ll-card: #001f42;
+	--ll-border: #003a7a;
+	--ll-border-strong: #0058bb;
+	--ll-text: #e5f1ff;
+	--ll-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23e5f1ff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 3.75L5 6.25 7.5 3.75'/%3E%3C/svg%3E");
+	--ll-dim: #939ca4;
+	--ll-hover: #002a59;
+	--ll-link: #3d98ff;
+	--ll-accent: #0066d9;
+	--ll-accent-text: #e5f1ff;
+	--ll-accent-hover: #004fa8;
+	--ll-input-bg: #001f42;
+	--ll-ok: #51cf66;
+	--ll-info: #3d98ff;
+	--ll-warn: #f5c800;
+	--ll-bad: #ff6b6b;
+	--ll-tip-bg: #002247;
+	--ll-tip-text: #e5f1ff;
+	--ll-tip-dim: #939ca4;
+	--ll-tip-border: #003a7a;
+	--ll-shadow: rgba(0, 0, 0, .55);
+	--ll-swatch-border: rgba(229, 241, 255, .3);
+	--ll-chg-bg: rgba(245, 200, 0, .25);
+	--ll-note-bg: rgba(245, 200, 0, .10);
+	--ll-note-border: #f5c800;
+	--ll-port-up: #2f9f5e;
+	--ll-port-down: #5d7290;
+	--ll-port-admin: #0d2747;
+	--ll-port-admin-stroke: #7f9bbd;
+	--ll-port-unknown: #34507a;
+	--ll-port-stroke: #000a17;
+	--ll-port-num: #e5f1ff;
+	--ll-nbr: #3d98ff;
+	--ll-chassis: #00101f;
+	--ll-chassis-stroke: #003a7a;
+	--ll-grp-label: #93a8c2;
+	--ll-led: #0d2747;
+}
+html[theme="hc-light"] {
+	--ll-page: #ffffff;
+	--ll-card: #ffffff;
+	--ll-border: #9f9f9f;
+	--ll-border-strong: #555555;
+	--ll-text: #000000;
+	--ll-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23000000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 3.75L5 6.25 7.5 3.75'/%3E%3C/svg%3E");
+	--ll-dim: #333333;
+	--ll-hover: #f0f0f0;
+	--ll-link: #000000;
+	--ll-accent: #555555;
+	--ll-accent-text: #ffffff;
+	--ll-accent-hover: #000000;
+	--ll-input-bg: #ffffff;
+	--ll-ok: #006600;
+	--ll-info: #003f9e;
+	--ll-warn: #7a4100;
+	--ll-bad: #990000;
+	--ll-tip-bg: #ffffff;
+	--ll-tip-text: #000000;
+	--ll-tip-dim: #333333;
+	--ll-tip-border: #000000;
+	--ll-shadow: rgba(0, 0, 0, .3);
+	--ll-swatch-border: #000000;
+	--ll-chg-bg: #ffe066;
+	--ll-note-bg: #fff8d6;
+	--ll-note-border: #000000;
+	--ll-port-up: #009900;
+	--ll-port-down: #9f9f9f;
+	--ll-port-admin: #555555;
+	--ll-port-admin-stroke: #ffffff;
+	--ll-port-unknown: #e0e0e0;
+	--ll-port-stroke: #ffffff;
+	--ll-port-num: #ffffff;
+	--ll-nbr: #0050ff;
+	--ll-chassis: #000000;
+	--ll-chassis-stroke: #000000;
+	--ll-grp-label: #ffffff;
+	--ll-led: #555555;
+}
+html[theme="hc-dark"] {
+	--ll-page: #111111;
+	--ll-card: #000000;
+	--ll-border: #444444;
+	--ll-border-strong: #e0e0e0;
+	--ll-text: #ffffff;
+	--ll-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23ffffff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 3.75L5 6.25 7.5 3.75'/%3E%3C/svg%3E");
+	--ll-dim: #cacaca;
+	--ll-hover: #1f1f1f;
+	--ll-link: #f8f8f8;
+	--ll-accent: #e0e0e0;
+	--ll-accent-text: #000000;
+	--ll-accent-hover: #ffffff;
+	--ll-input-bg: #383838;
+	--ll-ok: #23d545;
+	--ll-info: #8cc8ff;
+	--ll-warn: #ffb347;
+	--ll-bad: #ff5050;
+	--ll-tip-bg: #000000;
+	--ll-tip-text: #ffffff;
+	--ll-tip-dim: #cacaca;
+	--ll-tip-border: #ffffff;
+	--ll-shadow: rgba(0, 0, 0, .7);
+	--ll-swatch-border: #ffffff;
+	--ll-chg-bg: #5c4a00;
+	--ll-note-bg: #2a2200;
+	--ll-note-border: #ffb347;
+	--ll-port-up: #23d545;
+	--ll-port-down: #7d7d7d;
+	--ll-port-admin: #333333;
+	--ll-port-admin-stroke: #ffffff;
+	--ll-port-unknown: #cacaca;
+	--ll-port-stroke: #000000;
+	--ll-port-num: #ffffff;
+	--ll-nbr: #66b3ff;
+	--ll-chassis: #000000;
+	--ll-chassis-stroke: #ffffff;
+	--ll-grp-label: #ffffff;
+	--ll-led: #333333;
+}
+
+.pm-app {
+	color: var(--ll-text);
+	font-size: 12px;
+	margin-top: 8px;
+}
+/* top-aligned: a multiselect with selected items grows downwards; labels, inputs and buttons stay on their lines */
+.pm-filter { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; padding: 10px 12px;
+	border: 1px solid var(--ll-border); background: var(--ll-card); margin-bottom: 6px; }
+.pm-filter-field { display: flex; flex-direction: column; gap: 4px; }
+.pm-filter-buttons { display: flex; gap: 6px; }
+.pm-filter-label-spacer { visibility: hidden; }
+
+.pm-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+/* tabs at the left; status, auto refresh, refresh and the map generation at the right */
+.pm-toolbar .pm-status { margin-left: auto; }
+.pm-toolbar .pm-status:empty { margin-right: -8px; }
+.pm-seg { display: inline-flex; border: 1px solid var(--ll-border-strong); border-radius: 4px; overflow: hidden;
+	box-sizing: border-box; height: 24px; }
+/* Zabbix themes give every <button> a fixed height (24px) and line-height (22px): vertical padding would push the
+   label down, so center it with flexbox instead and keep the padding horizontal only. The group (border included) is
+   24px high like the other toolbar controls; Zabbix 8.0 also rounds every button, so the segments are reset to square
+   corners (the group's own border-radius rounds the ends). */
+.pm-seg button { border: 0; background: var(--ll-card); color: var(--ll-text); padding: 0 14px; cursor: pointer;
+	border-right: 1px solid var(--ll-border-strong); border-radius: 0; font-size: 12px; margin: 0;
+	display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; height: 22px; line-height: normal; }
+.pm-seg button:last-child { border-right: 0; }
+.pm-seg button:hover { background: var(--ll-hover); }
+.pm-seg button.active { background: var(--ll-accent); color: var(--ll-accent-text); }
+.pm-btn { border: 1px solid var(--ll-border-strong); background: var(--ll-card); color: var(--ll-text); padding: 0 12px;
+	border-radius: 4px; cursor: pointer; font-size: 12px;
+	display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; height: 24px; line-height: normal; }
+/* Zabbix colors a focused button blue and the text of a hovered one white (for its blue buttons): the colors of these
+   buttons stay theirs (a clicked button does not look pressed); the keyboard focus is the outline (:focus-visible) */
+.pm-btn:focus { background: var(--ll-card); color: var(--ll-text); }
+.pm-btn:focus:not(:focus-visible) { box-shadow: none; border-color: var(--ll-border-strong); }
+.pm-btn-primary:focus:not(:focus-visible) { border-color: var(--ll-accent); }
+.pm-btn:hover { background: var(--ll-hover); color: var(--ll-text); }
+/* a button with only an icon (the connection lists of the front panel): its text is the tooltip */
+.pm-btn-icon { min-width: 28px; padding: 0 5px; }
+.pm-btn-icon svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.pm-btn-primary, .pm-btn-primary:focus { background: var(--ll-accent); border-color: var(--ll-accent); color: var(--ll-accent-text); }
+.pm-btn-primary:hover { background: var(--ll-accent-hover); border-color: var(--ll-accent-hover); color: var(--ll-accent-text); }
+.pm-btn:disabled { opacity: .6; cursor: wait; }
+.pm-seg button:focus-visible, .pm-btn:focus-visible { outline: 2px solid var(--ll-accent); outline-offset: 1px; }
+/* select boxes and inputs: as high as the buttons (24px), 1px border and 4px corners like them; the map's are the same
+   (linklens_map.js: .pmx-sel-layout / .pmx-search) */
+.pm-refresh, .pm-search, .pm-input { box-sizing: border-box; height: 24px; padding: 0 6px; border-radius: 4px; font-size: 12px;
+	background: var(--ll-input-bg); color: var(--ll-text); border: 1px solid var(--ll-border-strong); }
+.pm-refresh:focus, .pm-search:focus, .pm-input:focus { border-color: var(--ll-accent); outline: none; }
+/* select boxes of the bars look like the buttons that open a menu: the same arrow (--ll-caret: LinkLensMap.CARET) at the
+   same distance from the text, as wide as the value shown (field-sizing; other browsers: as wide as the longest one) */
+select.pm-refresh { appearance: none; cursor: pointer; padding: 0 27px 0 12px; field-sizing: content; max-width: 260px;
+	background-image: var(--ll-caret); background-repeat: no-repeat; background-position: right 12px center;
+	background-size: 10px 10px; }
+/* a label before its control ("Auto refresh", "From", "Unused for") */
+.pm-field { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--ll-dim); }
+.pm-status { color: var(--ll-dim); }
+.pm-error { color: var(--ll-bad) !important; font-weight: bold; }
+.pm-dim { color: var(--ll-dim); }
+.pm-empty { padding: 24px; color: var(--ll-dim); text-align: center; }
+.pm-app a { color: var(--ll-link); }
+html[theme^="hc-"] .pm-app a { text-decoration: underline; }
+
+.pm-summary { display: flex; flex-wrap: wrap; gap: 18px; padding: 8px 12px; border: 1px solid var(--ll-border);
+	background: var(--ll-card); border-radius: 4px; margin-bottom: 10px; }
+.pm-summary b { font-size: 15px; margin-right: 2px; }
+.pm-c-up b { color: var(--ll-ok); }
+.pm-c-down b { color: var(--ll-dim); }
+.pm-c-nbr b { color: var(--ll-info); }
+.pm-c-prob, .pm-c-prob b { color: var(--ll-bad); }
+
+/* legend */
+.pm-legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 4px 0 10px; color: var(--ll-dim); }
+.pm-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.pm-sw { display: inline-block; width: 18px; height: 13px; border-radius: 2px; border: 1px solid var(--ll-swatch-border); }
+.pm-sw.pm-p-up { background: var(--ll-port-up); }
+.pm-sw.pm-p-down { background: var(--ll-port-down); }
+.pm-sw.pm-p-admin-down { background: var(--ll-port-admin); border: 1px dashed var(--ll-port-admin-stroke); }  /* as the port */
+.pm-sw.pm-p-unknown { background: var(--ll-port-unknown); }
+.pm-sw-nbr { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ll-nbr);
+	border: 1px solid var(--ll-card); box-shadow: 0 0 0 1px var(--ll-swatch-border); }
+.pm-sw-prob { display: inline-block; width: 16px; height: 12px; border: 2px solid var(--ll-bad); border-radius: 2px; }
+.pm-sw-poe { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #ffd21f;
+	box-shadow: 0 0 0 1px var(--ll-swatch-border); }
+.pm-sw-lag { display: inline-block; width: 18px; height: 13px; border-radius: 2px; background: var(--ll-port-up);
+	border: 1px solid var(--ll-swatch-border); box-shadow: inset 0 3px 0 -1px #fff; }
+.pm-sw-xcvr { display: inline-block; width: 6px; height: 6px; margin: 0 1px; background: #3cc8e8; transform: rotate(45deg);
+	box-shadow: 0 0 0 1px var(--ll-swatch-border); }
+.pm-sw-warn { display: inline-block; width: 16px; height: 12px; border: 2px dashed var(--ll-warn); border-radius: 2px; }
+.pm-c-warn { color: var(--ll-warn); }
+/* what the column "Details" lists of a port (link aggregation, PoE, ...) */
+.pm-tag { display: inline-block; padding: 0 4px; border-radius: 3px; font-size: 11px; line-height: 14px; white-space: nowrap;
+	margin: -2px 0; vertical-align: middle; border: 1px solid var(--ll-border-strong); }
+.pm-tag-warn { color: var(--ll-warn); border-color: currentColor; background: color-mix(in srgb, var(--ll-warn) 12%, transparent); }
+
+/* host card */
+.pm-card { background: var(--ll-card); border: 1px solid var(--ll-border); border-radius: 6px; padding: 10px 12px;
+	margin-bottom: 12px; transition: box-shadow .3s; }
+.pm-card.pm-flash { box-shadow: 0 0 0 3px var(--ll-accent); }
+.pm-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px; }
+/* the model of the device (template 7.0-11): its details on hover */
+.pm-model { font-weight: 600; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.pm-host { font-size: 14px; font-weight: bold; }
+.pm-badge { padding: 1px 8px; border-radius: 10px; font-size: 11px; color: var(--ll-ok);
+	background: color-mix(in srgb, var(--ll-ok) 15%, transparent); }
+.pm-badge-nbr { color: var(--ll-info); background: color-mix(in srgb, var(--ll-info) 14%, transparent); }
+.pm-badge-warn { color: var(--ll-warn); background: color-mix(in srgb, var(--ll-warn) 17%, transparent); }
+.pm-badge-mnt { color: var(--ll-warn); background: color-mix(in srgb, var(--ll-warn) 28%, transparent); }
+html[theme^="hc-"] .pm-badge { background: transparent; border: 1px solid currentColor; }
+.pm-panel-wrap { overflow-x: auto; }
+.pm-panel { display: block; }
+.pm-chassis { fill: var(--ll-chassis); stroke: var(--ll-chassis-stroke); stroke-width: 2; }
+.pm-grp-label { fill: var(--ll-grp-label); font-size: 10px; }
+/* a front panel definition with units (stack members, slots): the number of the unit at the left of its chassis */
+.pm-unit-label { fill: var(--ll-grp-label); font-size: 12px; font-weight: bold; text-anchor: middle; }
+/* the definition a panel is drawn with and the button of its editor, at the end of the card head (users who may change it) */
+.pm-panel-edit { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; font-size: 11px; }
+.pm-panel-edit .pm-btn { height: 22px; }
+.pm-port { cursor: pointer; outline: none; }
+.pm-port-body { fill: var(--ll-port-unknown); stroke: var(--ll-port-stroke); stroke-width: 1; }
+.pm-p-up .pm-port-body { fill: var(--ll-port-up); }
+.pm-p-down .pm-port-body { fill: var(--ll-port-down); }
+.pm-p-admin-down .pm-port-body { fill: var(--ll-port-admin); stroke: var(--ll-port-admin-stroke); stroke-dasharray: 3 2; }
+.pm-notch { fill: rgba(0, 0, 0, .35); }
+.pm-led { fill: var(--ll-led); }
+.pm-p-up .pm-led { fill: var(--ll-led-on); }
+.pm-nbr-dot { fill: var(--ll-nbr); stroke: #fff; stroke-width: 1.2; }
+.pm-port-num { fill: var(--ll-port-num); font-size: 9.5px; text-anchor: middle; pointer-events: none; }
+/* port details (template 7.0-11): PoE that delivers power, member of a link aggregation, half duplex / not forwarding */
+.pm-poe-dot { fill: #ffd21f; stroke: rgba(0, 0, 0, .6); stroke-width: 1; }
+.pm-lag-bar { fill: #fff; opacity: .9; }
+/* a transceiver the device reports (template 7.0-12) */
+.pm-xcvr-mark { fill: #3cc8e8; stroke: rgba(0, 0, 0, .6); stroke-width: 1; }
+.pm-port.pm-warn .pm-port-body { stroke: var(--ll-warn); stroke-width: 2.5; stroke-dasharray: 4 2; }
+.pm-port:hover .pm-port-body, .pm-port:focus .pm-port-body { stroke: #fff; stroke-width: 2; }
+html[theme="hc-light"] .pm-port:hover .pm-port-body, html[theme="hc-light"] .pm-port:focus .pm-port-body { stroke: var(--ll-port-sel); }
+.pm-port.pm-sel .pm-port-body { stroke: var(--ll-port-sel); stroke-width: 3; }
+.pm-port.pm-prob .pm-port-body { stroke: var(--ll-bad); stroke-width: 3; }
+
+.pm-detail:not(:empty) { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--ll-border); border-radius: 4px;
+	background: var(--ll-hover); }
+.pm-detail-head { margin-bottom: 6px; font-size: 13px; }
+.pm-detail-head a { margin-left: 8px; font-size: 12px; }
+.pm-kv { border-collapse: collapse; margin-bottom: 6px; }
+.pm-kv th { text-align: left; color: var(--ll-dim); font-weight: normal; padding: 2px 6px 2px 0; white-space: nowrap; }
+.pm-kv td { padding: 2px 16px 2px 0; white-space: nowrap; }
+
+.pm-conn { margin-top: 8px; }
+.pm-conn summary { cursor: pointer; color: var(--ll-dim); margin-bottom: 4px; }
+.pm-conn-wrap { overflow-x: auto; }
+
+/* the editor of the front panel definitions (assets/js/linklens_panel_edit.js): a dialog over the page */
+.pm-pe-bg { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: flex-start; justify-content: center;
+	padding: 5vh 16px; overflow-y: auto; background: rgba(0, 0, 0, .45); }
+.pm-pe { width: min(1180px, 100%); box-sizing: border-box; padding: 14px 16px; border: 1px solid var(--ll-border-strong);
+	border-radius: 6px; background: var(--ll-card); color: var(--ll-text); font-size: 12px;
+	box-shadow: 0 8px 30px rgba(0, 0, 0, .35); }
+.pm-pe h4 { margin: 0 0 4px; font-size: 14px; }
+.pm-pe h4 .pm-dim { font-weight: normal; font-size: 12px; margin-left: 6px; }
+.pm-pe-preview { overflow-x: auto; padding: 6px 0 4px; }
+/* what is done in the panel, and what that does: two pairs a line */
+.pm-pe-how { display: grid; grid-template-columns: repeat(2, max-content max-content); gap: 3px 10px;
+	margin: 4px 0 12px; color: var(--ll-dim); }
+.pm-pe-how dt { font-weight: 600; color: var(--ll-text); }
+.pm-pe-how dd { margin: 0 28px 0 0; }
+@media (max-width: 760px) { .pm-pe-how { grid-template-columns: max-content minmax(0, 1fr); } }
+/* the settings, of every group or of the group selected in the panel: whose they are, then a row of buttons each */
+.pm-pe-opts { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+	border: 1px solid var(--ll-border-strong); border-radius: 6px; }
+.pm-pe-scope { padding-bottom: 8px; border-bottom: 1px solid var(--ll-border-strong); }
+.pm-pe-group-name { font-weight: 600; }
+.pm-pe-group-name .pm-dim { font-weight: normal; color: inherit; opacity: .75; }
+.pm-pe-opt { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.pm-pe-opt-name { flex: none; width: 9em; font-weight: 600; }
+.pm-pe-opt input[type=text] { width: 220px; }
+.pm-pe-choices { display: flex; flex-wrap: wrap; gap: 6px; }
+/* Zabbix themes give every <button> a fixed height and line-height: these are as high as their picture */
+.pm-pe-choice { display: inline-flex; align-items: center; gap: 8px; box-sizing: border-box; height: auto; min-height: 28px;
+	margin: 0; padding: 4px 12px; border: 1px solid var(--ll-border-strong); border-radius: 6px;
+	background: var(--ll-card); color: var(--ll-text); font-size: 12px; line-height: normal; cursor: pointer; }
+.pm-pe-choice:hover, .pm-pe-choice:focus { background: var(--ll-hover); color: var(--ll-text); }
+.pm-pe-choice[aria-pressed=true], .pm-pe-choice[aria-pressed=true]:hover, .pm-pe-choice[aria-pressed=true]:focus {
+	background: var(--ll-accent); border-color: var(--ll-accent); color: var(--ll-accent-text); }
+.pm-pe-icon { flex: none; margin-left: -4px; }
+.pm-pe-icon rect, .pm-pe-icon path { fill: none; stroke: currentColor; stroke-width: 1; }
+.pm-pe-icon path { stroke-width: 3; stroke-linecap: round; opacity: .55; }
+.pm-pe-icon text { fill: currentColor; font-size: 8px; }
+.pm-pe-break { display: inline-flex; align-items: center; gap: 6px; width: fit-content; }
+/* the groups of the panel in the editor: a box behind each, shown under the pointer and when selected; a group or
+   the ports from one on are dragged onto another group: what moves is pale, a line shows where it would go */
+.pm-pe-preview .pm-panel { user-select: none; -webkit-user-select: none; }
+.pm-grp { cursor: grab; }
+.pm-grp-box { fill: transparent; stroke: transparent; stroke-width: 1.5; }
+.pm-grp:hover .pm-grp-box { fill: rgba(255, 255, 255, .07); stroke: rgba(255, 255, 255, .35); }
+.pm-grp-sel .pm-grp-box, .pm-grp-sel:hover .pm-grp-box { fill: rgba(255, 255, 255, .1); stroke: var(--ll-accent); stroke-width: 2; }
+.pm-grp-dragging, .pm-grp-dragging .pm-grp { cursor: grabbing; }
+.pm-grp-moved { opacity: .45; }
+.pm-grp-drop { fill: var(--ll-accent); pointer-events: none; }
+.pm-pe input[type=text] { height: 24px; box-sizing: border-box; padding: 0 6px;
+	border: 1px solid var(--ll-border-strong); border-radius: 4px; background: var(--ll-card); color: var(--ll-text);
+	font: inherit; }
+.pm-pe-error:empty { display: none; }
+.pm-pe-error { margin-top: 8px; }
+.pm-pe-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.pm-pe-gap { flex: 1; }
+/* the menu of a port of the preview */
+.pm-pe-menu { position: fixed; z-index: 1001; display: flex; flex-direction: column; gap: 4px; padding: 6px;
+	border: 1px solid var(--ll-border-strong); border-radius: 4px; background: var(--ll-card);
+	box-shadow: 0 4px 14px rgba(0, 0, 0, .3); }
+.pm-pe-menu .pm-btn { justify-content: flex-start; }
+/* the ports a definition hides, as the editor shows them below the panel */
+.pm-chassis-off { fill: none; stroke-dasharray: 5 4; stroke-width: 1; }
+.pm-port-off > * { opacity: .45; }
+.pm-port-off > .pm-port-num { opacity: 1; fill: var(--ll-dim); }
+.pm-chassis-off + .pm-grp-label { fill: var(--ll-dim); }
+
+/* tables */
+.pm-table { border-collapse: collapse; width: 100%; }
+.pm-table th { text-align: left; font-weight: normal; color: var(--ll-dim); border-bottom: 2px solid var(--ll-border);
+	padding: 4px 8px; white-space: nowrap; }
+/* cells stay on one line (host names, speeds, "80.33 Mbps", "admin-down"); free text (descriptions, VLAN lists, neighbors,
+   acknowledgements) wraps (.pm-wrap). A table wider than its box scrolls (.pm-table-wrap / .pm-panel-wrap). */
+.pm-table td { border-bottom: 1px solid var(--ll-border); padding: 3px 8px; vertical-align: top; white-space: nowrap; }
+.pm-table td.pm-wrap { white-space: normal; min-width: 8em; overflow-wrap: break-word; }
+.pm-nw { white-space: nowrap; }  /* a part of a host name (hostName): breaks after its dot only */
+.pm-table td.pm-vlans { max-width: 260px; }
+.pm-table tbody tr:hover { background: var(--ll-hover); }
+.pm-list th[data-sort] { cursor: pointer; user-select: none; }
+.pm-table-wrap { overflow-x: auto; background: var(--ll-card); border: 1px solid var(--ll-border); border-radius: 4px; }
+/* the header of a long table, fixed at the top of the window while the table's own one is scrolled out (stickyHead) */
+.pm-sticky-head { position: fixed; z-index: 900; display: none; overflow: hidden; background: var(--ll-card);
+	box-shadow: 0 2px 6px var(--ll-shadow); }
+.pm-sticky-head .pm-table th { box-sizing: border-box; background: var(--ll-card); }
+.pm-count { padding: 6px 8px; }
+.pm-row-prob td { background: color-mix(in srgb, var(--ll-bad) 9%, transparent); }
+.pm-st { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 11px; }
+.pm-st-up { color: var(--ll-ok); background: color-mix(in srgb, var(--ll-ok) 18%, transparent); }
+.pm-st-down { color: var(--ll-dim); background: color-mix(in srgb, var(--ll-dim) 20%, transparent); }
+/* edged: on the dark themes the fill is about the color of the card */
+.pm-st-admin-down { background: var(--ll-port-admin); color: #fff; box-shadow: inset 0 0 0 1px var(--ll-port-admin-stroke); }
+.pm-st-unknown { color: var(--ll-dim); background: color-mix(in srgb, var(--ll-dim) 12%, transparent); }
+html[theme^="hc-"] .pm-st { border: 1px solid currentColor; }
+.pm-ubar { display: inline-block; width: 46px; height: 7px; background: color-mix(in srgb, var(--ll-dim) 25%, transparent);
+	border-radius: 3px; vertical-align: middle; overflow: hidden; }
+.pm-ubar span { display: block; height: 100%; }
+
+/* controls of a tab: filters at the left, then the actions (CSV), the pager at the right end */
+.pm-list-ctl { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-bottom: 8px; }
+.pm-list-ctl label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+.pm-list-ctl label.pm-field { cursor: default; }
+.pm-list-ctl input[type=checkbox] { margin: 0; }
+.pm-ctl-sep { width: 1px; height: 20px; background: var(--ll-border-strong); }
+.pm-search { width: 300px; }
+/* paging (front panel cards / port list rows) */
+.pm-pager { display: inline-flex; align-items: center; gap: 6px; }
+.pm-list-ctl .pm-pager { margin-left: auto; }
+.pm-pager .pm-page-size { width: auto; }
+.pm-pager .pm-btn { min-width: 28px; padding: 0 6px; font-size: 15px; }
+.pm-pager .pm-btn:disabled { cursor: default; opacity: .4; }
+.pm-pager-range { min-width: 90px; text-align: center; font-variant-numeric: tabular-nums; }
+.pm-pager-row { display: flex; justify-content: flex-end; }
+/* the upper pager of a table: at the right end of the tab's controls */
+.pm-pager-slot { margin-left: auto; }
+.pm-pager-slot:empty { display: none; }
+.pm-pager-row:not(:empty) { margin-bottom: 8px; }
+.pm-pager-bottom:not(:empty) { margin: 8px 0 0; }
+.pm-notice { display: none; padding: 6px 10px; margin-bottom: 10px; border-left: 4px solid var(--ll-note-border);
+	background: var(--ll-note-bg); }
+
+/* the CSV menu of the port list: export (ports, columns) and comparison with a CSV */
+.pm-menu-box { position: relative; display: inline-flex; }
+/* the arrow of a button that opens a menu (LinkLensMap.CARET; the map's buttons have the same rule) */
+.ll-caret { flex: none; margin-left: 5px; }
+.pm-menu-dot { flex: none; width: 7px; height: 7px; margin-left: 5px; border-radius: 50%; background: var(--ll-accent); }
+.pm-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 950; width: max-content; max-width: min(720px, 94vw);
+	background: var(--ll-card); color: var(--ll-text); border: 1px solid var(--ll-border-strong); border-radius: 6px;
+	box-shadow: 0 4px 14px var(--ll-shadow); }
+.pm-menu-sec { padding: 10px 14px; }
+.pm-menu-sec + .pm-menu-sec { border-top: 1px solid var(--ll-border); }
+.pm-menu-title { font-weight: bold; margin-bottom: 8px; }
+.pm-menu label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+.pm-menu input { margin: 0; }
+.pm-menu label:has(input:disabled) { cursor: default; color: var(--ll-dim); }
+.pm-menu-note { margin-top: 6px; font-size: 12px; white-space: normal; max-width: 640px; }
+.pm-menu-lead { margin-top: 0; }
+.pm-menu-foot { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+/* the buttons of the last section with buttons (the comparison; below it only the note of the Excel workbook) */
+.pm-menu-sec:has(+ .pm-menu-aside) .pm-menu-foot, .pm-menu-sec:last-child .pm-menu-foot { justify-content: flex-start; }
+
+/* free edition: Pro features */
+.pm-pro { max-width: 640px; margin: 16px auto; padding: 14px 18px; border: 1px solid var(--ll-accent); border-radius: 6px;
+	background: var(--ll-card); line-height: 1.5; }
+.pm-list-ctl + .pm-pro { margin: 0 0 10px; }
+.pm-pro-title { font-weight: bold; font-size: 13px; margin-bottom: 6px; }
+.pm-pro-link { margin-top: 8px; }
+.pm-pro-badge { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 3px; font-size: 10px; line-height: 15px;
+	font-weight: bold; vertical-align: 1px; background: var(--ll-accent); color: var(--ll-accent-text); }
+.pm-seg button.active .pm-pro-badge, .pm-btn-primary .pm-pro-badge { background: var(--ll-accent-text); color: var(--ll-accent); }
+.pm-btn-pro:disabled { cursor: not-allowed; }
+
+/* tooltip (attached to <body>) */
+.pm-tooltip { position: absolute; z-index: 10000; display: none; max-width: 460px; background: var(--ll-tip-bg); color: var(--ll-tip-text);
+	border: 1px solid var(--ll-tip-border); padding: 8px 10px; border-radius: 5px; font-size: 12px;
+	box-shadow: 0 4px 14px var(--ll-shadow); pointer-events: none; }
+.pm-tooltip table { border-collapse: collapse; }
+.pm-tooltip th { color: var(--ll-tip-dim); font-weight: normal; text-align: left; padding: 1px 10px 1px 0; vertical-align: top;
+	white-space: nowrap; }
+.pm-tooltip td { padding: 1px 0; }
+.pm-tooltip .pm-dim { color: var(--ll-tip-dim); }
+.pm-tip-title { font-weight: bold; margin-bottom: 4px; }
+/* a tooltip kept open by a click (the model of a device, a device of the map): its text can be selected */
+.pm-tooltip.pm-tip-pinned { display: block; pointer-events: auto; user-select: text; cursor: text; }
+.pm-tip-actions { margin-top: 8px; }
+.pm-tip-actions .pm-btn { cursor: pointer; }
+.pm-tooltip .pm-st-up { background: var(--ll-port-up); color: #fff; }
+.pm-tooltip .pm-st-down { background: var(--ll-port-down); color: #fff; }
+html[theme="hc-dark"] .pm-tooltip .pm-st-up, html[theme="hc-dark"] .pm-tooltip .pm-st-down { color: #000; }
+
+/* Find tab: where a device is connected, path between two addresses, network devices not in Zabbix */
+.pm-find { display: grid; gap: 12px; }
+.pm-find-sec { background: var(--ll-card); border: 1px solid var(--ll-border); border-radius: 6px; padding: 10px 12px; min-width: 0; }
+.pm-find-sec h3 { margin: 0 0 8px; font-size: 13px; font-weight: bold; color: var(--ll-text); }
+.pm-find-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.pm-find-ip { width: 170px; }
+.pm-find-msg { padding: 6px 10px; margin: 0 0 8px; border-left: 4px solid var(--ll-border-strong); }
+.pm-find-msg.pm-find-warn { border-left-color: var(--ll-note-border); background: var(--ll-note-bg); }
+.pm-find-at { margin: 0 0 4px; }
+.pm-find-table .pm-btn { height: 20px; padding: 0 8px; }
+
+/* the scroll bar of a wide table or front panel, fixed at the bottom of the window while the box's own bar is below it
+   (hScroll). Drawn as a classic bar: an overlay bar (macOS) would show only while scrolling. */
+.pm-hscroll { position: fixed; z-index: 900; display: none; overflow-x: auto; overflow-y: hidden; height: 14px;
+	background: var(--ll-card); border-top: 1px solid var(--ll-border); box-shadow: 0 -2px 6px var(--ll-shadow); }
+.pm-hscroll-in { height: 1px; }
+.pm-hscroll::-webkit-scrollbar { height: 12px; }
+.pm-hscroll::-webkit-scrollbar-track { background: var(--ll-card); }
+.pm-hscroll::-webkit-scrollbar-thumb { background: var(--ll-border-strong); border-radius: 6px; border: 3px solid var(--ll-card); }
+.pm-hscroll::-webkit-scrollbar-thumb:hover { background: var(--ll-dim); }
+/* Firefox (no ::-webkit-scrollbar; Chrome would drop those rules for scrollbar-color) */
+@supports (-moz-appearance: none) { .pm-hscroll { scrollbar-color: var(--ll-border-strong) var(--ll-card); } }

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: セキュリティの脆弱性 / Security vulnerability
+    url: https://github.com/kionas-co-jp/linklens/security/advisories/new
+    about: 公開のIssueではなく、非公開で報告してください。 / Report it privately, not as a public issue.
+  - name: LinkLens Pro(料金・購入) / LinkLens Pro (pricing, purchase)
+    url: https://kionas.co.jp/linklens/
+    about: 製品ページ / Product page

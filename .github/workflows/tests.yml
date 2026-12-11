@@ -1,0 +1,128 @@
+# The tests and checks of the module, the template and the CLI, and the Docker demo on a real Zabbix.
+name: Tests
+
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'  # every Monday: the Zabbix images of the demo follow the latest minor releases
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.8', '3.14']  # the oldest version the CLI supports, and a current one
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: npm install --no-save acorn && pip install pyyaml
+      - name: Template preprocessing (also checks the ES5 syntax that Zabbix needs)
+        run: |
+          node tests/test_normalize.js > /dev/null
+          node tests/test_ports_part.js
+          node tests/test_fdb_arp.js
+          node tests/test_port_details.js
+      - name: SNMP data to the CSV of the CLI, with a mock Zabbix API
+        run: python3 tests/mock_env.py
+      - name: Front panel layouts (how the page arranges the ports of a layout)
+        run: python3 tests/test_panel.py
+      - name: The template and the message catalogs match their sources
+        run: |
+          python3 tools/build_template.py
+          python3 tools/build_i18n.py
+          git diff --exit-code
+      - name: Translations
+        run: python3 tools/check_i18n.py
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - run: pip install flake8
+      - run: flake8
+      - run: sh -n install.sh
+      - name: JavaScript of the frontend module
+        run: for f in module/LinkLens/assets/js/*.js tests/demo_server.js; do node --check "$f" || exit 1; done
+
+  browser:
+    name: Browser tests of the frontend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - run: pip install playwright && playwright install --with-deps chromium
+      - name: Demo page with mock data
+        run: python3 tests/build_demo.py
+      - name: Map editor
+        run: python3 tests/test_editor.py
+      - name: Map views (VLAN view, L3 view, problems, links between layouts)
+        run: python3 tests/test_map_features.py
+      - name: Languages
+        run: python3 tests/test_i18n.py
+      - name: Free and Pro edition
+        run: python3 tests/test_edition.py
+      - name: Find tab (the page, the CLI and the PHP module give the same results)
+        run: python3 tests/test_find.py
+
+  php:
+    name: PHP ${{ matrix.php }} syntax
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.0', '8.4']  # the oldest version Zabbix 7.0 supports, and a current one
+    steps:
+      - uses: actions/checkout@v7
+      - run: >
+          docker run --rm -v "$PWD":/src:ro -w /src php:${{ matrix.php }}-cli-alpine
+          sh -c 'find module -name "*.php" -print0 | xargs -0 -n1 php -l'
+
+  zabbix:
+    name: Zabbix ${{ matrix.zabbix }} (Docker demo)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        zabbix: ['7.0', '8.0']
+    env:
+      ZBX_VERSION: ${{ matrix.zabbix }}
+    defaults:
+      run:
+        working-directory: demo
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start Zabbix and the simulated switches (imports the template, enables the module, collects the data)
+        run: docker compose up -d --wait
+      - run: docker compose exec -T switches demo status
+      - name: The network devices not in Zabbix of the CLI
+        run: |
+          docker compose exec -T switches demo cli discover > discovered.csv
+          echo "FOUND=$(($(wc -l < discovered.csv) - 1))" >> "$GITHUB_ENV"
+      - name: The frontend module shows the ports, and the same devices not in Zabbix
+        run: |
+          url=http://localhost:8080
+          curl -sS -c cookies.txt -o /dev/null -d name=Admin -d password=zabbix -d 'enter=Sign in' $url/index.php
+          curl -sS -b cookies.txt -o page.html "$url/zabbix.php?action=linklens.view"
+          grep -q '"edition":"free"' page.html
+          curl -sS -b cookies.txt -o list.json "$url/zabbix.php?action=linklens.data&view=list&size=1"
+          total=$(python3 -c 'import json; print(json.load(open("list.json"))["total"])')
+          curl -sS -b cookies.txt -o discover.json "$url/zabbix.php?action=linklens.discover"
+          found=$(python3 -c 'import json; print(len(json.load(open("discover.json"))["rows"]))')
+          echo "frontend module: $total ports; devices not in Zabbix: CLI $FOUND, frontend module $found"
+          test "$total" -gt 100 && test "$FOUND" -gt 0 && test "$found" = "$FOUND"
+      - if: failure()
+        run: docker compose logs --tail 200
