@@ -1,0 +1,70 @@
+name: 機器の情報が正しく表示されない
+description: LLDPの隣接機器やポートが正しく表示されない(日本語)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **このIssueは公開されます。** ホスト名、IPアドレス、MACアドレスを伏せる場合は、同じ値は、どの箇所でも同じ文字列に置き換えてください
+        (例: `tokyo-core01` → `sw-a`)。OID、型(`STRING:` など)、`Hex-STRING:` の値のバイト数は変えないでください。
+  - type: input
+    id: zabbix
+    attributes:
+      label: Zabbix のバージョンと導入方法
+      description: プロキシ経由で監視している場合は、プロキシのバージョンも書いてください。MIBを追加している場合は、追加したMIBも書いてください。
+      placeholder: 例 7.0.21、RHEL 9 のパッケージ、MIBの追加なし
+    validations:
+      required: true
+  - type: input
+    id: linklens
+    attributes:
+      label: LinkLens のバージョン
+      description: テンプレートは データ収集 > テンプレート、モジュールは 管理 > 一般設定 > モジュール で確認できます。
+      placeholder: 例 テンプレート 7.0-10、モジュール 1.2.0
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 機器
+      description: メーカー、機種、ファームウェアのバージョン、SNMPのバージョン
+      placeholder: 例 Cisco Catalyst 9300、IOS XE 17.9.4、SNMPv2c
+    validations:
+      required: true
+  - type: textarea
+    id: macros
+    attributes:
+      label: ホストに設定している {$LINKLENS.*} マクロ
+      description: なければ「なし」と書いてください。
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 症状
+      description: どの機器のどのポートで、本来表示されるべき内容と、実際に表示されている内容を書いてください。スクリーンショットも貼り付けられます。
+    validations:
+      required: true
+  - type: textarea
+    id: walk
+    attributes:
+      label: 機器のSNMPの値
+      description: |
+        Zabbixサーバー(プロキシ経由の場合はプロキシ)で、LinkLensの `cli/linklens_snmpdump.sh`([GitHub](https://github.com/kionas-co-jp/linklens/blob/main/cli/linklens_snmpdump.sh))を実行し、
+        作成された `linklens-walk.txt` をこの欄に添付してください。LinkLensが読み取るすべての値と、機器のメーカー独自のMIBを1回で取得します。
+        隣接機器もZabbixで監視している場合は、その機器に対しても実行し、作成したファイルも添付してください(任意)。
+
+        ```bash
+        sh cli/linklens_snmpdump.sh -v2c -c public 192.0.2.10
+        sh cli/linklens_snmpdump.sh -v3 -l authPriv -u zabbix -a SHA -A 認証パスフレーズ -x AES -X 暗号化パスフレーズ 192.0.2.10
+        ```
+    validations:
+      required: true
+  - type: checkboxes
+    id: public
+    attributes:
+      label: 公開の確認
+      options:
+        - label: このIssueの内容と添付したファイルは、公開しても問題ありません
+          required: true

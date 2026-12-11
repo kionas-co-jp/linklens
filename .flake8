@@ -1,0 +1,13 @@
+[flake8]
+max-line-length = 120
+exclude = .git,__pycache__,node_modules
+# the msgids of the message catalog stay on one line each (searchable)
+# and so does the JavaScript that the browser tests run in the page, and the HTML of the page
+per-file-ignores =
+    tools/i18n_messages.py: E501
+    tests/build_demo.py: E501
+    tests/test_editor.py: E501
+    tests/test_find.py: E501
+    tests/test_edition.py: E501
+    tests/test_i18n.py: E501
+    tests/test_map_features.py: E501

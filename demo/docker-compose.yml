@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Kionas Inc.
+# LinkLens demo: Zabbix 7.0 (server, web frontend and PostgreSQL) with the LinkLens module and simulated switches,
+# set up automatically. Only Docker is needed (no Python on the host). See demo/README.md.
+#
+#   docker compose -f demo/docker-compose.yml up -d --wait     (a few minutes; then http://localhost:8080/)
+#
+#   LINKLENS_HTTP_PORT  host port of the Zabbix frontend (default 8080, bound to 127.0.0.1 only)
+#   ZBX_VERSION         Zabbix major version of the images (default 7.0, e.g. 7.4 / 8.0)
+#   LINKLENS_TZ         time zone of the frontend (default Asia/Tokyo)
+name: linklens-demo
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: zabbix
+      POSTGRES_DB: zabbix
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zabbix -d zabbix"]
+      interval: 5s
+      retries: 30
+
+  zabbix-server:
+    # the official image with the Net-SNMP tools, for the external check of the template (the MAC address table
+    # of Cisco IOS, read VLAN by VLAN: access-sw02 answers like Cisco IOS)
+    build:
+      context: ./zabbix-server
+      args:
+        ZBX_VERSION: ${ZBX_VERSION:-7.0}
+    image: linklens-demo-zabbix-server:${ZBX_VERSION:-7.0}
+    volumes:
+      - ../template/externalscripts:/usr/lib/zabbix/externalscripts:ro
+    environment:
+      DB_SERVER_HOST: postgres
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: zabbix
+      POSTGRES_DB: zabbix
+      ZBX_CACHEUPDATEFREQUENCY: 10  # pick up the new hosts / discovered port items quickly
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  zabbix-web:
+    image: zabbix/zabbix-web-nginx-pgsql:alpine-${ZBX_VERSION:-7.0}-latest
+    environment:
+      ZBX_SERVER_HOST: zabbix-server
+      DB_SERVER_HOST: postgres
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: zabbix
+      POSTGRES_DB: zabbix
+      PHP_TZ: ${LINKLENS_TZ:-Asia/Tokyo}
+    ports:
+      - "127.0.0.1:${LINKLENS_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ../module/LinkLens:/usr/share/zabbix/modules/LinkLens:ro
+      # writable storage of the map layouts (module/LinkLens/data)
+      - layouts:/usr/share/zabbix/modules/LinkLens/data
+    depends_on:
+      layouts-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      zabbix-server:
+        condition: service_started
+
+  # gives the web server user (uid 1997) write access to the layout volume
+  layouts-init:
+    image: postgres:16-alpine
+    entrypoint: ["sh", "-c", "chown 1997:1995 /layouts && chmod 770 /layouts"]
+    volumes:
+      - layouts:/layouts
+
+  # simulated switches (snmpsim) and the setup: imports the template, enables the module, registers the hosts,
+  # then unplugs a few cables once Zabbix has seen the ports up (healthy = ready to use)
+  switches:
+    build: .
+    image: linklens-demo-switches
+    environment:
+      ZABBIX_URL: http://zabbix-web:8080/
+      LINKLENS_HTTP_PORT: ${LINKLENS_HTTP_PORT:-8080}
+    volumes:
+      - ..:/linklens:ro    # template, module, CLI and the network definition (tests/) of this repository
+      - simdata:/data      # SNMP data, cable changes, traffic counters, API token
+    networks:
+      default:
+        aliases: [snmpsim]  # the SNMP interface of the hosts (tests/simnet.py)
+    healthcheck:
+      test: ["CMD", "test", "-f", "/data/ready"]
+      interval: 10s
+      retries: 120          # first start: DB schema, then the first SNMP walks and port discovery
+    depends_on:
+      zabbix-web:
+        condition: service_started
+
+volumes:
+  pgdata:
+  simdata:
+  layouts:
