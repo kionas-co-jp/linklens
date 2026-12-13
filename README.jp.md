@@ -138,3 +138,5 @@ Pro版の機能が使うアイテムが加わります。`install.sh` に特権�
 ## ライセンス
 
 テンプレート(`template/`)は [MIT License](template/LICENSE)、それ以外は [AGPL-3.0-only](LICENSE) です。Copyright (c) 2026 Kionas Inc.
+
+「LinkLens」の名称とロゴは、株式会社 Kionas の商標です。AGPLの第7条(e)に基づき、これらを使う権利は許諾しません。改変した版や、LinkLensをもとにした製品・サービスでは、名称とロゴを自らの名前として使うことも、当社が作った・推奨しているかのように使うこともできません。LinkLensをもとにしたことを、出所を示すために記載するのはかまいません。

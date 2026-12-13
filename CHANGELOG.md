@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Excel workbook (LinkLens Pro): the sheets of the device list and of the lines between devices are named "Device list"
+  and "Cabling" (in Japanese 機器一覧 and 結線表, as in the documents of a network), not "Devices" and "Links". The
+  counts on the cover keep their names.
+
 ## 1.5.1 (template 7.0-14)
 
 Import the new template after updating the module.

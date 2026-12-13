@@ -132,7 +132,7 @@ the dashboard widget in **Administration > General > Modules**.
 - Location history of a device (when and on which port a MAC address was seen)
 - Comparison of the cables documented in NetBox with the real cabling (LLDP / CDP)
 - Export of the map for draw.io (edit it there, or convert it to Visio)
-- Excel workbook of the network: diagram, device list, links and a port management table per device in one file
+- Excel workbook of the network: diagram, device list, cabling table and a port management table per device in one file
 - Updates and support for one year from purchase
 
 For pricing and purchase, see the [product page](https://kionas.co.jp/en/linklens/).
@@ -146,3 +146,7 @@ The [guide](docs/guide.en.md#reporting-problems) explains how to get the SNMP va
 
 The template (`template/`) is under the [MIT License](template/LICENSE), everything else under [AGPL-3.0-only](LICENSE).
 Copyright (c) 2026 Kionas Inc.
+
+"LinkLens" and the LinkLens logo are trademarks of Kionas Inc. As section 7(e) of the AGPL allows, no right to use
+them is granted: a modified version, or a product or service based on LinkLens, must not use them as its name or in a
+way that suggests it is made or endorsed by Kionas Inc. Stating, to show its origin, that it is based on LinkLens is fine.
