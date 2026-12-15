@@ -37,6 +37,9 @@ final class PortDetails {
 	/** Ports of a built-in switching hub (template/src/portx.js HUB_MAX). */
 	public const HUB_MAX = 64;
 
+	/** The item of the switching hubs of Yamaha RTX (template 7.0-13). */
+	public const HUB_KEY = 'linklens.hub';
+
 	/**
 	 * Length of the tagged VLANs ("10,20,30-40"): every other VLAN ID listed one by one is about 10,000 characters.
 	 * Longer, or other characters: not VLANs the template wrote, left out.
@@ -67,7 +70,7 @@ final class PortDetails {
 			$json = json_decode((string) $item['lastvalue'], true);
 			if ($item['key_'] === self::SERIAL_KEY) {
 				$serial = is_array($json) && $item['lastclock'] > 0 && is_string($json['serial'] ?? null)
-					? mb_substr(trim($json['serial']), 0, 64)
+					? mb_substr(trim($json['serial']), 0, 200)
 					: '';
 				if ($serial !== '') {
 					$serials[$item['hostid']] = $serial;
@@ -178,6 +181,42 @@ final class PortDetails {
 	}
 
 	/**
+	 * Counts of the shown ports of a port table as the front panel draws them (the summary): the ports of a built-in
+	 * switching hub one by one, each with its link state ('unknown': neither up nor down; all of them when the
+	 * interface is administratively down), the other ports as they are. The same states as
+	 * LinkLensRepository::tableStats().
+	 *
+	 * @param array $ports  the ports of the port table
+	 * @param array $hubs   ifIndex => the link states of the ports of its hub (the field "hub" of fields())
+	 *
+	 * @return array  ['ports' => .., 'up' => .., 'down' => .., 'admin_down' => ..]
+	 */
+	public static function hubCounts(array $ports, array $hubs): array {
+		$s = ['ports' => 0, 'up' => 0, 'down' => 0, 'admin_down' => 0];
+		foreach ($ports as $port) {
+			if (empty($port['show'])) {
+				continue;
+			}
+			$hub = $hubs[(int) ($port['ifindex'] ?? 0)] ?? null;
+			foreach (is_array($hub) && count($hub) >= 2 ? $hub : [null] as $state) {
+				$oper = $state === null ? ($port['oper'] ?? null) : (['up' => 1, 'down' => 2][$state] ?? 4);
+				$s['ports']++;
+				if (($port['admin'] ?? null) === 2) {
+					$s['admin_down']++;
+				}
+				elseif ($oper === 1) {
+					$s['up']++;
+				}
+				elseif (in_array($oper, [2, 6, 7], true)) {
+					$s['down']++;
+				}
+			}
+		}
+
+		return $s;
+	}
+
+	/**
 	 * The device of "linklens.device" (template/src/device.js), null when it says nothing:
 	 *   model    the model (product number), '' when not found
 	 *   name     the product name when it says more than the model, else ''
@@ -193,7 +232,7 @@ final class PortDetails {
 			'model' => $text('model', 64),
 			'name' => $text('name', 80),
 			'members' => is_int($raw['members'] ?? null) && $raw['members'] > 1 ? min($raw['members'], 999) : 1,
-			'serial' => $text('serial', 64),
+			'serial' => $text('serial', 200),
 			'version' => $text('version', 64),
 			'descr' => $text('descr', 200)
 		];

@@ -10,7 +10,7 @@ zabbix_export:
     description: 'LinkLens for Zabbix: collects IF-MIB + LLDP-MIB or LLDP-V2-MIB + CISCO-CDP-MIB (+ Q-BRIDGE PVID and VLAN membership) with one SNMP walk (SNMPv2c/v3) and builds the port management table / front-panel map / topology. MAC address table and ARP table: devices without LLDP / CDP on the map. IP addresses of the interfaces: L3 view (subnets and routers) of the map. Port details (link aggregation, duplex, spanning tree, PoE, optical levels), Cisco VLANs, OSPF / BGP neighbors and the routing table with walks of their own. Requires Zabbix 7.0+ (walk[] item).'
     vendor:
       name: Kionas Inc.
-      version: 7.0-14
+      version: 7.0-17
     groups:
     - name: Templates/LinkLens
     items:
@@ -219,7 +219,8 @@ zabbix_export:
 
           // ---------- interfaces ----------
           var IFSPEED_MAX = 4294967295;
-          var ports = {}, byName = {}, byMac = {}, macCount = {};
+          // byName: by names the device gives, without the names of Object.prototype (a port named "constructor")
+          var ports = {}, byName = Object.create(null), byMac = {}, macCount = {};
           var reType = new RegExp(IFTYPE_MATCHES), reName = new RegExp(IFNAME_MATCHES), reNot = new RegExp(IFNAME_NOT_MATCHES);
           var idxs = suffixes(OID.ifDescr).concat(suffixes(OID.ifName));
           // Buffalo BS series: ifName is the port name set on the switch ("Port 8" until it is changed, e.g. to "CCTV"), ifDescr
@@ -287,16 +288,21 @@ zabbix_export:
               if (isBp[pvIdx[c]]) { onBp++; }
               if (isBpIf[pvIdx[c]]) { onIf++; }
           }
+          // A PVID that is no VLAN ID (0: a trunk without a native VLAN, Allied Telesis) is none (template 7.0-15).
+          function vlanId(v) {
+              var n = intVal(v);
+              return n !== null && n >= 1 && n <= 4094 ? n : null;
+          }
           if (onIf > onBp) {
               for (c = 0; c < pvIdx.length; c++) {
-                  var pvi = intVal(vals[OID.pvid + pvIdx[c]]);
+                  var pvi = vlanId(vals[OID.pvid + pvIdx[c]]);
                   if (pvi !== null && ports[pvIdx[c]]) { ports[pvIdx[c]].pvid = pvi; }
               }
           }
           else {
               for (c = 0; c < bps.length; c++) {
                   var ifi = intVal(vals[OID.basePortIf + bps[c]]);
-                  var pv = intVal(vals[OID.pvid + bps[c]]);
+                  var pv = vlanId(vals[OID.pvid + bps[c]]);
                   if (ifi !== null && ports[ifi] && pv !== null) { ports[ifi].pvid = pv; }
               }
           }
@@ -308,6 +314,7 @@ zabbix_export:
           function bitPorts(v) {
               var b = rawBytes(v), out = [];
               for (var i = 0; i < b.length; i++) {
+                  if (!b[i]) { continue; }        // most octets of a long list (4094 VLANs x 512 octets on a chassis)
                   for (var j = 0; j < 8; j++) { if (b[i] & (0x80 >> j)) { out.push(i * 8 + j + 1); } }
               }
               return out;
@@ -322,24 +329,60 @@ zabbix_export:
               }
               return out.join(',');
           }
-          // VLAN (OID suffix = VLAN ID) as tagged on the ports that send it, not untagged and not as their PVID
-          function addTaggedVlan(suffix) {
-              var vid = parseInt(suffix, 10), untag = {}, eg = bitPorts(vals[OID.vlanEgress + suffix]);
-              var ut = bitPorts(vals[OID.vlanUntagged + suffix]);
-              for (var u = 0; u < ut.length; u++) { untag[ut[u]] = true; }
-              for (var e = 0; e < eg.length; e++) {
-                  var tp = bpPort[eg[e]];
-                  if (tp && !untag[eg[e]] && tp.pvid !== vid) { tagged[tp.ifindex].push(vid); }
+          // the bridge ports of each VLAN (OID suffix = VLAN ID), decoded once, in the order of the VLAN IDs:
+          // [{vid, egress: [bridge port, ...], untagged: [...]}]
+          function vlanPorts() {
+              var out = [];
+              for (var v = 0; v < vids.length; v++) {
+                  out.push({vid: parseInt(vids[v], 10), egress: bitPorts(vals[OID.vlanEgress + vids[v]]),
+                      untagged: bitPorts(vals[OID.vlanUntagged + vids[v]])});
+              }
+              return out;
+          }
+          // a VLAN as tagged on the ports that send it, not untagged and not as their PVID
+          function addTaggedVlan(vl) {
+              var untag = {};
+              for (var u = 0; u < vl.untagged.length; u++) { untag[vl.untagged[u]] = true; }
+              for (var e = 0; e < vl.egress.length; e++) {
+                  var tp = bpPort[vl.egress[e]];
+                  if (tp && !untag[vl.egress[e]] && tp.pvid !== vl.vid) { tagged[tp.ifindex].push(vl.vid); }
+              }
+          }
+          // A PVID that is no VLAN of the port, or 1 on a port that sends VLAN 1 tagged, on a port that sends one VLAN untagged:
+          // that VLAN (Cisco Small Business, Catalyst 1200 / 1300: dot1qPvid 1 on the access ports of other VLANs and on the
+          // trunks with another native VLAN; template 7.0-17). Not a PVID of a VLAN the port sends tagged, other than 1 (BUFFALO
+          // BS-MS2008P: the PVID 300 of a port in VLAN 300 that is marked untagged in VLAN 1).
+          function fixPvid(lists) {
+              var member = {}, untagged = {}, v, j;
+              for (v = 0; v < lists.length; v++) {
+                  var eg = lists[v].egress, ut = lists[v].untagged, vid = lists[v].vid;
+                  for (j = 0; j < eg.length; j++) { (member[eg[j]] = member[eg[j]] || {})[vid] = true; }
+                  for (j = 0; j < ut.length; j++) { (untagged[ut[j]] = untagged[ut[j]] || []).push(vid); }
+              }
+              for (var bp in bpPort) {
+                  var p = bpPort[bp], u = untagged[bp] || [];
+                  if (p.pvid !== null && u.length === 1 && u[0] !== p.pvid && (p.pvid === 1 || !(member[bp] || {})[p.pvid])) {
+                      p.pvid = u[0];
+                  }
               }
           }
           var vids = suffixes(OID.vlanEgress), bpPort = {}, tagged = {};
-          if (vids.length > 0) {
+          // Junos (EX with ELS, QFX): the port lists are text ("3,4434,4443") and the VLAN indexes are its own, not the VLAN IDs
+          // (template 7.0-17): no VLAN lists and names from this table there, only the PVID (dot1qPvid has the VLAN ID)
+          var ownIndex = false;
+          for (var jv = 0; jv < vids.length && !ownIndex; jv++) {
+              var lv = vals[OID.vlanEgress + vids[jv]];
+              ownIndex = lv && lv.type !== 'Hex-STRING' && /^\d+(,\d+)+$/.test(strVal(lv));
+          }
+          if (vids.length > 0 && !ownIndex) {
               for (var c2 = 0; c2 < bps.length; c2++) {
                   var ifb = intVal(vals[OID.basePortIf + bps[c2]]);
                   if (ifb !== null && ports[ifb]) { bpPort[bps[c2]] = ports[ifb]; tagged[ifb] = []; }
               }
               vids.sort(function (x, y) { return parseInt(x, 10) - parseInt(y, 10); });
-              for (var t = 0; t < vids.length; t++) { addTaggedVlan(vids[t]); }
+              var lists = vlanPorts();
+              fixPvid(lists);
+              for (var t = 0; t < lists.length; t++) { addTaggedVlan(lists[t]); }
               for (var ti in tagged) {
                   if (tagged.hasOwnProperty(ti)) { ports[ti].tagged_vlans = vlanRanges(tagged[ti]); }
               }
@@ -349,7 +392,7 @@ zabbix_export:
           // For the VLAN choice of the map. Names that only repeat the number ("VLAN0010", "vlan10", "10") are left out, and
           // the names stop at VLAN_NAMES_MAX characters in all (part 0 of the port table carries them).
           var VLAN_NAMES_MAX = 6000;
-          var vlanNames = {}, vnSize = 0, vnIds = suffixes(OID.vlanName);
+          var vlanNames = {}, vnSize = 0, vnIds = ownIndex ? [] : suffixes(OID.vlanName);
           vnIds.sort(function (x, y) { return parseInt(x, 10) - parseInt(y, 10); });
           for (var vn = 0; vn < vnIds.length; vn++) {
               if (!/^\d+$/.test(vnIds[vn])) { continue; }
@@ -398,9 +441,15 @@ zabbix_export:
           }
 
           // The bytes of an LLDP capabilities value (BITS, two octets): "28 00", with the names of the bits after them in some
-          // formats ("28 00 bridge(2) router(4)"), cut first (a value can be any length: the expression is not linear)
-          function capBytes(raw) {
-              return hexBytes(String(raw).substring(0, 256).replace(/[a-z\-]+\(\d+\)/gi, ''));
+          // formats ("28 00 bridge(2) router(4)"), cut first (a value can be any length: the expression is not linear); or the
+          // octets as text when they are all printable, STRING: "(" for 0x28 (Allied Telesis sends one octet; template 7.0-15)
+          function capBytes(v) {
+              if (v.type === 'STRING') {
+                  var t = strVal(v).substring(0, 2), b = [];
+                  for (var i = 0; i < t.length; i++) { b.push(t.charCodeAt(i) & 0xff); }
+                  return b;
+              }
+              return hexBytes(String(v.raw).substring(0, 256).replace(/[a-z\-]+\(\d+\)/gi, ''));
           }
 
           // ---------- LLDP remote table: LLDP-MIB, else LLDP-V2-MIB ----------
@@ -433,14 +482,14 @@ zabbix_export:
               var ma = manAddr[mid] || (manAddr[mid] = { v4: '', v6: '' });
               if (st === 1 && !ma.v4) {
                   var ip4 = (rest.length === 5 && rest[0] === '4') ? rest.slice(1) : (rest.length === 4 ? rest : null);
-                  if (ip4) { ma.v4 = ip4.join('.'); }
+                  if (ip4 && ip4.join('.') !== '0.0.0.0') { ma.v4 = ip4.join('.'); }   // 0.0.0.0: none (a server's NIC)
               }
               else if (st === 2 && !ma.v6) {
                   var b6 = rest.length === 17 ? rest.slice(1) : rest, h = [];
                   for (var z = 0; z + 1 < b6.length; z += 2) {
                       h.push(((parseInt(b6[z], 10) << 8) | parseInt(b6[z + 1], 10)).toString(16));
                   }
-                  ma.v6 = h.join(':');
+                  if (/[1-9a-f]/.test(h.join(''))) { ma.v6 = h.join(':'); }
               }
           }
           // capabilities (BITS): bit0 other,1 repeater,2 bridge,3 wlan-ap,4 router,5 phone,6 docsis,7 station
@@ -469,7 +518,7 @@ zabbix_export:
                   port_subtype: psub,
                   port_desc: strVal(findCol(cols[4])),
                   sys_desc: trunc(strVal(findCol(cols[6])).replace(/\s+/g, ' '), 160),
-                  caps: findCol(cols[7]) ? capBytes(findCol(cols[7]).raw) : [],
+                  caps: findCol(cols[7]) ? capBytes(findCol(cols[7])) : [],
                   mgmt_ip: ''
               };
               n.caps = capabilityNames(n.caps);
@@ -495,9 +544,9 @@ zabbix_export:
           function cdpAddress(type, v) {
               if (!v) { return ''; }
               var s = strVal(v), b;
-              if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) { return s; }
+              if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) { return s === '0.0.0.0' ? '' : s; }
               b = (v.type === 'Hex-STRING' || /^([0-9A-Fa-f]{1,2}[: ]){3,15}[0-9A-Fa-f]{1,2}$/.test(s)) ? hexBytes(s) : rawBytes(v);
-              if (type === 1 && b.length === 4) { return b.join('.'); }
+              if (type === 1 && b.length === 4) { return b.join('.') === '0.0.0.0' ? '' : b.join('.'); }
               if (type === 20 && b.length === 16) {
                   var h = [];
                   for (var i = 0; i < 16; i += 2) { h.push(((b[i] << 8) | b[i + 1]).toString(16)); }
@@ -556,13 +605,21 @@ zabbix_export:
                   if (nx && ny) { var d = parseInt(ax[i], 10) - parseInt(ay[i], 10); if (d !== 0) { return d; } }
                   else if (ax[i] !== ay[i]) { return ax[i] < ay[i] ? -1 : 1; }
               }
-              return ax.length - ay.length;
+              return ax.length - ay.length || x.ifindex - y.ifindex;     // the same name twice: by ifIndex
+          }
+          // neighbors by name and port; the same ones (several agents of a device) by chassis ID and port description: one order
+          // on every engine, else a new order would show as a change of the neighbors
+          function nbrKey(n) { return [n.sysname + n.port_id, n.chassis_id, n.port_desc]; }
+          function nbrCmp(u, v) {
+              var a = nbrKey(u), b = nbrKey(v);
+              for (var i = 0; i < a.length; i++) { if (a[i] !== b[i]) { return a[i] < b[i] ? -1 : 1; } }
+              return 0;
           }
           var list = [];
           for (var pk in ports) {
               if (!ports.hasOwnProperty(pk)) { continue; }
               var P = ports[pk];
-              P.nbrs.sort(function (u, v) { return (u.sysname + u.port_id) < (v.sysname + v.port_id) ? -1 : 1; });
+              P.nbrs.sort(nbrCmp);
               var labels = [];
               for (var w = 0; w < P.nbrs.length; w++) {
                   var nb = P.nbrs[w];
@@ -710,7 +767,7 @@ zabbix_export:
     - uuid: 4b817fef8dd7449a8fe3af2756f6121f
       name: 'LinkLens: MAC address table (JSON)'
       type: SNMP_AGENT
-      snmp_oid: walk[1.3.6.1.2.1.17.7.1.2.2.1.2,1.3.6.1.2.1.17.7.1.2.2.1.3,1.3.6.1.2.1.17.4.3.1,1.3.6.1.2.1.17.1.4.1.2,1.3.6.1.2.1.2.2.1.1,1.3.6.1.2.1.1.3]
+      snmp_oid: walk[1.3.6.1.2.1.17.7.1.2.2.1.2,1.3.6.1.2.1.17.7.1.2.2.1.3,1.3.6.1.2.1.17.4.3.1,1.3.6.1.2.1.17.1.4.1.2,1.3.6.1.2.1.2.2.1.1,1.2.840.10006.300.43.1.2.1.1.13,1.3.6.1.4.1.2011.5.25.42.2.1.3.1.4,1.3.6.1.2.1.1.3]
       key: linklens.fdb
       delay: '{$LINKLENS.MAC.INTERVAL}'
       history: '{$LINKLENS.MAC.HISTORY}'
@@ -729,14 +786,21 @@ zabbix_export:
           //   {"v": 1, "ports": {"<ifIndex>": entry, ...}, "macs": <addresses>, "unmapped": <entries without a port>,
           //    "trunc": <ports whose addresses were left out for the size>}
           //   entry: "001122334455" (one address), [n, ["001122334455", ...]] (2..LIST_MAX addresses) or n (more: only the count)
-          // Addresses learned (or of status "other": some devices report static entries so); not the switch's own ones
-          // (self / mgmt), not invalid ones. Q-BRIDGE-MIB first (per VLAN: an address counts once per port), BRIDGE-MIB for
+          // Addresses learned, static ones (status mgmt; Allied Telesis AlliedWare Plus reports devices on its ports so too)
+          // and those of status "other" (some devices report static entries so); not the switch's own ones (self), not invalid
+          // ones, not those without a port. AlliedWare Plus gives the addresses learned on a link aggregation port 0: they go
+          // to the link aggregation when the device has one only (IEEE8023-LAG-MIB dot3adAggPortAttachedAggID: the aggregators
+          // the ports are attached to; an edge switch with its uplink over a link aggregation), else they are left out. A static
+          // address only on a port that is a bridge port or an ifIndex: not on a port guessed by its number (a CPU port).
+          // Q-BRIDGE-MIB first (per VLAN: an address counts once per port), BRIDGE-MIB for
           // devices without it. The address is the last 6 octets of the index (some devices put its length, 6, before it:
           // ZyXEL GS1900, Aruba CX), or, where the index is a row number (FortiSwitch, Netonix), the dot1dTpFdbAddress column.
           // Bridge port -> ifIndex: dot1dBasePortIfIndex; a port number that is not a bridge port there is taken as the ifIndex
           // when it is one (Ruijie), else as the n-th bridge port (TP-Link JetStream: ports 1.. for bridge ports 49153..);
           // without that table, as the ifIndex. Cisco IOS answers BRIDGE-MIB per VLAN only (community@vlan): not readable with
-          // one walk, the table stays empty there; so do devices with the table in a vendor MIB only.
+          // one walk, the table stays empty there; so do devices with the table in a vendor MIB only, but Huawei VRP (template
+          // 7.0-17): where neither table of the standard MIBs has a row, HUAWEI-L2MAM-MIB hwDynFdbPort has the ifIndex of the
+          // learned addresses (index: address, VLAN, VSI name).
           // addresses listed per port at most (more: the port leads to further switches). 64: the clients of an access point,
           // the virtual machines of a hypervisor and the devices behind a small unmanaged switch are still found by address;
           // the map lists the devices of a port up to 8 of them (MAC_EDGE_MAX of the module / CLI)
@@ -746,7 +810,8 @@ zabbix_export:
           var OID = {
               qPort: '1.3.6.1.2.1.17.7.1.2.2.1.2.', qStatus: '1.3.6.1.2.1.17.7.1.2.2.1.3.',
               dAddr: '1.3.6.1.2.1.17.4.3.1.1.', dPort: '1.3.6.1.2.1.17.4.3.1.2.', dStatus: '1.3.6.1.2.1.17.4.3.1.3.',
-              basePortIf: '1.3.6.1.2.1.17.1.4.1.2.', ifIndex: '1.3.6.1.2.1.2.2.1.1.'
+              basePortIf: '1.3.6.1.2.1.17.1.4.1.2.', ifIndex: '1.3.6.1.2.1.2.2.1.1.',
+              aggAttached: '1.2.840.10006.300.43.1.2.1.1.13.', hwPort: '1.3.6.1.4.1.2011.5.25.42.2.1.3.1.4.'
           };
 
           var vals = {}, types = {};
@@ -763,11 +828,19 @@ zabbix_export:
           }
           function hex2(n) { return (n < 16 ? '0' : '') + n.toString(16); }
 
-          // the 6 octets of a MAC address value (Hex-STRING "00 50 56 AA BB CC", "0:50:56:aa:bb:cc") as decimal strings
+          // the 6 octets of a MAC address value (Hex-STRING "00 50 56 AA BB CC", "0:50:56:aa:bb:cc", or text when all of them
+          // are printable: "*ABCDE", with " and \ escaped) as decimal strings
           function macOctets(oid) {
-              var s = String(vals[oid] || '').replace(/"/g, '').replace(/^\s+|\s+$/g, ''), b = null;
+              var raw = String(vals[oid] || ''), s = raw.replace(/"/g, '').replace(/^\s+|\s+$/g, ''), b = null;
               if (types[oid] === 'Hex-STRING' || /^[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}$/.test(s)) { b = s.split(/\s+/); }
               else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s)) { b = s.split(':'); }
+              else if (types[oid] === 'STRING' && /^".*"$/.test(raw)) {
+                  var t = raw.substring(1, raw.length - 1).replace(/\\(["\\])/g, '$1');
+                  if (t.length === 6 && !/[^\x20-\x7e]/.test(t)) {
+                      b = [];
+                      for (var c = 0; c < 6; c++) { b.push(t.charCodeAt(c).toString(16)); }
+                  }
+              }
               if (!b || b.length !== 6) { return null; }
               for (var j = 0; j < 6; j++) { b[j] = String(parseInt(b[j], 16)); }
               return b;
@@ -784,6 +857,20 @@ zabbix_export:
               else if (k.indexOf(OID.ifIndex) === 0) { ifx[k.substring(OID.ifIndex.length)] = true; }
           }
           bpKeys.sort(function (a, b) { return a - b; });
+          // the only link aggregation of the device (an aggregator other than the port itself, a bridge port): the ifIndex of
+          // the addresses of port 0; null when there is none or more than one
+          var aggs = {}, aggN = 0, lag0 = null;
+          for (var ag in vals) {
+              if (ag.indexOf(OID.aggAttached) !== 0) { continue; }
+              var av = intVal(vals[ag]);
+              if (av !== null && av > 0 && String(av) !== ag.substring(OID.aggAttached.length) && !aggs[av]) { aggs[av] = true; aggN++; lag0 = av; }
+          }
+          if (aggN !== 1 || !ifx[String(lag0)]) { lag0 = null; }
+          else {
+              var isBp = false;
+              for (var b0 in bp) { if (bp[b0] === lag0) { isBp = true; } }
+              if (hasBp && !isBp) { lag0 = null; }
+          }
           function ifIndexOf(port) {
               if (!hasBp) { return port; }
               if (bp[String(port)] !== undefined) { return bp[String(port)]; }
@@ -795,12 +882,14 @@ zabbix_export:
           var seen = {};          // "ifIndex|mac" -> true
           var ports = {};         // ifIndex -> [mac, ...]
           var unmapped = 0, total = {};
-          function add(port, status, octets) {
-              if (port === null || port <= 0 || status === 2 || status === 4 || status === 5) { return; }
+          function add(port, status, octets, isIf) {
+              if (port === 0 && lag0 !== null && status === 3) { port = -1; }    // learned on the link aggregation
+              else if (port === null || port <= 0 || status === 2 || status === 4) { return; }
+              if (status === 5 && hasBp && bp[String(port)] === undefined && !ifx[String(port)]) { return; }
               var mac = '';
               for (var j = 0; j < 6; j++) { mac += hex2(parseInt(octets[j], 10) & 255); }
               if (mac === '000000000000' || (parseInt(mac.substring(0, 2), 16) & 1)) { return; }  // multicast / broadcast
-              var x = ifIndexOf(port);
+              var x = port === -1 ? lag0 : isIf ? port : ifIndexOf(port);
               if (x === undefined || x === null) { unmapped++; return; }
               var key = x + '|' + mac;
               if (seen[key]) { return; }
@@ -816,12 +905,22 @@ zabbix_export:
                   if (parts.length >= 7) { add(intVal(vals[q]), intVal(vals[OID.qStatus + idx]), parts.slice(-6)); }
               }
           }
+          var hasD = false;
           if (!hasQ) {
               for (var d in vals) {
                   if (d.indexOf(OID.dPort) === 0) {
+                      hasD = true;
                       var didx = d.substring(OID.dPort.length), dparts = didx.split('.');   // m1..m6 (6.m1..m6, or a row number)
                       var octets = dparts.length >= 6 ? dparts.slice(-6) : macOctets(OID.dAddr + didx);
                       if (octets) { add(intVal(vals[d]), intVal(vals[OID.dStatus + didx]), octets); }
+                  }
+              }
+          }
+          if (!hasQ && !hasD) {
+              for (var h in vals) {
+                  if (h.indexOf(OID.hwPort) === 0) {
+                      var hparts = h.substring(OID.hwPort.length).split('.');      // m1..m6.VLAN.VSI name
+                      if (hparts.length >= 7) { add(intVal(vals[h]), 3, hparts.slice(0, 6), true); }
                   }
               }
           }
@@ -998,8 +1097,20 @@ zabbix_export:
               if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
           }
 
+          // the 6 characters of a STRING value that are the octets of a MAC address: net-snmp prints an address whose octets are
+          // all printable as text ("*ABCDE" = 2a:41:42:43:44:45), with " and \ escaped; else null
+          function textOctets(oid) {
+              var raw = String(vals[oid]);
+              if (types[oid] !== 'STRING' || !/^".*"$/.test(raw)) { return null; }
+              var t = raw.substring(1, raw.length - 1).replace(/\\(["\\])/g, '$1');
+              if (t.length !== 6 || /[^\x20-\x7e]/.test(t)) { return null; }
+              var b = [];
+              for (var j = 0; j < 6; j++) { b.push(t.charCodeAt(j).toString(16)); }
+              return b;
+          }
+
           // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
-          // with the MIB loaded), else null
+          // with the MIB loaded), or the octets as text (textOctets()), else null
           function macOf(oid) {
               var s = String(vals[oid]).replace(/"/g, ''), b;
               if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
@@ -1008,7 +1119,7 @@ zabbix_export:
               else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
                   b = s.replace(/^\s+|\s+$/g, '').split(':');
               }
-              else { return null; }
+              else if (!(b = textOctets(oid))) { return null; }
               if (b.length !== 6) { return null; }
               var mac = '';
               for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }
@@ -1088,8 +1199,20 @@ zabbix_export:
               if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
           }
 
+          // the 6 characters of a STRING value that are the octets of a MAC address: net-snmp prints an address whose octets are
+          // all printable as text ("*ABCDE" = 2a:41:42:43:44:45), with " and \ escaped; else null
+          function textOctets(oid) {
+              var raw = String(vals[oid]);
+              if (types[oid] !== 'STRING' || !/^".*"$/.test(raw)) { return null; }
+              var t = raw.substring(1, raw.length - 1).replace(/\\(["\\])/g, '$1');
+              if (t.length !== 6 || /[^\x20-\x7e]/.test(t)) { return null; }
+              var b = [];
+              for (var j = 0; j < 6; j++) { b.push(t.charCodeAt(j).toString(16)); }
+              return b;
+          }
+
           // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
-          // with the MIB loaded), else null
+          // with the MIB loaded), or the octets as text (textOctets()), else null
           function macOf(oid) {
               var s = String(vals[oid]).replace(/"/g, ''), b;
               if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
@@ -1098,7 +1221,7 @@ zabbix_export:
               else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
                   b = s.replace(/^\s+|\s+$/g, '').split(':');
               }
-              else { return null; }
+              else if (!(b = textOctets(oid))) { return null; }
               if (b.length !== 6) { return null; }
               var mac = '';
               for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }
@@ -1178,8 +1301,20 @@ zabbix_export:
               if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
           }
 
+          // the 6 characters of a STRING value that are the octets of a MAC address: net-snmp prints an address whose octets are
+          // all printable as text ("*ABCDE" = 2a:41:42:43:44:45), with " and \ escaped; else null
+          function textOctets(oid) {
+              var raw = String(vals[oid]);
+              if (types[oid] !== 'STRING' || !/^".*"$/.test(raw)) { return null; }
+              var t = raw.substring(1, raw.length - 1).replace(/\\(["\\])/g, '$1');
+              if (t.length !== 6 || /[^\x20-\x7e]/.test(t)) { return null; }
+              var b = [];
+              for (var j = 0; j < 6; j++) { b.push(t.charCodeAt(j).toString(16)); }
+              return b;
+          }
+
           // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
-          // with the MIB loaded), else null
+          // with the MIB loaded), or the octets as text (textOctets()), else null
           function macOf(oid) {
               var s = String(vals[oid]).replace(/"/g, ''), b;
               if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
@@ -1188,7 +1323,7 @@ zabbix_export:
               else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
                   b = s.replace(/^\s+|\s+$/g, '').split(':');
               }
-              else { return null; }
+              else if (!(b = textOctets(oid))) { return null; }
               if (b.length !== 6) { return null; }
               var mac = '';
               for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }
@@ -1268,8 +1403,20 @@ zabbix_export:
               if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
           }
 
+          // the 6 characters of a STRING value that are the octets of a MAC address: net-snmp prints an address whose octets are
+          // all printable as text ("*ABCDE" = 2a:41:42:43:44:45), with " and \ escaped; else null
+          function textOctets(oid) {
+              var raw = String(vals[oid]);
+              if (types[oid] !== 'STRING' || !/^".*"$/.test(raw)) { return null; }
+              var t = raw.substring(1, raw.length - 1).replace(/\\(["\\])/g, '$1');
+              if (t.length !== 6 || /[^\x20-\x7e]/.test(t)) { return null; }
+              var b = [];
+              for (var j = 0; j < 6; j++) { b.push(t.charCodeAt(j).toString(16)); }
+              return b;
+          }
+
           // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
-          // with the MIB loaded), else null
+          // with the MIB loaded), or the octets as text (textOctets()), else null
           function macOf(oid) {
               var s = String(vals[oid]).replace(/"/g, ''), b;
               if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
@@ -1278,7 +1425,7 @@ zabbix_export:
               else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
                   b = s.replace(/^\s+|\s+$/g, '').split(':');
               }
-              else { return null; }
+              else if (!(b = textOctets(oid))) { return null; }
               if (b.length !== 6) { return null; }
               var mac = '';
               for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }
@@ -1342,7 +1489,9 @@ zabbix_export:
           //    half duplex>, "trunc": <ports left out for the size>}
           //   lag: name of the link aggregation the port is a member of
           //        (IEEE8023-LAG-MIB dot3adAggPortAttachedAggID / SelectedAggID, CISCO-PAGP-MIB pagpGroupIfIndex, else
-          //        IF-MIB ifStackStatus: the ports below an interface of ifType ieee8023adLag)
+          //        IF-MIB ifStackStatus: the ports below an interface of ifType ieee8023adLag). An aggregator that is an
+          //        Ethernet port not attached to itself is the number of the aggregation (APRESIA: 1 for the first one): the
+          //        n-th interface of ifType ieee8023adLag, left out without one.
           //   dx:  EtherLike-MIB dot3StatsDuplexStatus 2 half, 3 full (unknown: left out)
           //   stp: BRIDGE-MIB dot1dStpPortState 2 blocking, 3 listening, 4 learning, 5 forwarding, 6 broken (disabled: left
           //        out). The state of a link aggregation is given to its members. Cisco PVST+: the state in VLAN 1 only.
@@ -1417,7 +1566,19 @@ zabbix_export:
           function nameOf(x) { return strVal(OID.ifName + x) || strVal(OID.ifDescr + x) || String(x); }
 
           // ---------- link aggregation: member ifIndex -> aggregation ifIndex ----------
-          var lagOf = {}, members = {};
+          var lagOf = {}, members = {}, lagTypes = [], selfAgg = {};
+          for (var kt in vals) {
+              if (kt.indexOf(OID.ifType) === 0 && intVal(vals[kt]) === LAG_TYPE) { lagTypes.push(parseInt(kt.substring(OID.ifType.length), 10)); }
+              else if (kt.indexOf(OID.aggAtt) === 0 && kt.substring(OID.aggAtt.length) === String(intVal(vals[kt]))) {
+                  selfAgg[kt.substring(OID.aggAtt.length)] = true;
+              }
+          }
+          lagTypes.sort(function (a, b) { return a - b; });
+          // the aggregator of IEEE8023-LAG-MIB as an ifIndex: an Ethernet port that is not an aggregator of its own is a number
+          function aggIfIndex(agg) {
+              if (agg === null || !ETHERNET[intVal(vals[OID.ifType + agg])] || selfAgg[String(agg)]) { return agg; }
+              return agg >= 1 && agg <= lagTypes.length ? lagTypes[agg - 1] : null;
+          }
           function setLag(member, agg) {
               if (agg === null || agg <= 0 || String(agg) === String(member) || lagOf[member] !== undefined) { return; }
               lagOf[member] = agg;
@@ -1425,9 +1586,9 @@ zabbix_export:
           }
           var c, r;
           c = column(OID.aggAtt);
-          for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
+          for (r = 0; r < c.length; r++) { setLag(c[r][0], aggIfIndex(intVal(c[r][1]))); }
           c = column(OID.aggSel);
-          for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
+          for (r = 0; r < c.length; r++) { setLag(c[r][0], aggIfIndex(intVal(c[r][1]))); }
           c = column(OID.pagp);
           for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
           // ifStackStatus <higher>.<lower>: the interfaces below a link aggregation (and the ports below these: Junos puts
@@ -1585,7 +1746,9 @@ zabbix_export:
           //    half duplex>, "trunc": <ports left out for the size>}
           //   lag: name of the link aggregation the port is a member of
           //        (IEEE8023-LAG-MIB dot3adAggPortAttachedAggID / SelectedAggID, CISCO-PAGP-MIB pagpGroupIfIndex, else
-          //        IF-MIB ifStackStatus: the ports below an interface of ifType ieee8023adLag)
+          //        IF-MIB ifStackStatus: the ports below an interface of ifType ieee8023adLag). An aggregator that is an
+          //        Ethernet port not attached to itself is the number of the aggregation (APRESIA: 1 for the first one): the
+          //        n-th interface of ifType ieee8023adLag, left out without one.
           //   dx:  EtherLike-MIB dot3StatsDuplexStatus 2 half, 3 full (unknown: left out)
           //   stp: BRIDGE-MIB dot1dStpPortState 2 blocking, 3 listening, 4 learning, 5 forwarding, 6 broken (disabled: left
           //        out). The state of a link aggregation is given to its members. Cisco PVST+: the state in VLAN 1 only.
@@ -1660,7 +1823,19 @@ zabbix_export:
           function nameOf(x) { return strVal(OID.ifName + x) || strVal(OID.ifDescr + x) || String(x); }
 
           // ---------- link aggregation: member ifIndex -> aggregation ifIndex ----------
-          var lagOf = {}, members = {};
+          var lagOf = {}, members = {}, lagTypes = [], selfAgg = {};
+          for (var kt in vals) {
+              if (kt.indexOf(OID.ifType) === 0 && intVal(vals[kt]) === LAG_TYPE) { lagTypes.push(parseInt(kt.substring(OID.ifType.length), 10)); }
+              else if (kt.indexOf(OID.aggAtt) === 0 && kt.substring(OID.aggAtt.length) === String(intVal(vals[kt]))) {
+                  selfAgg[kt.substring(OID.aggAtt.length)] = true;
+              }
+          }
+          lagTypes.sort(function (a, b) { return a - b; });
+          // the aggregator of IEEE8023-LAG-MIB as an ifIndex: an Ethernet port that is not an aggregator of its own is a number
+          function aggIfIndex(agg) {
+              if (agg === null || !ETHERNET[intVal(vals[OID.ifType + agg])] || selfAgg[String(agg)]) { return agg; }
+              return agg >= 1 && agg <= lagTypes.length ? lagTypes[agg - 1] : null;
+          }
           function setLag(member, agg) {
               if (agg === null || agg <= 0 || String(agg) === String(member) || lagOf[member] !== undefined) { return; }
               lagOf[member] = agg;
@@ -1668,9 +1843,9 @@ zabbix_export:
           }
           var c, r;
           c = column(OID.aggAtt);
-          for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
+          for (r = 0; r < c.length; r++) { setLag(c[r][0], aggIfIndex(intVal(c[r][1]))); }
           c = column(OID.aggSel);
-          for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
+          for (r = 0; r < c.length; r++) { setLag(c[r][0], aggIfIndex(intVal(c[r][1]))); }
           c = column(OID.pagp);
           for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
           // ifStackStatus <higher>.<lower>: the interfaces below a link aggregation (and the ports below these: Junos puts
@@ -2046,6 +2221,10 @@ zabbix_export:
           //     (Juniper, without " @ ..."), the model "10G_BASE_SR_SFP" (H3C / HPE Comware), "Xcvr for Ethernet2" with the model
           //     "SFP-1G-T" (Arista); some devices describe the slot ("40G QSFP+ port", "SFP+,10G/1G cage"), also when it is
           //     empty. Not the modules and chassis with several ports ("PIC: 10x 1GE(LAN) SFP", "52-port SFP+"), the sensors.
+          //   ENTITY-MIB: else the model or description of the entity of a port in an entity whose description names a
+          //     transceiver (Allied Telesis: "AT-SP10TM", a 10GBASE-T module in the slot "SFP-PLUS").
+          //   else HH3C-TRANSCEIVER-INFO-MIB hh3cTransceiverType (by ifIndex): "1000_BASE_LX_SFP" (H3C / HPE Comware without the
+          //     transceivers in ENTITY-MIB; template 7.0-17)
           //   else MAU-MIB ifJackType: a fiber connector ("LC", "SC", ...) or an SFP+ direct attach cable ("SFP+ DA") (HPE,
           //     H3C). It may be an empty slot.
           var SIZE_MAX = 60000;      // Zabbix keeps at most 65,535 bytes of a text value
@@ -2057,7 +2236,7 @@ zabbix_export:
               jnxRx: '1.3.6.1.4.1.2636.3.60.1.1.1.1.5.', jnxTx: '1.3.6.1.4.1.2636.3.60.1.1.1.1.7.',
               jnxLaneRx: '1.3.6.1.4.1.2636.3.60.1.2.1.1.6.', jnxLaneTx: '1.3.6.1.4.1.2636.3.60.1.2.1.1.8.',
               hpTx: '1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.14.', hpRx: '1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.15.',
-              ifName: '1.3.6.1.2.1.31.1.1.1.1.', ifDescr: '1.3.6.1.2.1.2.2.1.2.'
+              ifName: '1.3.6.1.2.1.31.1.1.1.1.', ifDescr: '1.3.6.1.2.1.2.2.1.2.', h3cType: '1.3.6.1.4.1.25506.2.70.1.1.1.2.'
           };
 
           var vals = {}, types = {}, last = null;
@@ -2099,7 +2278,7 @@ zabbix_export:
           }
 
           // ---------- entities: children, the interface of an entity, the interfaces by name ----------
-          var children = {}, aliasIf = {}, byName = {}, k;
+          var children = {}, aliasIf = {}, byName = Object.create(null), k;     // byName: by the names of the device
           for (k in vals) {
               if (k.indexOf(OID.entIn) === 0) {
                   var parent = String(intVal(vals[k]));
@@ -2218,29 +2397,93 @@ zabbix_export:
           for (k in out) { if (out[k].rx === 0 && out[k].tx === 0) { delete out[k]; } }
 
           // ---------- transceivers ----------
+          // Also the Cisco part numbers GLC-... (SFP) and QDD-... (QSFP-DD), and the types Cisco IOS XE gives a transceiver: "GE T",
+          // "GE LX", "10GE SR", "10GE CU3M" (a direct attach cable), "10G AOC2M" (an active optical cable)
           var RE_XCVR = new RegExp('(^|[^a-z])(q?sfp(\\+|28|56|-?dd)?|xfp|gbic|cfp[248]?|osfp)([^a-z]|$)' +
-              '|\\d+g?[-_ ]?base[-_]?(sx|lx|lh|zx|ex|bx|sr|lr|er|zr|lrm|fx)(\\d|[^a-z]|$)', 'i');
+              '|\\d+g?[-_ ]?base[-_]?(sx|lx|lh|zx|ex|bx|sr|lr|er|zr|lrm|fx)(\\d|[^a-z]|$)|(^|[^a-z])(glc|qdd)-' +
+              '|(^|\\s)(\\d+(/\\d+)?)?g(b|be|e)? (t|sx|lx|lh|zx|ex|bx[du]?|[sledzf]r\\d*|lrm|cu\\d+(\\.\\d+)?m|aoc\\d+(\\.\\d+)?m)' +
+              '(-s)?(\\s|$)', 'i');
           var RE_NOT = /(^|\D)\d+\s*x\s*\d|(^|\D)\d+[- ]?ports?([^a-z]|$)|sensor|temperature|voltage|bias/i;
-          function xcvrText(s) {
+          // a part number (the model, one word) may hold "4X10G": a breakout cable ("QSFP-4X10G-AOC3M"), no module with ports
+          var RE_NOT_MODEL = /(^|\D)\d+[- ]?ports?([^a-z]|$)|sensor|temperature|voltage|bias/i;
+          function xcvrText(s, model) {
               s = s.replace(/\s+(@|for\s).*$/i, '').replace(/\s+/g, ' ').trim();
-              return RE_XCVR.test(s) && !RE_NOT.test(s) ? s.substring(0, 40) : '';
+              var not = model && !/\s/.test(s) ? RE_NOT_MODEL : RE_NOT;
+              return RE_XCVR.test(s) && !not.test(s) ? cut40(s) : '';
+          }
+          var NONE = /^(|n\/?a|none|unknown|unspecified)$/i;
+          // at most 40 characters, cut at a comma or a space ("1000BASE-LX/LH SFP transceiver module, MMF/SMF, 1310nm, DOM":
+          // "1000BASE-LX/LH SFP transceiver module")
+          function cut40(s) {
+              if (s.length <= 40) { return s; }
+              var c = s.substring(0, 41), at = c.lastIndexOf(',');
+              if (at < 10) { at = c.lastIndexOf(' '); }
+              return (at >= 10 ? c.substring(0, at) : c.substring(0, 40)).replace(/[\s,;:(\-]+$/, '');
+          }
+          // the text of a transceiver entity: its description or model when one names a transceiver, else the model of an entity
+          // that calls itself a transceiver ("Transceiver(slot:1-port:25)" with the model "LTF8501-BC+": Cisco NX-OS)
+          function entXcvr(e) {
+              var t = xcvrText(strVal(OID.entDescr + e)) || xcvrText(strVal(OID.entModel + e), true);
+              if (t !== '' || !/^transceiver\b/i.test(strVal(OID.entDescr + e))) { return t; }
+              var md = strVal(OID.entModel + e).replace(/\s+/g, ' ').trim();
+              return NONE.test(md) ? '' : cut40(md);
+          }
+          // the interface of the entity of a transceiver: its own, the one of the entity it is in or of the entity above that
+          // (Cisco IOS XR: port > "slot mau" > "module mau"), else the one entity in it with an interface when it has a model,
+          // a transceiver (Cisco IOS XE routers: "GE LX" with the model "GLC-LH-SMD" holds the port "GigabitEthernet0/0/0"), not
+          // a slot (Allied Telesis: the container "QSFP" holds the port of the module in it)
+          function xcvrPort(e) {
+              var a = e;
+              for (var level = 0; level < 3 && a !== 'null' && a !== '0'; level++) {
+                  if (aliasIf[a] !== undefined) { return aliasIf[a]; }
+                  a = String(intVal(vals[OID.entIn + a]));
+              }
+              if (NONE.test(strVal(OID.entModel + e))) { return undefined; }
+              var ch = children[e] || [], found = null;
+              for (var j = 0; j < ch.length; j++) {
+                  if (aliasIf[ch[j]] === undefined || aliasIf[ch[j]] === found) { continue; }
+                  if (found !== null) { return undefined; }
+                  found = aliasIf[ch[j]];
+              }
+              return found === null ? undefined : found;
           }
           var xcvr = {}, e;
           for (k in vals) {
               if (k.indexOf(OID.entIn) !== 0) { continue; }
               e = k.substring(OID.entIn.length);
               if (vals[OID.std + '1.' + e] !== undefined || vals[OID.cisco + '1.' + e] !== undefined) { continue; }  // a sensor
-              var text = xcvrText(strVal(OID.entDescr + e)) || xcvrText(strVal(OID.entModel + e));
+              var text = entXcvr(e);
               if (text === '') { continue; }
-              var px = aliasIf[e] !== undefined ? aliasIf[e] : aliasIf[String(intVal(vals[k]))];
+              var px = xcvrPort(e);
               if (px === undefined) { px = portByName(strVal(OID.entName + e) + ' ' + strVal(OID.entDescr + e), true); }
               if (px !== null && px !== undefined && xcvr[px] === undefined) { xcvr[px] = text; }
           }
           // entities without entPhysicalContainedIn: a port entity with its own entAliasMappingIdentifier
           for (e in aliasIf) {
               if (xcvr[aliasIf[e]] === undefined && vals[OID.entIn + e] === undefined) {
-                  var own = xcvrText(strVal(OID.entDescr + e)) || xcvrText(strVal(OID.entModel + e));
+                  var own = entXcvr(e);
                   if (own !== '') { xcvr[aliasIf[e]] = own; }
+              }
+          }
+          // a transceiver that does not say it is one, in a slot that does: the entity of a port (entAliasMappingIdentifier, or
+          // it names the port) in an entity whose description names a transceiver (Allied Telesis AlliedWare Plus: "port1.0.25"
+          // with the description "10GBASE-TM" and the model "AT-SP10TM", in the container "SFP-PLUS"; template 7.0-15): its
+          // model, else its description
+          for (k in vals) {
+              if (k.indexOf(OID.entIn) !== 0) { continue; }
+              e = k.substring(OID.entIn.length);
+              if (vals[OID.std + '1.' + e] !== undefined || vals[OID.cisco + '1.' + e] !== undefined) { continue; }  // a sensor
+              if (xcvrText(strVal(OID.entDescr + String(intVal(vals[k])))) === '') { continue; }
+              var pe = aliasIf[e] !== undefined ? aliasIf[e] : portByName(strVal(OID.entName + e), true);
+              if (pe === null || pe === undefined || xcvr[pe] !== undefined) { continue; }
+              var mt = strVal(OID.entModel + e).replace(/\s+/g, ' ').trim(), dt = strVal(OID.entDescr + e).replace(/\s+/g, ' ').trim();
+              var it = !NONE.test(mt) ? mt : dt;
+              if (!NONE.test(it) && !RE_NOT.test(it)) { xcvr[pe] = cut40(it); }
+          }
+          for (k in vals) {
+              if (k.indexOf(OID.h3cType) === 0) {
+                  var hx = k.substring(OID.h3cType.length), ht = strVal(k).replace(/\s+/g, ' ').trim();
+                  if (/^\d+$/.test(hx) && xcvr[hx] === undefined && !NONE.test(ht) && /\d/.test(ht)) { xcvr[hx] = cut40(ht); }
               }
           }
           var JACK = {8: 'SC', 9: 'MIC', 10: 'ST', 12: 'MT-RJ', 14: 'LC', 16: 'SFP+ DA'};
@@ -2275,7 +2518,7 @@ zabbix_export:
       - tag: linklens
         value: detail
       type: SNMP_AGENT
-      snmp_oid: walk[1.3.6.1.2.1.47.1.1.1.1.2,1.3.6.1.2.1.47.1.1.1.1.4,1.3.6.1.2.1.47.1.1.1.1.7,1.3.6.1.2.1.47.1.1.1.1.13,1.3.6.1.2.1.47.1.3.2.1.2,1.3.6.1.2.1.26.2.2.1.2,1.3.6.1.2.1.99.1.1.1,1.3.6.1.4.1.9.9.91.1.1.1.1,1.3.6.1.4.1.2636.3.60.1.1.1.1.5,1.3.6.1.4.1.2636.3.60.1.1.1.1.7,1.3.6.1.4.1.2636.3.60.1.2.1.1.6,1.3.6.1.4.1.2636.3.60.1.2.1.1.8,1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.14,1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.15,1.3.6.1.2.1.31.1.1.1.1,1.3.6.1.2.1.2.2.1.2,1.3.6.1.2.1.1.3]
+      snmp_oid: walk[1.3.6.1.2.1.47.1.1.1.1.2,1.3.6.1.2.1.47.1.1.1.1.4,1.3.6.1.2.1.47.1.1.1.1.7,1.3.6.1.2.1.47.1.1.1.1.13,1.3.6.1.2.1.47.1.3.2.1.2,1.3.6.1.2.1.26.2.2.1.2,1.3.6.1.4.1.25506.2.70.1.1.1.2,1.3.6.1.2.1.99.1.1.1,1.3.6.1.4.1.9.9.91.1.1.1.1,1.3.6.1.4.1.2636.3.60.1.1.1.1.5,1.3.6.1.4.1.2636.3.60.1.1.1.1.7,1.3.6.1.4.1.2636.3.60.1.2.1.1.6,1.3.6.1.4.1.2636.3.60.1.2.1.1.8,1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.14,1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.15,1.3.6.1.2.1.31.1.1.1.1,1.3.6.1.2.1.2.2.1.2,1.3.6.1.2.1.1.3]
       delay: '{$LINKLENS.DETAIL.INTERVAL}'
       timeout: '{$LINKLENS.SNMP.TIMEOUT}'
     - uuid: 57a63facecd14694af9a5527441ab5c8
@@ -2391,31 +2634,67 @@ zabbix_export:
           // LinkLens for Zabbix - SNMP walk of the device identity -> model (product number), serial number, software version
           // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
           //
-          // Items: linklens.device (sysDescr, sysName, ENTITY-MIB without the serial numbers) and linklens.device.serial
-          // (sysName, the chassis' containment, class, model and serial number; template 7.0-13): the frontend takes the serial number from the
-          // second one, the rest from the first.
+          // Items: linklens.device (sysDescr, sysName, ENTITY-MIB without the serial numbers, the vendors' scalars) and
+          // linklens.device.serial (sysName, sysDescr, the chassis' containment, class, model and serial number, the vendors'
+          // serial numbers; template 7.0-13): the frontend takes the serial number from the second one, the rest from the first.
           // Output (stored, read by the LinkLens frontend module and CLI: the model next to the host name):
           //   {"v": 1, "model": "WS-C2960X-48FPS-L" | "", "name": "<product name>" | "", "members": <stack members>,
           //    "serial": "<serial number>" | "", "version": "<software version>" | "", "descr": "<sysDescr, first line>"}
-          // Sources:
-          //   ENTITY-MIB: the chassis (entPhysicalClass 3) at the top of the tree or in a stack (class 11): model
-          //     entPhysicalModelName, name entPhysicalDescr when it says more than the model, serial entPhysicalSerialNum,
-          //     version entPhysicalSoftwareRev (else the one of the first module that has it). A stack or virtual chassis: the
-          //     first member's, "members" the number of members (1 without a stack).
-          //   Without a model there: sysDescr or the chassis description when it starts with a model (after a vendor name):
-          //     "ECS4110-28T", "Dell Networking N2048, 6.1.0.6, ...", "Juniper Networks, Inc. ex3400-48t Ethernet Switch, ...",
-          //     "RouterOS CRS317-1G-16S+", "ExtremeXOS (X440-24p) version ...", "... running on an Arista Networks DCS-7050TX-64",
-          //     "Ruijie 10G Routing Switch(S6150-24VS8CQ-X) By Ruijie Networks"; else a line of sysDescr after the first that
-          //     starts with one (Comware: "Comware Platform Software, ...", then ", NEC QX-S5628GT-4X2Q" or "H3C S5130-28S-HI").
-          //     Yamaha RTX / SWX: "RTX3510 Rev.23.01.03 (...)", the version "Rev.23.01.03" when ENTITY-MIB has none.
-          //   SNMPv2-MIB sysDescr (first line): kept as it is, the frontend shows it too.
-          // Values that are no model ("N/A", "Unknown", "0", the host name, ...) are left out.
+          //
+          // The chassis (chassisOf()): in ENTITY-MIB, the chassis (entPhysicalClass 3) at the top of the tree or in a stack
+          // (class 11), else any chassis. A chassis without model and serial number that holds chassis: the ones it holds (Allied
+          // Telesis SwitchBlade x8100: "SBx8100" holds "AT-SBx8112"). No chassis at all: the containers (class 5) in a stack
+          // member or in the module at the top (Allied Telesis AlliedWare Plus: "Base", named with the model "AT-x530L-28GTX",
+          // with the serial number and version of the member; the module "Unit" without a stack). "first": the first of them
+          // with a model. "members" (1 without a stack): those with a model, those named with one (AlliedWare Plus), or the stack
+          // members that have any text (not the empty places for members of Cisco Small Business and Eltex).
+          // Each value, the first source that has it:
+          //   model (modelOf()): entPhysicalModelName of the first chassis; sysDescr where a few systems put it
+          //     (modelInSysDescr(): "Juniper Networks, Inc. JNP204 [MX204] ...", "... running on an Arista Networks DCS-7050TX-64",
+          //     "RouterOS CRS317-1G-16S+", "ExtremeXOS (X440-24p) version ...", "Ruijie 10G Routing Switch(S6150-24VS8CQ-X) By
+          //     ...", "(MODEL: Aruba7005)", the product number of HPE OfficeConnect / Aruba Instant On, Ubiquiti "USW-Flex
+          //     6.6.65.15248"), or at its start after a vendor name (modelIn(): "ECS4110-28T", "Dell Networking N2048, 6.1.0.6,
+          //     ...", "Hitachi Cable Ethernet Switch Apresia3424GT-SS Ver.7.18.01", "BUFFALO BS-GS2016P"); the chassis
+          //     description when it extends that (OmniStack); the vendors' scalars (Juniper jnxBoxDescr, TP-Link, Zyxel); a line of
+          //     sysDescr after the first (Comware: ", NEC QX-S5628GT-4X2Q", "H3C S5130-28S-HI"); "Series: S4048-ON" (Dell); the
+          //     model at the start of entPhysicalName of the chassis (AlliedWare Plus, SwitchBlade x8100). Not a version
+          //     (Cumulus), a hash, the host name or a word such as "Chassis".
+          //   serial (serialOf(), item linklens.device.serial): entPhysicalSerialNum of the chassis (all members of a stack,
+          //     "A1, A2"); the vendors' scalars (Juniper, MikroTik, TP-Link, Zyxel, Brocade / Ruckus FastIron, D-Link, Extreme
+          //     VOSS, NETGEAR, HPE ProCurve, Dell Force10, OcNOS, Moxa MX-NOS); "Serial No.: ..." in sysDescr (DCN, SNR, QTech).
+          //   version (versionOf()): RMON2 probeSoftwareRev (D-Link: the software revision of ENTITY-MIB is the boot loader's;
+          //     TP-Link); the vendors' scalars (Zyxel, TP-Link, MikroTik RouterOS, Moxa MX-NOS); for ISS (Eltex MES24xx, Siemens
+          //     SCALANCE: the chassis "Network Element") the firmware revision, not the software revision "6.2.0" of ISS;
+          //     entPhysicalSoftwareRev of the first chassis, else of the first module or chassis that has it (Cisco: the
+          //     supervisor); "Rev.23.01.03" / "Ver.7.18.01" after the model (Yamaha RTX / SWX, APRESIA); in sysDescr, all lines
+          //     (versionIn(): "kernel JUNOS 21.4R3", "TiMOS-B-21.10.R1", "Application Software Version: 9.14(2.4)" (Dell), Huawei
+          //     VRP "Version 5.170 (S5720 V200R019C10SPC500)" as "5.170 V200R019C10SPC500", "SoftWare Version ..." (DCN, SNR,
+          //     QTech, ZTE, SONiC, OcNOS), "... version 4.30.1F" (not of the hardware, the boot ROM, ...), "firmware x",
+          //     "revision YA.16.10.0010" (HPE ProCurve), "Rev 06.81.06.0004", "SW:v5.9.2.011" (Extreme), "VSP-8404 (8.1.0.0)",
+          //     "<model> 6.6.65.15248", "Aruba JL659A ... FL.10.13.1040", a field of its own ("Dell Networking N2048, 6.1.1.7,
+          //     Linux ..."), "SwOS v2.17"); the firmware revision of a chassis or module (Edgecore, FS). Without the code name of
+          //     a release (Cisco IOS XE "Everest 16.6.7") or the words around the one of Huawei NetEngine.
+          //   name (nameOf()): entPhysicalDescr of the first chassis when it says more than the model (not a word such as
+          //     "Chassis", not the model with the software version: NEC QX "QX-S5628GT-4X2Q Software Version 7.3.24").
+          //   descr: the first line of sysDescr, as it is (the frontend shows it too).
+          // Values that are no model or serial number ("N/A", "Unknown", "0", the host name, ...) are left out.
 
           var OID = {
               sysDescr: '1.3.6.1.2.1.1.1.0',
               entDescr: '1.3.6.1.2.1.47.1.1.1.1.2.', entIn: '1.3.6.1.2.1.47.1.1.1.1.4.', entClass: '1.3.6.1.2.1.47.1.1.1.1.5.',
-              sysName: '1.3.6.1.2.1.1.5.0', entSw: '1.3.6.1.2.1.47.1.1.1.1.10.', entSerial: '1.3.6.1.2.1.47.1.1.1.1.11.', entModel: '1.3.6.1.2.1.47.1.1.1.1.13.'
+              sysName: '1.3.6.1.2.1.1.5.0', entSw: '1.3.6.1.2.1.47.1.1.1.1.10.', entSerial: '1.3.6.1.2.1.47.1.1.1.1.11.', entModel: '1.3.6.1.2.1.47.1.1.1.1.13.',
+              entName: '1.3.6.1.2.1.47.1.1.1.1.7.', entFw: '1.3.6.1.2.1.47.1.1.1.1.9.',
+              probeSw: '1.3.6.1.2.1.16.19.2.0'
           };
+          // the scalars of the vendors, for a device without these in ENTITY-MIB (template 7.0-17)
+          var VENDOR_MODEL = ['1.3.6.1.4.1.2636.3.1.2.0', '1.3.6.1.4.1.11863.6.1.1.5.0', '1.3.6.1.4.1.890.1.15.3.1.11.0'];
+          var VENDOR_VERSION = ['1.3.6.1.4.1.890.1.15.3.1.6.0', '1.3.6.1.4.1.11863.6.1.1.6.0', '1.3.6.1.4.1.14988.1.1.4.4.0',
+              '1.3.6.1.4.1.8691.602.1.1.2.2.1.0'];
+          var VENDOR_SERIAL = ['1.3.6.1.4.1.2636.3.1.3.0', '1.3.6.1.4.1.14988.1.1.7.3.0', '1.3.6.1.4.1.11863.6.1.1.8.0',
+              '1.3.6.1.4.1.890.1.15.3.1.12.0', '1.3.6.1.4.1.1991.1.1.1.1.2.0', '1.3.6.1.4.1.171.12.1.1.12.0',
+              '1.3.6.1.4.1.171.12.11.1.9.4.1.17.', '1.3.6.1.4.1.2272.1.4.2.0', '1.3.6.1.4.1.4526.10.1.1.1.4.0',
+              '1.3.6.1.4.1.11.2.36.1.1.2.9.0', '1.3.6.1.4.1.6027.3.10.1.2.2.1.12.', '1.3.6.1.4.1.36673.100.1.2.1.1.3.',
+              '1.3.6.1.4.1.8691.602.1.1.2.2.3.0'];
 
           var vals = {}, types = {}, last = null;
           var lines = String(value).split(/\r?\n/);
@@ -2453,21 +2732,42 @@ zabbix_export:
           var SYSNAME = strVal(OID.sysName).toLowerCase();
           function useful(s) { return !JUNK.test(s); }
           // some devices give their host name or a word such as "Chassis"
-          function aModel(s) { return useful(s) && s.toLowerCase() !== SYSNAME && !/^(chassis|system|switch|stack)$/i.test(s); }
+          function aModel(s) {
+              return useful(s) && s.toLowerCase() !== SYSNAME && !/^(chassis|system|switch|stack)$/i.test(s) && !/^v?\d+(\.\d+)+$/i.test(s) &&
+                  !/^(?=.*\d)[0-9a-f]{4,}$/.test(s);
+          }
+          // the first useful value of these OIDs: a scalar ("...0") or the first row of a column ("...")
+          function firstOf(list) {
+              for (var j = 0; j < list.length; j++) {
+                  var o = list[j];
+                  if (o.charAt(o.length - 1) !== '.') {
+                      if (useful(strVal(o))) { return strVal(o); }
+                      continue;
+                  }
+                  var rows = [];
+                  for (var kk in vals) { if (kk.indexOf(o) === 0) { rows.push(kk); } }
+                  rows.sort(function (a, b) { return parseInt(a.substring(o.length), 10) - parseInt(b.substring(o.length), 10); });
+                  for (var r = 0; r < rows.length; r++) { if (useful(strVal(rows[r]))) { return strVal(rows[r]); } }
+              }
+              return '';
+          }
 
           // the model at the start of a description: "<vendor> <model> ..." or "<model>" alone, or followed by a comma, a version or
           // a word that describes a switch ("SG350-10 10-Port Gigabit ...", "DES-3526 Fast-Ethernet Switch"); else ''
-          var VENDOR = /^(?:Juniper Networks,? Inc\.|Ruckus Wireless,? Inc\.(?: Stacking System)?|Dell(?: EMC)? Networking|HPE? ANW|HPE?|ProCurve|PROCURVE|Aruba|Huawei|HUAWEI|CloudEngine|NETGEAR|Netgear|D-Link|Zyxel|ZyXEL|Cisco|Allied Telesis|Edgecore|Edge-Core|Extreme(?: Networks)?|MikroTik|RouterOS|Ubiquiti|Brocade|Fortinet|TP-Link|Planet|PLANET|QTECH|SNR|Eltex|Moxa|NEC|H3C|EnGenius|FS)\s+/;
-          var FAMILY = /^(PowerConnect|Powerconnect|EdgeSwitch)\s+(\d[A-Za-z0-9+\/-]*)(?=[\s,]|$)/;
+          var VENDOR = /^(?:Juniper Networks,? Inc\.|Juniper|Foundry Networks,? Inc\.|Extreme Networks,? Inc\.|Enterasys Networks,? Inc\.|Siemens, SIMATIC NET, SCALANCE|BDCOM\(tm\)|ZXA10|Hitachi Cable(?: Ethernet Switch)?|APRESIA Systems,?(?: Ltd\.)?|BUFFALO|Buffalo|Ruckus Wireless,? Inc\.(?: Stacking System)?|Dell(?: EMC)? Networking|HPE? ANW|HPE?|ProCurve|PROCURVE|Aruba|Huawei|HUAWEI|CloudEngine|NETGEAR|Netgear|D-Link|Zyxel|ZyXEL|Cisco|Allied Telesis|Edgecore|Edge-Core|Extreme(?: Networks)?|MikroTik|RouterOS|Ubiquiti|Brocade|Fortinet|TP-Link|Planet|PLANET|QTECH|SNR|Eltex|Moxa|NEC|H3C|EnGenius|FS),?\s+/;
+          // a model that is a family name and a number ("NetEngine 8000 M8", "Ethernet Routing Switch 5530-24TFD" of Extreme BOSS)
+          var FAMILY = /^(PowerConnect|Powerconnect|EdgeSwitch|NetEngine|OmniStack LS|Ethernet Routing Switch)\s+(\d[A-Za-z0-9+\/-]*)(?=[\s,]|$)/;
           // words of a description that look like a model but are none: a layer, a speed ("L2 Managed Switch", "10G Ethernet ...")
           var NOT_MODEL = /^(?:L[1-7]|(?:1|2\.5|5|10|25|40|50|100|200|400|800)G(?:b|bE|bps)?|(?:10|100|1000)M(?:b|bps)?|\d+[MG]?BASE-?\S*)$/i;
           // ("GS324TP S350 Series ...", "MES2424B AC 28-port ...": the series, the power supply; "SNR-S2985G-8T Device, ...";
-          // Yamaha: "RTX3510 Rev.23.01.03 (Wed Jun 19 10:28:57 2024)")
-          var NEXT = /^(?:,|\(|v?\d+(?:\.\d+)+|\d+-?ports?\b|\S+ Series\b|(?:AC|DC)\b|(?:Fast|Gigabit|GbE|10G|Ethernet|Switch|Managed|Smart|Stackable|ProSafe|Industrial|Routing|Router|L2|L3|Layer|Intelligent|Web|PoE|Version|Series|Device)\b|Rev\.\d)/i;
+          // Yamaha: "RTX3510 Rev.23.01.03 (Wed Jun 19 10:28:57 2024)"; APRESIA: "Apresia3424GT-SS Ver.7.18.01")
+          var NEXT = /^(?:,|\(|v?\d+(?:\.\d+)+|\d+-?ports?\b|\S+ Series\b|(?:AC|DC)\b|(?:Fast|Gigabit|GbE|10G|Ethernet|Switch|Managed|Smart|Stackable|ProSafe|Industrial|Routing|Router|L2|L3|Layer|Intelligent|Web|PoE|Version|Series|Device|SwOS)\b|(?:Rev|Ver)\.\d|Rev \d)/i;
           function modelIn(text) {
-              var t = String(text).replace(/^\s+/, ''), m = t.match(FAMILY);
+              var t = String(text).replace(/^\s+/, '').replace(/^HUAWEI(?=CE\d)/, 'HUAWEI '), m = t.match(FAMILY);
               if (m) { return m[1] + ' ' + m[2]; }
               var vendor = t.match(VENDOR), rest = vendor ? t.substring(vendor[0].length) : t;
+              m = rest.match(FAMILY);
+              if (m) { return m[1] + ' ' + m[2]; }
               m = rest.match(/^([A-Za-z0-9][A-Za-z0-9+\/_.()-]{1,47})(.*)$/);
               if (!m || !/\d/.test(m[1]) || !/[A-Za-z]/.test(m[1]) || /^v?\d+(\.\d+)+/i.test(m[1]) ||
                   /\.\d/.test(m[1]) || /^\d+-?ports?$/i.test(m[1]) || NOT_MODEL.test(m[1]) || !aModel(m[1])) { return ''; }
@@ -2480,9 +2780,18 @@ zabbix_export:
               var m = d.match(/^Juniper Networks,? Inc\. (\S+) (?:\[([^\]\s]+)\] )?/);     // "JNP204 [MX204]": the one in brackets
               if (m) { return /\d/.test(m[2] || m[1]) ? (m[2] || m[1]).toUpperCase() : ''; }
               m = d.match(/ running on an? (?:Arista Networks )?(.+?)\s*$/) || d.match(/^RouterOS .* on (\S+)\s*$/) ||
+                  d.match(/^RouterOS ([A-Za-z0-9][\w+-]*)(?: \d|$)/) ||
                   d.match(/^ExtremeXOS \((.+?)\) version/) || d.match(/^Hardware Model:\s*([^,\s]+)/) || d.match(/HwSku: (\S+)/) ||
-                  d.match(/\(([A-Za-z0-9][A-Za-z0-9+\/_.-]{2,47})\)\s*By /);    // Ruijie, FS: "...Switch(S6150-24VS8CQ-X) By ..."
+                  d.match(/\(([A-Za-z0-9][A-Za-z0-9+\/_.-]{2,47})\)\s*By /) ||   // Ruijie, FS: "...Switch(S6150-24VS8CQ-X) By ..."
+                  d.match(/\(MODEL: ([^)\s]+)\)/) ||                                // ArubaOS
+                  d.match(/^([A-Za-z0-9][\w+\/-]*) [^()]*\(DmOS version /);          // Datacom DmOS
               if (m && aModel(m[1]) && m[1] !== 'Stack') { return m[1]; }
+              // the product number of HPE OfficeConnect and Aruba Instant On ("... 1920S 24G 2SFP JL381A, PD.01.05, ...")
+              m = d.match(/^(?:HPE?|Aruba) (?:OfficeConnect|Instant On)\b[^,]*?\b(J[A-Z]?\d{3,4}[A-Z])\b/);
+              if (m) { return m[1]; }
+              // a model without a digit followed by the version alone (Ubiquiti: "USW-Flex 5.76.7.13442", "USP-RPS 6.6.61.15179")
+              m = d.match(/^([A-Z][A-Za-z]*-[A-Za-z0-9+-]+),? \d+(?:\.\d+){2,}\S*$/);
+              if (m && aModel(m[1])) { return m[1]; }
               return modelIn(d);
           }
           // the model at the start of a line of sysDescr after the first (a few lines: not the copyright and the like)
@@ -2494,63 +2803,186 @@ zabbix_export:
               return '';
           }
 
-          // ---------- ENTITY-MIB: the chassis at the top or in a stack ----------
-          var cls = {}, parent = {}, idx = [], k;
-          for (k in vals) {
-              if (k.indexOf(OID.entClass) === 0) {
-                  var x = k.substring(OID.entClass.length);
-                  cls[x] = intVal(vals[k]);
-                  idx.push(x);
+          // the software version in sysDescr (all lines; line: the first one), else ''
+          function trimVer(v) {
+              v = v.replace(/[.,;:]+$/, '');
+              while (/\)$/.test(v) && v.split(')').length > v.split('(').length) { v = v.substring(0, v.length - 1); }
+              return v;
+          }
+          var NOT_SW = /^(?:hardware|hw:?|bootrom|boot|rom|loader|bios|cpld|fpga|pcb|kernel|linux|mib|snmp|protocol)$/i;
+          function versionIn(all, line) {
+              var m = all.match(/\bkernel JUNOS (\S+?)(?:[,\s]|$)/) ||          // Juniper: "..., kernel JUNOS 15.1X53-D59.4, ..."
+                  all.match(/^TiMOS-[A-Z]-(\S+)/) ||                         // Nokia: "TiMOS-C-23.10.R1 cpm/hops64 ..."
+                  all.match(/\bApplication Software Version: ([\w.()\-]+)/);       // Dell Networking OS: not "Operating System Version"
+              if (m) { return trimVer(m[1]); }
+              // Huawei VRP: "Version 5.170 (S5720 V200R010C00SPC600)", as in ENTITY-MIB
+              m = all.match(/\bVersion (\d+\.\d+) \((?:[^()\s]+ )+(V\d{3}R\d{3}\w*)\)/);
+              if (m) { return m[1] + ' ' + m[2]; }
+              // "SoftWare Version 7.5.3.2(R0004.0325)", "SoftWare Version QSW-3500-24-AC_6.0.220.41", "Software version: OcNOS,6.0.1.11",
+              // "SONiC Software Version: SONiC.4.5.1-Enterprise_Standard", "ZTE ZXA10 Software Version: V1.2.2"
+              m = all.match(/\bSoftware,? Version:?\s+(?:(?!V?\d)[A-Za-z][A-Za-z0-9-]*[_.,])?(V?\d[\w.()\-]*)/i);
+              if (m) { return trimVer(m[1]); }
+              // "... Version 15.2(2)E7, ...", "EOS version 4.15.3F", "IronWare Version V4.0.0eT163", Cisco IOS XR "Version 5.3.4[Default]";
+              // not the one of the hardware, the boot loader, ... ("HW: Version 3, FW: Version V04.02.00")
+              var re = /(\S+)?\s*\bversion:?\s+(V?\d+(?:\.\d+)+[0-9A-Za-z.()\-]*?)(?=[,;\[\s]|$)/gi;
+              while ((m = re.exec(all)) !== null) {
+                  if (!NOT_SW.test(m[1] || '')) { return trimVer(m[2]); }
               }
-          }
-          idx.sort(function (a, b) { return parseInt(a, 10) - parseInt(b, 10); });
-          for (i = 0; i < idx.length; i++) { parent[idx[i]] = String(intVal(vals[OID.entIn + idx[i]])); }
-          var chassis = [];
-          for (i = 0; i < idx.length; i++) {
-              var p = parent[idx[i]];
-              if (cls[idx[i]] === 3 && (p === '0' || p === 'null' || cls[p] === 11 || cls[p] === undefined)) { chassis.push(idx[i]); }
-          }
-          if (!chassis.length) {      // no chassis at the top: any chassis (some devices put it under a container)
-              for (i = 0; i < idx.length; i++) { if (cls[idx[i]] === 3) { chassis.push(idx[i]); } }
-          }
-          var withModel = [];
-          for (i = 0; i < chassis.length; i++) {
-              if (useful(strVal(OID.entModel + chassis[i]))) { withModel.push(chassis[i]); }
-          }
-          var first = withModel.length ? withModel[0] : (chassis.length ? chassis[0] : null);
-          var model = '', name = '', serial = '', version = '';
-          if (first !== null) {
-              model = strVal(OID.entModel + first);
-              name = strVal(OID.entDescr + first);
-              serial = strVal(OID.entSerial + first);
-              version = strVal(OID.entSw + first);
-          }
-          if (!useful(version)) {     // the version on a module of the device (Cisco: the supervisor / the switch module)
-              version = '';
-              for (i = 0; i < idx.length && version === ''; i++) {
-                  var v = strVal(OID.entSw + idx[i]);
-                  if (useful(v) && (cls[idx[i]] === 9 || cls[idx[i]] === 3)) { version = v; }
+              m = all.match(/\bfirmware(?: rev(?:ision)?)?:?\s+v?(\d+(?:\.\d+)+[\w.\-]*)/i) ||   // Ubiquiti "firmware 5.76.7.13442"
+                  all.match(/\brevision ([A-Z]{1,3}\.\d+(?:\.\d+)+)/i) ||       // HPE ProCurve: "..., revision K.15.04.0007, ROM ..."
+                  all.match(/\bRev (\d+(?:\.\d+){2,})/) ||                       // Extreme (Enterasys): "B5G124-48P2 Rev 06.81.05.0003"
+                  all.match(/\bSW:\s*v?(\d+(?:\.\d+)+)/) ||                     // Extreme BOSS: "HW:32 FW:6.0.0.18 SW:v6.3.2.011"
+                  line.match(/^\S+ \((\d+(?:\.\d+){2,})\)/) ||                   // Extreme VOSS: "VSP-8404 (5.1.1.1)"
+                  line.match(/^(?:RouterOS )?(?=\S*[\d-])\S+,? (\d+\.\d+(?:\.[A-Z]?\d+)+[\w\-]*)(?: \([a-z]+\))?$/) ||   // "US-8, 5.76.7.13442"
+                  line.match(/\s((?:[A-Z]{2}|Virtual)\.\d+\.\d+\.\d+)$/);          // Aruba AOS-CX: "Aruba JL635A 8325 GL.10.04.2000"
+              if (m) { return trimVer(m[1]); }
+              // a field of its own: "Dell Networking N2048, 6.1.1.7, Linux ...", "HP V1810-48G, PK.1.38, eCos-2.0",
+              // "PROCURVE J9029A - PA.03.10", "Aruba Instant On 1930 ... JL686A, InstantOn_1930_1.0.5.0 (139), Linux ..."
+              var f = line.split(/\s*,\s*|\s+-\s+/);
+              for (var j = 1; j < f.length; j++) {
+                  m = f[j].match(/^(?:[A-Za-z0-9]+_)*v?((?:[A-Z]{1,3}\.)?\d+(?:\.\d+)+[A-Za-z0-9.\-]*)(?:\s*\(\d+\))?$/);
+                  if (m && (m[1].split('.').length > 2 || /^v/i.test(f[j]) || /^[A-Z]/.test(m[1]))) { return m[1]; }
               }
+              // "<name> v<version>": "CSS326-24G-2S+ SwOS v2.18", "Allied Telesis router/switch, AW+ v5.4.7-2.1"
+              m = all.match(/(?:^|\s)v(\d+(?:\.\d+)+[\w.\-]*)(?=[\s,]|$)/);
+              return m ? trimVer(m[1]) : '';
           }
 
-          // ---------- no model there: sysDescr, the chassis description ----------
-          var descrLines = strVal(OID.sysDescr, true).split('\n');
+          // ---------- ENTITY-MIB: the chassis ----------
+          // the tree: class and parent of each entity, the entities in order
+          function entityTree() {
+              var t = {cls: {}, parent: {}, idx: []};
+              for (var o in vals) {
+                  if (o.indexOf(OID.entClass) === 0) {
+                      var x = o.substring(OID.entClass.length);
+                      t.cls[x] = intVal(vals[o]);
+                      t.idx.push(x);
+                  }
+              }
+              t.idx.sort(function (a, b) { return parseInt(a, 10) - parseInt(b, 10); });
+              for (var j = 0; j < t.idx.length; j++) { t.parent[t.idx[j]] = String(intVal(vals[OID.entIn + t.idx[j]])); }
+              return t;
+          }
+          function atTop(t, x) { var p = t.parent[x]; return p === '0' || p === 'null' || t.cls[p] === undefined; }
+          // the entities of a class (and a test of the entity) in order
+          function entities(t, cl, test) {
+              var out = [];
+              for (var j = 0; j < t.idx.length; j++) { if (t.cls[t.idx[j]] === cl && (!test || test(t.idx[j]))) { out.push(t.idx[j]); } }
+              return out;
+          }
+          // the chassis of the device (see the head of this file): {list, first, members, bases (containers), held (by a chassis)}
+          function chassisOf(t) {
+              var list = entities(t, 3, function (x) { return atTop(t, x) || t.cls[t.parent[x]] === 11; });
+              if (!list.length) { list = entities(t, 3); }        // some devices put the chassis under a container
+              var held = false;
+              for (var c = 0; c < list.length; c++) {
+                  if (useful(strVal(OID.entModel + list[c])) || useful(strVal(OID.entSerial + list[c]))) { continue; }
+                  var inner = entities(t, 3, function (x) { return t.parent[x] === list[c]; });
+                  if (inner.length) {
+                      list.splice.apply(list, [c, 1].concat(inner));
+                      c += inner.length - 1;
+                      held = true;
+                  }
+              }
+              var bases = !list.length;
+              if (bases) {
+                  list = entities(t, 5, function (x) {
+                      var up = t.parent[x];
+                      return t.cls[up] === 11 || (t.cls[up] === 9 && atTop(t, up));
+                  });
+              }
+              var withModel = [], named = 0, stacked = 0;
+              for (var j = 0; j < list.length; j++) {
+                  var x = list[j], any = useful(strVal(OID.entModel + x)) || useful(strVal(OID.entSerial + x)) ||
+                      useful(strVal(OID.entDescr + x)) || useful(strVal(OID.entName + x));
+                  if (useful(strVal(OID.entModel + x))) { withModel.push(x); }
+                  if ((bases || held) && modelIn(strVal(OID.entName + x))) { named++; }
+                  if (t.cls[t.parent[x]] === 11 && any) { stacked++; }
+              }
+              return {list: list, first: withModel.length ? withModel[0] : (list.length ? list[0] : null), bases: bases,
+                  held: held, members: Math.max(withModel.length, named, stacked, 1)};
+          }
+
+          // ---------- the values ----------
+          function modelOf(ch, descr, descrLines) {
+              var model = ch.first !== null ? strVal(OID.entModel + ch.first) : '';
+              if (!aModel(model)) {
+                  model = modelInSysDescr(descr);
+                  // the chassis description when it extends a family name of sysDescr ("OmniStack LS 6224" / "... 6224P")
+                  var byName = modelIn(ch.first !== null ? strVal(OID.entDescr + ch.first) : '');
+                  if (!model || (byName.length > model.length && byName.indexOf(model.replace(/\d+$/, '')) === 0 && /\s/.test(model))) {
+                      model = byName;
+                  }
+                  for (var j = 0; j < VENDOR_MODEL.length && !model; j++) { model = modelIn(strVal(VENDOR_MODEL[j])); }
+                  model = model || modelInLines(descrLines);
+                  var series = descrLines.join(' ').match(/\bSeries: ([A-Za-z0-9][\w+\/-]*)/);     // Dell Networking OS (Force10)
+                  if (!model && series && aModel(series[1])) { model = series[1]; }
+              }
+              if (!aModel(model) && (ch.bases || ch.held) && ch.first !== null) { model = modelIn(strVal(OID.entName + ch.first)); }
+              return aModel(model) ? model : '';
+          }
+
+          function serialOf(ch) {
+              var serials = [], seen = Object.create(null);
+              for (var j = 0; j < ch.list.length; j++) {
+                  var sn = strVal(OID.entSerial + ch.list[j]);
+                  if (useful(sn) && !seen[sn] && (ch.list[j] === ch.first || ch.list.length > 1)) { seen[sn] = true; serials.push(sn); }
+              }
+              var serial = serials.join(', ') || firstOf(VENDOR_SERIAL);
+              var sd = trunc(strVal(OID.sysDescr, true), 1000).match(/\bSerial (?:No\.?|Number):?\s*([A-Za-z0-9][A-Za-z0-9\-]{3,})/i);
+              return serial === '' && sd && useful(sd[1]) ? sd[1] : serial;
+          }
+
+          // the version of a module or chassis (class 9 or 3) in this column that passes the test, else ''
+          function moduleVersion(t, column, test) {
+              for (var j = 0; j < t.idx.length; j++) {
+                  var v = strVal(column + t.idx[j]);
+                  if ((t.cls[t.idx[j]] === 9 || t.cls[t.idx[j]] === 3) && test(v)) { return v; }
+              }
+              return '';
+          }
+          function versionOf(t, ch, descr, descrLines) {
+              var version = ch.first !== null ? strVal(OID.entSw + ch.first) : '';
+              // ISS: the version of the device is the firmware revision ("10.3.5", "V04.02.00.00_06.01.56")
+              if (ch.first !== null && strVal(OID.entDescr + ch.first) === 'Network Element' && /\d\.\d/.test(strVal(OID.entFw + ch.first))) {
+                  version = strVal(OID.entFw + ch.first).replace(/_[\d.]+$/, '');
+              }
+              var probe = strVal(OID.probeSw).replace(/^Build\s+/i, ''), own = firstOf(VENDOR_VERSION).replace(/\s*\|.*$/, '');
+              if (useful(probe) && /\d/.test(probe)) { version = probe; }
+              else if (/\d/.test(own)) { version = own; }          // Zyxel: "V4.70(ABBI.2) | 12/17/2021"
+              if (!useful(version)) { version = moduleVersion(t, OID.entSw, useful); }
+              var rev = descr.match(/^[A-Za-z0-9][A-Za-z0-9+\/_-]* ((?:Rev|Ver)\.\d+(?:\.\d+)+)(?:\s|$)/) ||
+                  descr.match(/ [A-Za-z0-9][A-Za-z0-9+\/_-]* (Ver\.\d+(?:\.\d+)+)\s*$/);
+              if (version === '' && rev) { version = rev[1]; }
+              // the SwitchBlade x8100 has it on a container of the controller card only: "... (AlliedWare Plus) Version 5.5.6-0.1"
+              if (version === '') { version = versionIn(descrLines.join('\n'), descr); }
+              if (version === '') {       // Edgecore, FS: "Primary Stack Management Card"
+                  version = moduleVersion(t, OID.entFw, function (fw) { return /^v?\d+(\.\d+)+\S*$/i.test(fw); });
+              }
+              version = version.replace(/^[A-Z][a-z]+ (?=\d+\.\d)/, '');      // "Everest 16.6.7", "Gibraltar 16.12.4"
+              var vrp = version.match(/^VRP \(R\) software, Version (\S+?)(?:,|\s|$)/);    // Huawei NetEngine
+              return vrp ? vrp[1] : version;
+          }
+
+          function nameOf(ch, model, version) {
+              var name = ch.first !== null ? strVal(OID.entDescr + ch.first) : '';
+              if (!aModel(name) || /^(chassis|network element|system|switch|stack|shelf)$/i.test(name) ||
+                  name.toLowerCase() === model.toLowerCase() || name.length > 80 || (model !== '' && !/\s/.test(name)) ||
+                  /\bsoftware version\b/i.test(name) || (version !== '' && name.indexOf(' ' + version) >= 0)) { return ''; }
+              return name;
+          }
+
+          var tree = entityTree(), ch = chassisOf(tree);
+          // (the first 1,000 characters: 255 in the MIB; the version patterns would take very long on a much longer text)
+          var descrLines = trunc(strVal(OID.sysDescr, true), 1000).replace(/^(?:\\?")+|(?:\\?")+$/g, '').split('\n');
           var descr = descrLines[0].replace(/^\s+|\s+$/g, '');
-          if (!aModel(model)) { model = modelInSysDescr(descr) || modelIn(name) || modelInLines(descrLines); }
-          var rev = descr.match(/^[A-Za-z0-9][A-Za-z0-9+\/_-]* (Rev\.\d+(?:\.\d+)+)(?:\s|$)/);
-          if (version === '' && rev) { version = rev[1]; }
-
-          if (!aModel(model)) { model = ''; }
-          if (!aModel(name) || /^(chassis|network element|system|switch|stack|shelf)$/i.test(name) ||
-              name.toLowerCase() === model.toLowerCase() || name.length > 80 || (model !== '' && !/\s/.test(name))) { name = ''; }
-          if (!useful(serial)) { serial = ''; }
-
+          var model = modelOf(ch, descr, descrLines), version = versionOf(tree, ch, descr, descrLines);
           return JSON.stringify({
               v: 1,
               model: trunc(model, 64),
-              name: trunc(name, 80),
-              members: withModel.length > 1 ? withModel.length : 1,
-              serial: trunc(serial, 64),
+              name: trunc(nameOf(ch, model, version), 80),
+              members: ch.members,
+              serial: trunc(serialOf(ch), 200),
               version: trunc(version, 64),
               descr: trunc(descr, 200)
           });
@@ -2562,7 +2994,7 @@ zabbix_export:
       - tag: linklens
         value: device
       type: SNMP_AGENT
-      snmp_oid: walk[1.3.6.1.2.1.1.1,1.3.6.1.2.1.1.5,1.3.6.1.2.1.47.1.1.1.1.2,1.3.6.1.2.1.47.1.1.1.1.4,1.3.6.1.2.1.47.1.1.1.1.5,1.3.6.1.2.1.47.1.1.1.1.10,1.3.6.1.2.1.47.1.1.1.1.13]
+      snmp_oid: walk[1.3.6.1.2.1.1.1,1.3.6.1.2.1.1.5,1.3.6.1.2.1.47.1.1.1.1.2,1.3.6.1.2.1.47.1.1.1.1.4,1.3.6.1.2.1.47.1.1.1.1.5,1.3.6.1.2.1.47.1.1.1.1.7,1.3.6.1.2.1.47.1.1.1.1.9,1.3.6.1.2.1.47.1.1.1.1.10,1.3.6.1.2.1.47.1.1.1.1.13,1.3.6.1.2.1.16.19.2,1.3.6.1.4.1.2636.3.1.2,1.3.6.1.4.1.14988.1.1.4.4,1.3.6.1.4.1.11863.6.1.1.5,1.3.6.1.4.1.11863.6.1.1.6,1.3.6.1.4.1.890.1.15.3.1.6,1.3.6.1.4.1.890.1.15.3.1.11,1.3.6.1.4.1.8691.602.1.1.2.2.1]
       delay: 1h
       timeout: '{$LINKLENS.SNMP.TIMEOUT}'
     - uuid: d417f0f7501942dfacc53302824293a2
@@ -2579,31 +3011,67 @@ zabbix_export:
           // LinkLens for Zabbix - SNMP walk of the device identity -> model (product number), serial number, software version
           // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
           //
-          // Items: linklens.device (sysDescr, sysName, ENTITY-MIB without the serial numbers) and linklens.device.serial
-          // (sysName, the chassis' containment, class, model and serial number; template 7.0-13): the frontend takes the serial number from the
-          // second one, the rest from the first.
+          // Items: linklens.device (sysDescr, sysName, ENTITY-MIB without the serial numbers, the vendors' scalars) and
+          // linklens.device.serial (sysName, sysDescr, the chassis' containment, class, model and serial number, the vendors'
+          // serial numbers; template 7.0-13): the frontend takes the serial number from the second one, the rest from the first.
           // Output (stored, read by the LinkLens frontend module and CLI: the model next to the host name):
           //   {"v": 1, "model": "WS-C2960X-48FPS-L" | "", "name": "<product name>" | "", "members": <stack members>,
           //    "serial": "<serial number>" | "", "version": "<software version>" | "", "descr": "<sysDescr, first line>"}
-          // Sources:
-          //   ENTITY-MIB: the chassis (entPhysicalClass 3) at the top of the tree or in a stack (class 11): model
-          //     entPhysicalModelName, name entPhysicalDescr when it says more than the model, serial entPhysicalSerialNum,
-          //     version entPhysicalSoftwareRev (else the one of the first module that has it). A stack or virtual chassis: the
-          //     first member's, "members" the number of members (1 without a stack).
-          //   Without a model there: sysDescr or the chassis description when it starts with a model (after a vendor name):
-          //     "ECS4110-28T", "Dell Networking N2048, 6.1.0.6, ...", "Juniper Networks, Inc. ex3400-48t Ethernet Switch, ...",
-          //     "RouterOS CRS317-1G-16S+", "ExtremeXOS (X440-24p) version ...", "... running on an Arista Networks DCS-7050TX-64",
-          //     "Ruijie 10G Routing Switch(S6150-24VS8CQ-X) By Ruijie Networks"; else a line of sysDescr after the first that
-          //     starts with one (Comware: "Comware Platform Software, ...", then ", NEC QX-S5628GT-4X2Q" or "H3C S5130-28S-HI").
-          //     Yamaha RTX / SWX: "RTX3510 Rev.23.01.03 (...)", the version "Rev.23.01.03" when ENTITY-MIB has none.
-          //   SNMPv2-MIB sysDescr (first line): kept as it is, the frontend shows it too.
-          // Values that are no model ("N/A", "Unknown", "0", the host name, ...) are left out.
+          //
+          // The chassis (chassisOf()): in ENTITY-MIB, the chassis (entPhysicalClass 3) at the top of the tree or in a stack
+          // (class 11), else any chassis. A chassis without model and serial number that holds chassis: the ones it holds (Allied
+          // Telesis SwitchBlade x8100: "SBx8100" holds "AT-SBx8112"). No chassis at all: the containers (class 5) in a stack
+          // member or in the module at the top (Allied Telesis AlliedWare Plus: "Base", named with the model "AT-x530L-28GTX",
+          // with the serial number and version of the member; the module "Unit" without a stack). "first": the first of them
+          // with a model. "members" (1 without a stack): those with a model, those named with one (AlliedWare Plus), or the stack
+          // members that have any text (not the empty places for members of Cisco Small Business and Eltex).
+          // Each value, the first source that has it:
+          //   model (modelOf()): entPhysicalModelName of the first chassis; sysDescr where a few systems put it
+          //     (modelInSysDescr(): "Juniper Networks, Inc. JNP204 [MX204] ...", "... running on an Arista Networks DCS-7050TX-64",
+          //     "RouterOS CRS317-1G-16S+", "ExtremeXOS (X440-24p) version ...", "Ruijie 10G Routing Switch(S6150-24VS8CQ-X) By
+          //     ...", "(MODEL: Aruba7005)", the product number of HPE OfficeConnect / Aruba Instant On, Ubiquiti "USW-Flex
+          //     6.6.65.15248"), or at its start after a vendor name (modelIn(): "ECS4110-28T", "Dell Networking N2048, 6.1.0.6,
+          //     ...", "Hitachi Cable Ethernet Switch Apresia3424GT-SS Ver.7.18.01", "BUFFALO BS-GS2016P"); the chassis
+          //     description when it extends that (OmniStack); the vendors' scalars (Juniper jnxBoxDescr, TP-Link, Zyxel); a line of
+          //     sysDescr after the first (Comware: ", NEC QX-S5628GT-4X2Q", "H3C S5130-28S-HI"); "Series: S4048-ON" (Dell); the
+          //     model at the start of entPhysicalName of the chassis (AlliedWare Plus, SwitchBlade x8100). Not a version
+          //     (Cumulus), a hash, the host name or a word such as "Chassis".
+          //   serial (serialOf(), item linklens.device.serial): entPhysicalSerialNum of the chassis (all members of a stack,
+          //     "A1, A2"); the vendors' scalars (Juniper, MikroTik, TP-Link, Zyxel, Brocade / Ruckus FastIron, D-Link, Extreme
+          //     VOSS, NETGEAR, HPE ProCurve, Dell Force10, OcNOS, Moxa MX-NOS); "Serial No.: ..." in sysDescr (DCN, SNR, QTech).
+          //   version (versionOf()): RMON2 probeSoftwareRev (D-Link: the software revision of ENTITY-MIB is the boot loader's;
+          //     TP-Link); the vendors' scalars (Zyxel, TP-Link, MikroTik RouterOS, Moxa MX-NOS); for ISS (Eltex MES24xx, Siemens
+          //     SCALANCE: the chassis "Network Element") the firmware revision, not the software revision "6.2.0" of ISS;
+          //     entPhysicalSoftwareRev of the first chassis, else of the first module or chassis that has it (Cisco: the
+          //     supervisor); "Rev.23.01.03" / "Ver.7.18.01" after the model (Yamaha RTX / SWX, APRESIA); in sysDescr, all lines
+          //     (versionIn(): "kernel JUNOS 21.4R3", "TiMOS-B-21.10.R1", "Application Software Version: 9.14(2.4)" (Dell), Huawei
+          //     VRP "Version 5.170 (S5720 V200R019C10SPC500)" as "5.170 V200R019C10SPC500", "SoftWare Version ..." (DCN, SNR,
+          //     QTech, ZTE, SONiC, OcNOS), "... version 4.30.1F" (not of the hardware, the boot ROM, ...), "firmware x",
+          //     "revision YA.16.10.0010" (HPE ProCurve), "Rev 06.81.06.0004", "SW:v5.9.2.011" (Extreme), "VSP-8404 (8.1.0.0)",
+          //     "<model> 6.6.65.15248", "Aruba JL659A ... FL.10.13.1040", a field of its own ("Dell Networking N2048, 6.1.1.7,
+          //     Linux ..."), "SwOS v2.17"); the firmware revision of a chassis or module (Edgecore, FS). Without the code name of
+          //     a release (Cisco IOS XE "Everest 16.6.7") or the words around the one of Huawei NetEngine.
+          //   name (nameOf()): entPhysicalDescr of the first chassis when it says more than the model (not a word such as
+          //     "Chassis", not the model with the software version: NEC QX "QX-S5628GT-4X2Q Software Version 7.3.24").
+          //   descr: the first line of sysDescr, as it is (the frontend shows it too).
+          // Values that are no model or serial number ("N/A", "Unknown", "0", the host name, ...) are left out.
 
           var OID = {
               sysDescr: '1.3.6.1.2.1.1.1.0',
               entDescr: '1.3.6.1.2.1.47.1.1.1.1.2.', entIn: '1.3.6.1.2.1.47.1.1.1.1.4.', entClass: '1.3.6.1.2.1.47.1.1.1.1.5.',
-              sysName: '1.3.6.1.2.1.1.5.0', entSw: '1.3.6.1.2.1.47.1.1.1.1.10.', entSerial: '1.3.6.1.2.1.47.1.1.1.1.11.', entModel: '1.3.6.1.2.1.47.1.1.1.1.13.'
+              sysName: '1.3.6.1.2.1.1.5.0', entSw: '1.3.6.1.2.1.47.1.1.1.1.10.', entSerial: '1.3.6.1.2.1.47.1.1.1.1.11.', entModel: '1.3.6.1.2.1.47.1.1.1.1.13.',
+              entName: '1.3.6.1.2.1.47.1.1.1.1.7.', entFw: '1.3.6.1.2.1.47.1.1.1.1.9.',
+              probeSw: '1.3.6.1.2.1.16.19.2.0'
           };
+          // the scalars of the vendors, for a device without these in ENTITY-MIB (template 7.0-17)
+          var VENDOR_MODEL = ['1.3.6.1.4.1.2636.3.1.2.0', '1.3.6.1.4.1.11863.6.1.1.5.0', '1.3.6.1.4.1.890.1.15.3.1.11.0'];
+          var VENDOR_VERSION = ['1.3.6.1.4.1.890.1.15.3.1.6.0', '1.3.6.1.4.1.11863.6.1.1.6.0', '1.3.6.1.4.1.14988.1.1.4.4.0',
+              '1.3.6.1.4.1.8691.602.1.1.2.2.1.0'];
+          var VENDOR_SERIAL = ['1.3.6.1.4.1.2636.3.1.3.0', '1.3.6.1.4.1.14988.1.1.7.3.0', '1.3.6.1.4.1.11863.6.1.1.8.0',
+              '1.3.6.1.4.1.890.1.15.3.1.12.0', '1.3.6.1.4.1.1991.1.1.1.1.2.0', '1.3.6.1.4.1.171.12.1.1.12.0',
+              '1.3.6.1.4.1.171.12.11.1.9.4.1.17.', '1.3.6.1.4.1.2272.1.4.2.0', '1.3.6.1.4.1.4526.10.1.1.1.4.0',
+              '1.3.6.1.4.1.11.2.36.1.1.2.9.0', '1.3.6.1.4.1.6027.3.10.1.2.2.1.12.', '1.3.6.1.4.1.36673.100.1.2.1.1.3.',
+              '1.3.6.1.4.1.8691.602.1.1.2.2.3.0'];
 
           var vals = {}, types = {}, last = null;
           var lines = String(value).split(/\r?\n/);
@@ -2641,21 +3109,42 @@ zabbix_export:
           var SYSNAME = strVal(OID.sysName).toLowerCase();
           function useful(s) { return !JUNK.test(s); }
           // some devices give their host name or a word such as "Chassis"
-          function aModel(s) { return useful(s) && s.toLowerCase() !== SYSNAME && !/^(chassis|system|switch|stack)$/i.test(s); }
+          function aModel(s) {
+              return useful(s) && s.toLowerCase() !== SYSNAME && !/^(chassis|system|switch|stack)$/i.test(s) && !/^v?\d+(\.\d+)+$/i.test(s) &&
+                  !/^(?=.*\d)[0-9a-f]{4,}$/.test(s);
+          }
+          // the first useful value of these OIDs: a scalar ("...0") or the first row of a column ("...")
+          function firstOf(list) {
+              for (var j = 0; j < list.length; j++) {
+                  var o = list[j];
+                  if (o.charAt(o.length - 1) !== '.') {
+                      if (useful(strVal(o))) { return strVal(o); }
+                      continue;
+                  }
+                  var rows = [];
+                  for (var kk in vals) { if (kk.indexOf(o) === 0) { rows.push(kk); } }
+                  rows.sort(function (a, b) { return parseInt(a.substring(o.length), 10) - parseInt(b.substring(o.length), 10); });
+                  for (var r = 0; r < rows.length; r++) { if (useful(strVal(rows[r]))) { return strVal(rows[r]); } }
+              }
+              return '';
+          }
 
           // the model at the start of a description: "<vendor> <model> ..." or "<model>" alone, or followed by a comma, a version or
           // a word that describes a switch ("SG350-10 10-Port Gigabit ...", "DES-3526 Fast-Ethernet Switch"); else ''
-          var VENDOR = /^(?:Juniper Networks,? Inc\.|Ruckus Wireless,? Inc\.(?: Stacking System)?|Dell(?: EMC)? Networking|HPE? ANW|HPE?|ProCurve|PROCURVE|Aruba|Huawei|HUAWEI|CloudEngine|NETGEAR|Netgear|D-Link|Zyxel|ZyXEL|Cisco|Allied Telesis|Edgecore|Edge-Core|Extreme(?: Networks)?|MikroTik|RouterOS|Ubiquiti|Brocade|Fortinet|TP-Link|Planet|PLANET|QTECH|SNR|Eltex|Moxa|NEC|H3C|EnGenius|FS)\s+/;
-          var FAMILY = /^(PowerConnect|Powerconnect|EdgeSwitch)\s+(\d[A-Za-z0-9+\/-]*)(?=[\s,]|$)/;
+          var VENDOR = /^(?:Juniper Networks,? Inc\.|Juniper|Foundry Networks,? Inc\.|Extreme Networks,? Inc\.|Enterasys Networks,? Inc\.|Siemens, SIMATIC NET, SCALANCE|BDCOM\(tm\)|ZXA10|Hitachi Cable(?: Ethernet Switch)?|APRESIA Systems,?(?: Ltd\.)?|BUFFALO|Buffalo|Ruckus Wireless,? Inc\.(?: Stacking System)?|Dell(?: EMC)? Networking|HPE? ANW|HPE?|ProCurve|PROCURVE|Aruba|Huawei|HUAWEI|CloudEngine|NETGEAR|Netgear|D-Link|Zyxel|ZyXEL|Cisco|Allied Telesis|Edgecore|Edge-Core|Extreme(?: Networks)?|MikroTik|RouterOS|Ubiquiti|Brocade|Fortinet|TP-Link|Planet|PLANET|QTECH|SNR|Eltex|Moxa|NEC|H3C|EnGenius|FS),?\s+/;
+          // a model that is a family name and a number ("NetEngine 8000 M8", "Ethernet Routing Switch 5530-24TFD" of Extreme BOSS)
+          var FAMILY = /^(PowerConnect|Powerconnect|EdgeSwitch|NetEngine|OmniStack LS|Ethernet Routing Switch)\s+(\d[A-Za-z0-9+\/-]*)(?=[\s,]|$)/;
           // words of a description that look like a model but are none: a layer, a speed ("L2 Managed Switch", "10G Ethernet ...")
           var NOT_MODEL = /^(?:L[1-7]|(?:1|2\.5|5|10|25|40|50|100|200|400|800)G(?:b|bE|bps)?|(?:10|100|1000)M(?:b|bps)?|\d+[MG]?BASE-?\S*)$/i;
           // ("GS324TP S350 Series ...", "MES2424B AC 28-port ...": the series, the power supply; "SNR-S2985G-8T Device, ...";
-          // Yamaha: "RTX3510 Rev.23.01.03 (Wed Jun 19 10:28:57 2024)")
-          var NEXT = /^(?:,|\(|v?\d+(?:\.\d+)+|\d+-?ports?\b|\S+ Series\b|(?:AC|DC)\b|(?:Fast|Gigabit|GbE|10G|Ethernet|Switch|Managed|Smart|Stackable|ProSafe|Industrial|Routing|Router|L2|L3|Layer|Intelligent|Web|PoE|Version|Series|Device)\b|Rev\.\d)/i;
+          // Yamaha: "RTX3510 Rev.23.01.03 (Wed Jun 19 10:28:57 2024)"; APRESIA: "Apresia3424GT-SS Ver.7.18.01")
+          var NEXT = /^(?:,|\(|v?\d+(?:\.\d+)+|\d+-?ports?\b|\S+ Series\b|(?:AC|DC)\b|(?:Fast|Gigabit|GbE|10G|Ethernet|Switch|Managed|Smart|Stackable|ProSafe|Industrial|Routing|Router|L2|L3|Layer|Intelligent|Web|PoE|Version|Series|Device|SwOS)\b|(?:Rev|Ver)\.\d|Rev \d)/i;
           function modelIn(text) {
-              var t = String(text).replace(/^\s+/, ''), m = t.match(FAMILY);
+              var t = String(text).replace(/^\s+/, '').replace(/^HUAWEI(?=CE\d)/, 'HUAWEI '), m = t.match(FAMILY);
               if (m) { return m[1] + ' ' + m[2]; }
               var vendor = t.match(VENDOR), rest = vendor ? t.substring(vendor[0].length) : t;
+              m = rest.match(FAMILY);
+              if (m) { return m[1] + ' ' + m[2]; }
               m = rest.match(/^([A-Za-z0-9][A-Za-z0-9+\/_.()-]{1,47})(.*)$/);
               if (!m || !/\d/.test(m[1]) || !/[A-Za-z]/.test(m[1]) || /^v?\d+(\.\d+)+/i.test(m[1]) ||
                   /\.\d/.test(m[1]) || /^\d+-?ports?$/i.test(m[1]) || NOT_MODEL.test(m[1]) || !aModel(m[1])) { return ''; }
@@ -2668,9 +3157,18 @@ zabbix_export:
               var m = d.match(/^Juniper Networks,? Inc\. (\S+) (?:\[([^\]\s]+)\] )?/);     // "JNP204 [MX204]": the one in brackets
               if (m) { return /\d/.test(m[2] || m[1]) ? (m[2] || m[1]).toUpperCase() : ''; }
               m = d.match(/ running on an? (?:Arista Networks )?(.+?)\s*$/) || d.match(/^RouterOS .* on (\S+)\s*$/) ||
+                  d.match(/^RouterOS ([A-Za-z0-9][\w+-]*)(?: \d|$)/) ||
                   d.match(/^ExtremeXOS \((.+?)\) version/) || d.match(/^Hardware Model:\s*([^,\s]+)/) || d.match(/HwSku: (\S+)/) ||
-                  d.match(/\(([A-Za-z0-9][A-Za-z0-9+\/_.-]{2,47})\)\s*By /);    // Ruijie, FS: "...Switch(S6150-24VS8CQ-X) By ..."
+                  d.match(/\(([A-Za-z0-9][A-Za-z0-9+\/_.-]{2,47})\)\s*By /) ||   // Ruijie, FS: "...Switch(S6150-24VS8CQ-X) By ..."
+                  d.match(/\(MODEL: ([^)\s]+)\)/) ||                                // ArubaOS
+                  d.match(/^([A-Za-z0-9][\w+\/-]*) [^()]*\(DmOS version /);          // Datacom DmOS
               if (m && aModel(m[1]) && m[1] !== 'Stack') { return m[1]; }
+              // the product number of HPE OfficeConnect and Aruba Instant On ("... 1920S 24G 2SFP JL381A, PD.01.05, ...")
+              m = d.match(/^(?:HPE?|Aruba) (?:OfficeConnect|Instant On)\b[^,]*?\b(J[A-Z]?\d{3,4}[A-Z])\b/);
+              if (m) { return m[1]; }
+              // a model without a digit followed by the version alone (Ubiquiti: "USW-Flex 5.76.7.13442", "USP-RPS 6.6.61.15179")
+              m = d.match(/^([A-Z][A-Za-z]*-[A-Za-z0-9+-]+),? \d+(?:\.\d+){2,}\S*$/);
+              if (m && aModel(m[1])) { return m[1]; }
               return modelIn(d);
           }
           // the model at the start of a line of sysDescr after the first (a few lines: not the copyright and the like)
@@ -2682,63 +3180,186 @@ zabbix_export:
               return '';
           }
 
-          // ---------- ENTITY-MIB: the chassis at the top or in a stack ----------
-          var cls = {}, parent = {}, idx = [], k;
-          for (k in vals) {
-              if (k.indexOf(OID.entClass) === 0) {
-                  var x = k.substring(OID.entClass.length);
-                  cls[x] = intVal(vals[k]);
-                  idx.push(x);
+          // the software version in sysDescr (all lines; line: the first one), else ''
+          function trimVer(v) {
+              v = v.replace(/[.,;:]+$/, '');
+              while (/\)$/.test(v) && v.split(')').length > v.split('(').length) { v = v.substring(0, v.length - 1); }
+              return v;
+          }
+          var NOT_SW = /^(?:hardware|hw:?|bootrom|boot|rom|loader|bios|cpld|fpga|pcb|kernel|linux|mib|snmp|protocol)$/i;
+          function versionIn(all, line) {
+              var m = all.match(/\bkernel JUNOS (\S+?)(?:[,\s]|$)/) ||          // Juniper: "..., kernel JUNOS 15.1X53-D59.4, ..."
+                  all.match(/^TiMOS-[A-Z]-(\S+)/) ||                         // Nokia: "TiMOS-C-23.10.R1 cpm/hops64 ..."
+                  all.match(/\bApplication Software Version: ([\w.()\-]+)/);       // Dell Networking OS: not "Operating System Version"
+              if (m) { return trimVer(m[1]); }
+              // Huawei VRP: "Version 5.170 (S5720 V200R010C00SPC600)", as in ENTITY-MIB
+              m = all.match(/\bVersion (\d+\.\d+) \((?:[^()\s]+ )+(V\d{3}R\d{3}\w*)\)/);
+              if (m) { return m[1] + ' ' + m[2]; }
+              // "SoftWare Version 7.5.3.2(R0004.0325)", "SoftWare Version QSW-3500-24-AC_6.0.220.41", "Software version: OcNOS,6.0.1.11",
+              // "SONiC Software Version: SONiC.4.5.1-Enterprise_Standard", "ZTE ZXA10 Software Version: V1.2.2"
+              m = all.match(/\bSoftware,? Version:?\s+(?:(?!V?\d)[A-Za-z][A-Za-z0-9-]*[_.,])?(V?\d[\w.()\-]*)/i);
+              if (m) { return trimVer(m[1]); }
+              // "... Version 15.2(2)E7, ...", "EOS version 4.15.3F", "IronWare Version V4.0.0eT163", Cisco IOS XR "Version 5.3.4[Default]";
+              // not the one of the hardware, the boot loader, ... ("HW: Version 3, FW: Version V04.02.00")
+              var re = /(\S+)?\s*\bversion:?\s+(V?\d+(?:\.\d+)+[0-9A-Za-z.()\-]*?)(?=[,;\[\s]|$)/gi;
+              while ((m = re.exec(all)) !== null) {
+                  if (!NOT_SW.test(m[1] || '')) { return trimVer(m[2]); }
               }
-          }
-          idx.sort(function (a, b) { return parseInt(a, 10) - parseInt(b, 10); });
-          for (i = 0; i < idx.length; i++) { parent[idx[i]] = String(intVal(vals[OID.entIn + idx[i]])); }
-          var chassis = [];
-          for (i = 0; i < idx.length; i++) {
-              var p = parent[idx[i]];
-              if (cls[idx[i]] === 3 && (p === '0' || p === 'null' || cls[p] === 11 || cls[p] === undefined)) { chassis.push(idx[i]); }
-          }
-          if (!chassis.length) {      // no chassis at the top: any chassis (some devices put it under a container)
-              for (i = 0; i < idx.length; i++) { if (cls[idx[i]] === 3) { chassis.push(idx[i]); } }
-          }
-          var withModel = [];
-          for (i = 0; i < chassis.length; i++) {
-              if (useful(strVal(OID.entModel + chassis[i]))) { withModel.push(chassis[i]); }
-          }
-          var first = withModel.length ? withModel[0] : (chassis.length ? chassis[0] : null);
-          var model = '', name = '', serial = '', version = '';
-          if (first !== null) {
-              model = strVal(OID.entModel + first);
-              name = strVal(OID.entDescr + first);
-              serial = strVal(OID.entSerial + first);
-              version = strVal(OID.entSw + first);
-          }
-          if (!useful(version)) {     // the version on a module of the device (Cisco: the supervisor / the switch module)
-              version = '';
-              for (i = 0; i < idx.length && version === ''; i++) {
-                  var v = strVal(OID.entSw + idx[i]);
-                  if (useful(v) && (cls[idx[i]] === 9 || cls[idx[i]] === 3)) { version = v; }
+              m = all.match(/\bfirmware(?: rev(?:ision)?)?:?\s+v?(\d+(?:\.\d+)+[\w.\-]*)/i) ||   // Ubiquiti "firmware 5.76.7.13442"
+                  all.match(/\brevision ([A-Z]{1,3}\.\d+(?:\.\d+)+)/i) ||       // HPE ProCurve: "..., revision K.15.04.0007, ROM ..."
+                  all.match(/\bRev (\d+(?:\.\d+){2,})/) ||                       // Extreme (Enterasys): "B5G124-48P2 Rev 06.81.05.0003"
+                  all.match(/\bSW:\s*v?(\d+(?:\.\d+)+)/) ||                     // Extreme BOSS: "HW:32 FW:6.0.0.18 SW:v6.3.2.011"
+                  line.match(/^\S+ \((\d+(?:\.\d+){2,})\)/) ||                   // Extreme VOSS: "VSP-8404 (5.1.1.1)"
+                  line.match(/^(?:RouterOS )?(?=\S*[\d-])\S+,? (\d+\.\d+(?:\.[A-Z]?\d+)+[\w\-]*)(?: \([a-z]+\))?$/) ||   // "US-8, 5.76.7.13442"
+                  line.match(/\s((?:[A-Z]{2}|Virtual)\.\d+\.\d+\.\d+)$/);          // Aruba AOS-CX: "Aruba JL635A 8325 GL.10.04.2000"
+              if (m) { return trimVer(m[1]); }
+              // a field of its own: "Dell Networking N2048, 6.1.1.7, Linux ...", "HP V1810-48G, PK.1.38, eCos-2.0",
+              // "PROCURVE J9029A - PA.03.10", "Aruba Instant On 1930 ... JL686A, InstantOn_1930_1.0.5.0 (139), Linux ..."
+              var f = line.split(/\s*,\s*|\s+-\s+/);
+              for (var j = 1; j < f.length; j++) {
+                  m = f[j].match(/^(?:[A-Za-z0-9]+_)*v?((?:[A-Z]{1,3}\.)?\d+(?:\.\d+)+[A-Za-z0-9.\-]*)(?:\s*\(\d+\))?$/);
+                  if (m && (m[1].split('.').length > 2 || /^v/i.test(f[j]) || /^[A-Z]/.test(m[1]))) { return m[1]; }
               }
+              // "<name> v<version>": "CSS326-24G-2S+ SwOS v2.18", "Allied Telesis router/switch, AW+ v5.4.7-2.1"
+              m = all.match(/(?:^|\s)v(\d+(?:\.\d+)+[\w.\-]*)(?=[\s,]|$)/);
+              return m ? trimVer(m[1]) : '';
           }
 
-          // ---------- no model there: sysDescr, the chassis description ----------
-          var descrLines = strVal(OID.sysDescr, true).split('\n');
+          // ---------- ENTITY-MIB: the chassis ----------
+          // the tree: class and parent of each entity, the entities in order
+          function entityTree() {
+              var t = {cls: {}, parent: {}, idx: []};
+              for (var o in vals) {
+                  if (o.indexOf(OID.entClass) === 0) {
+                      var x = o.substring(OID.entClass.length);
+                      t.cls[x] = intVal(vals[o]);
+                      t.idx.push(x);
+                  }
+              }
+              t.idx.sort(function (a, b) { return parseInt(a, 10) - parseInt(b, 10); });
+              for (var j = 0; j < t.idx.length; j++) { t.parent[t.idx[j]] = String(intVal(vals[OID.entIn + t.idx[j]])); }
+              return t;
+          }
+          function atTop(t, x) { var p = t.parent[x]; return p === '0' || p === 'null' || t.cls[p] === undefined; }
+          // the entities of a class (and a test of the entity) in order
+          function entities(t, cl, test) {
+              var out = [];
+              for (var j = 0; j < t.idx.length; j++) { if (t.cls[t.idx[j]] === cl && (!test || test(t.idx[j]))) { out.push(t.idx[j]); } }
+              return out;
+          }
+          // the chassis of the device (see the head of this file): {list, first, members, bases (containers), held (by a chassis)}
+          function chassisOf(t) {
+              var list = entities(t, 3, function (x) { return atTop(t, x) || t.cls[t.parent[x]] === 11; });
+              if (!list.length) { list = entities(t, 3); }        // some devices put the chassis under a container
+              var held = false;
+              for (var c = 0; c < list.length; c++) {
+                  if (useful(strVal(OID.entModel + list[c])) || useful(strVal(OID.entSerial + list[c]))) { continue; }
+                  var inner = entities(t, 3, function (x) { return t.parent[x] === list[c]; });
+                  if (inner.length) {
+                      list.splice.apply(list, [c, 1].concat(inner));
+                      c += inner.length - 1;
+                      held = true;
+                  }
+              }
+              var bases = !list.length;
+              if (bases) {
+                  list = entities(t, 5, function (x) {
+                      var up = t.parent[x];
+                      return t.cls[up] === 11 || (t.cls[up] === 9 && atTop(t, up));
+                  });
+              }
+              var withModel = [], named = 0, stacked = 0;
+              for (var j = 0; j < list.length; j++) {
+                  var x = list[j], any = useful(strVal(OID.entModel + x)) || useful(strVal(OID.entSerial + x)) ||
+                      useful(strVal(OID.entDescr + x)) || useful(strVal(OID.entName + x));
+                  if (useful(strVal(OID.entModel + x))) { withModel.push(x); }
+                  if ((bases || held) && modelIn(strVal(OID.entName + x))) { named++; }
+                  if (t.cls[t.parent[x]] === 11 && any) { stacked++; }
+              }
+              return {list: list, first: withModel.length ? withModel[0] : (list.length ? list[0] : null), bases: bases,
+                  held: held, members: Math.max(withModel.length, named, stacked, 1)};
+          }
+
+          // ---------- the values ----------
+          function modelOf(ch, descr, descrLines) {
+              var model = ch.first !== null ? strVal(OID.entModel + ch.first) : '';
+              if (!aModel(model)) {
+                  model = modelInSysDescr(descr);
+                  // the chassis description when it extends a family name of sysDescr ("OmniStack LS 6224" / "... 6224P")
+                  var byName = modelIn(ch.first !== null ? strVal(OID.entDescr + ch.first) : '');
+                  if (!model || (byName.length > model.length && byName.indexOf(model.replace(/\d+$/, '')) === 0 && /\s/.test(model))) {
+                      model = byName;
+                  }
+                  for (var j = 0; j < VENDOR_MODEL.length && !model; j++) { model = modelIn(strVal(VENDOR_MODEL[j])); }
+                  model = model || modelInLines(descrLines);
+                  var series = descrLines.join(' ').match(/\bSeries: ([A-Za-z0-9][\w+\/-]*)/);     // Dell Networking OS (Force10)
+                  if (!model && series && aModel(series[1])) { model = series[1]; }
+              }
+              if (!aModel(model) && (ch.bases || ch.held) && ch.first !== null) { model = modelIn(strVal(OID.entName + ch.first)); }
+              return aModel(model) ? model : '';
+          }
+
+          function serialOf(ch) {
+              var serials = [], seen = Object.create(null);
+              for (var j = 0; j < ch.list.length; j++) {
+                  var sn = strVal(OID.entSerial + ch.list[j]);
+                  if (useful(sn) && !seen[sn] && (ch.list[j] === ch.first || ch.list.length > 1)) { seen[sn] = true; serials.push(sn); }
+              }
+              var serial = serials.join(', ') || firstOf(VENDOR_SERIAL);
+              var sd = trunc(strVal(OID.sysDescr, true), 1000).match(/\bSerial (?:No\.?|Number):?\s*([A-Za-z0-9][A-Za-z0-9\-]{3,})/i);
+              return serial === '' && sd && useful(sd[1]) ? sd[1] : serial;
+          }
+
+          // the version of a module or chassis (class 9 or 3) in this column that passes the test, else ''
+          function moduleVersion(t, column, test) {
+              for (var j = 0; j < t.idx.length; j++) {
+                  var v = strVal(column + t.idx[j]);
+                  if ((t.cls[t.idx[j]] === 9 || t.cls[t.idx[j]] === 3) && test(v)) { return v; }
+              }
+              return '';
+          }
+          function versionOf(t, ch, descr, descrLines) {
+              var version = ch.first !== null ? strVal(OID.entSw + ch.first) : '';
+              // ISS: the version of the device is the firmware revision ("10.3.5", "V04.02.00.00_06.01.56")
+              if (ch.first !== null && strVal(OID.entDescr + ch.first) === 'Network Element' && /\d\.\d/.test(strVal(OID.entFw + ch.first))) {
+                  version = strVal(OID.entFw + ch.first).replace(/_[\d.]+$/, '');
+              }
+              var probe = strVal(OID.probeSw).replace(/^Build\s+/i, ''), own = firstOf(VENDOR_VERSION).replace(/\s*\|.*$/, '');
+              if (useful(probe) && /\d/.test(probe)) { version = probe; }
+              else if (/\d/.test(own)) { version = own; }          // Zyxel: "V4.70(ABBI.2) | 12/17/2021"
+              if (!useful(version)) { version = moduleVersion(t, OID.entSw, useful); }
+              var rev = descr.match(/^[A-Za-z0-9][A-Za-z0-9+\/_-]* ((?:Rev|Ver)\.\d+(?:\.\d+)+)(?:\s|$)/) ||
+                  descr.match(/ [A-Za-z0-9][A-Za-z0-9+\/_-]* (Ver\.\d+(?:\.\d+)+)\s*$/);
+              if (version === '' && rev) { version = rev[1]; }
+              // the SwitchBlade x8100 has it on a container of the controller card only: "... (AlliedWare Plus) Version 5.5.6-0.1"
+              if (version === '') { version = versionIn(descrLines.join('\n'), descr); }
+              if (version === '') {       // Edgecore, FS: "Primary Stack Management Card"
+                  version = moduleVersion(t, OID.entFw, function (fw) { return /^v?\d+(\.\d+)+\S*$/i.test(fw); });
+              }
+              version = version.replace(/^[A-Z][a-z]+ (?=\d+\.\d)/, '');      // "Everest 16.6.7", "Gibraltar 16.12.4"
+              var vrp = version.match(/^VRP \(R\) software, Version (\S+?)(?:,|\s|$)/);    // Huawei NetEngine
+              return vrp ? vrp[1] : version;
+          }
+
+          function nameOf(ch, model, version) {
+              var name = ch.first !== null ? strVal(OID.entDescr + ch.first) : '';
+              if (!aModel(name) || /^(chassis|network element|system|switch|stack|shelf)$/i.test(name) ||
+                  name.toLowerCase() === model.toLowerCase() || name.length > 80 || (model !== '' && !/\s/.test(name)) ||
+                  /\bsoftware version\b/i.test(name) || (version !== '' && name.indexOf(' ' + version) >= 0)) { return ''; }
+              return name;
+          }
+
+          var tree = entityTree(), ch = chassisOf(tree);
+          // (the first 1,000 characters: 255 in the MIB; the version patterns would take very long on a much longer text)
+          var descrLines = trunc(strVal(OID.sysDescr, true), 1000).replace(/^(?:\\?")+|(?:\\?")+$/g, '').split('\n');
           var descr = descrLines[0].replace(/^\s+|\s+$/g, '');
-          if (!aModel(model)) { model = modelInSysDescr(descr) || modelIn(name) || modelInLines(descrLines); }
-          var rev = descr.match(/^[A-Za-z0-9][A-Za-z0-9+\/_-]* (Rev\.\d+(?:\.\d+)+)(?:\s|$)/);
-          if (version === '' && rev) { version = rev[1]; }
-
-          if (!aModel(model)) { model = ''; }
-          if (!aModel(name) || /^(chassis|network element|system|switch|stack|shelf)$/i.test(name) ||
-              name.toLowerCase() === model.toLowerCase() || name.length > 80 || (model !== '' && !/\s/.test(name))) { name = ''; }
-          if (!useful(serial)) { serial = ''; }
-
+          var model = modelOf(ch, descr, descrLines), version = versionOf(tree, ch, descr, descrLines);
           return JSON.stringify({
               v: 1,
               model: trunc(model, 64),
-              name: trunc(name, 80),
-              members: withModel.length > 1 ? withModel.length : 1,
-              serial: trunc(serial, 64),
+              name: trunc(nameOf(ch, model, version), 80),
+              members: ch.members,
+              serial: trunc(serialOf(ch), 200),
               version: trunc(version, 64),
               descr: trunc(descr, 200)
           });
@@ -2750,7 +3371,7 @@ zabbix_export:
       - tag: linklens
         value: device
       type: SNMP_AGENT
-      snmp_oid: walk[1.3.6.1.2.1.1.5,1.3.6.1.2.1.47.1.1.1.1.4,1.3.6.1.2.1.47.1.1.1.1.5,1.3.6.1.2.1.47.1.1.1.1.11,1.3.6.1.2.1.47.1.1.1.1.13]
+      snmp_oid: walk[1.3.6.1.2.1.1.5,1.3.6.1.2.1.47.1.1.1.1.4,1.3.6.1.2.1.47.1.1.1.1.5,1.3.6.1.2.1.47.1.1.1.1.11,1.3.6.1.2.1.47.1.1.1.1.13,1.3.6.1.2.1.1.1,1.3.6.1.4.1.2636.3.1.3,1.3.6.1.4.1.14988.1.1.7.3,1.3.6.1.4.1.11863.6.1.1.8,1.3.6.1.4.1.890.1.15.3.1.12,1.3.6.1.4.1.1991.1.1.1.1.2,1.3.6.1.4.1.171.12.1.1.12,1.3.6.1.4.1.171.12.11.1.9.4.1.17,1.3.6.1.4.1.2272.1.4.2,1.3.6.1.4.1.4526.10.1.1.1.4,1.3.6.1.4.1.11.2.36.1.1.2.9,1.3.6.1.4.1.6027.3.10.1.2.2.1.12,1.3.6.1.4.1.36673.100.1.2.1.1.3,1.3.6.1.4.1.8691.602.1.1.2.2.3]
       delay: 1h
       timeout: '{$LINKLENS.SNMP.TIMEOUT}'
     discovery_rules:
@@ -2906,7 +3527,7 @@ zabbix_export:
         history: 7d
         value_type: FLOAT
         units: '%'
-        params: 100*last(//linklens.if.in.bps[{#IFINDEX}])/(last(//linklens.if.speed[{#IFINDEX}])+(last(//linklens.if.speed[{#IFINDEX}])=0))
+        params: 100*last(//linklens.if.in.bps[{#IFINDEX}])*(last(//linklens.if.speed[{#IFINDEX}])>0)/(last(//linklens.if.speed[{#IFINDEX}])+(last(//linklens.if.speed[{#IFINDEX}])=0))
         tags:
         - tag: component
           value: linklens
@@ -2961,7 +3582,7 @@ zabbix_export:
         history: 7d
         value_type: FLOAT
         units: '%'
-        params: 100*last(//linklens.if.out.bps[{#IFINDEX}])/(last(//linklens.if.speed[{#IFINDEX}])+(last(//linklens.if.speed[{#IFINDEX}])=0))
+        params: 100*last(//linklens.if.out.bps[{#IFINDEX}])*(last(//linklens.if.speed[{#IFINDEX}])>0)/(last(//linklens.if.speed[{#IFINDEX}])+(last(//linklens.if.speed[{#IFINDEX}])=0))
         tags:
         - tag: component
           value: linklens
@@ -3170,6 +3791,8 @@ zabbix_export:
               });
           }
           return JSON.stringify(rows);
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters: *id001
     - uuid: 1ac68dbefa39410ca33732b86ee34f6f
       name: 'LinkLens: port table parts'
       type: DEPENDENT
@@ -3537,14 +4160,21 @@ zabbix_export:
             //   {"v": 1, "ports": {"<ifIndex>": entry, ...}, "macs": <addresses>, "unmapped": <entries without a port>,
             //    "trunc": <ports whose addresses were left out for the size>}
             //   entry: "001122334455" (one address), [n, ["001122334455", ...]] (2..LIST_MAX addresses) or n (more: only the count)
-            // Addresses learned (or of status "other": some devices report static entries so); not the switch's own ones
-            // (self / mgmt), not invalid ones. Q-BRIDGE-MIB first (per VLAN: an address counts once per port), BRIDGE-MIB for
+            // Addresses learned, static ones (status mgmt; Allied Telesis AlliedWare Plus reports devices on its ports so too)
+            // and those of status "other" (some devices report static entries so); not the switch's own ones (self), not invalid
+            // ones, not those without a port. AlliedWare Plus gives the addresses learned on a link aggregation port 0: they go
+            // to the link aggregation when the device has one only (IEEE8023-LAG-MIB dot3adAggPortAttachedAggID: the aggregators
+            // the ports are attached to; an edge switch with its uplink over a link aggregation), else they are left out. A static
+            // address only on a port that is a bridge port or an ifIndex: not on a port guessed by its number (a CPU port).
+            // Q-BRIDGE-MIB first (per VLAN: an address counts once per port), BRIDGE-MIB for
             // devices without it. The address is the last 6 octets of the index (some devices put its length, 6, before it:
             // ZyXEL GS1900, Aruba CX), or, where the index is a row number (FortiSwitch, Netonix), the dot1dTpFdbAddress column.
             // Bridge port -> ifIndex: dot1dBasePortIfIndex; a port number that is not a bridge port there is taken as the ifIndex
             // when it is one (Ruijie), else as the n-th bridge port (TP-Link JetStream: ports 1.. for bridge ports 49153..);
             // without that table, as the ifIndex. Cisco IOS answers BRIDGE-MIB per VLAN only (community@vlan): not readable with
-            // one walk, the table stays empty there; so do devices with the table in a vendor MIB only.
+            // one walk, the table stays empty there; so do devices with the table in a vendor MIB only, but Huawei VRP (template
+            // 7.0-17): where neither table of the standard MIBs has a row, HUAWEI-L2MAM-MIB hwDynFdbPort has the ifIndex of the
+            // learned addresses (index: address, VLAN, VSI name).
             // addresses listed per port at most (more: the port leads to further switches). 64: the clients of an access point,
             // the virtual machines of a hypervisor and the devices behind a small unmanaged switch are still found by address;
             // the map lists the devices of a port up to 8 of them (MAC_EDGE_MAX of the module / CLI)
@@ -3554,7 +4184,8 @@ zabbix_export:
             var OID = {
                 qPort: '1.3.6.1.2.1.17.7.1.2.2.1.2.', qStatus: '1.3.6.1.2.1.17.7.1.2.2.1.3.',
                 dAddr: '1.3.6.1.2.1.17.4.3.1.1.', dPort: '1.3.6.1.2.1.17.4.3.1.2.', dStatus: '1.3.6.1.2.1.17.4.3.1.3.',
-                basePortIf: '1.3.6.1.2.1.17.1.4.1.2.', ifIndex: '1.3.6.1.2.1.2.2.1.1.'
+                basePortIf: '1.3.6.1.2.1.17.1.4.1.2.', ifIndex: '1.3.6.1.2.1.2.2.1.1.',
+                aggAttached: '1.2.840.10006.300.43.1.2.1.1.13.', hwPort: '1.3.6.1.4.1.2011.5.25.42.2.1.3.1.4.'
             };
 
             var vals = {}, types = {};
@@ -3571,11 +4202,19 @@ zabbix_export:
             }
             function hex2(n) { return (n < 16 ? '0' : '') + n.toString(16); }
 
-            // the 6 octets of a MAC address value (Hex-STRING "00 50 56 AA BB CC", "0:50:56:aa:bb:cc") as decimal strings
+            // the 6 octets of a MAC address value (Hex-STRING "00 50 56 AA BB CC", "0:50:56:aa:bb:cc", or text when all of them
+            // are printable: "*ABCDE", with " and \ escaped) as decimal strings
             function macOctets(oid) {
-                var s = String(vals[oid] || '').replace(/"/g, '').replace(/^\s+|\s+$/g, ''), b = null;
+                var raw = String(vals[oid] || ''), s = raw.replace(/"/g, '').replace(/^\s+|\s+$/g, ''), b = null;
                 if (types[oid] === 'Hex-STRING' || /^[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}$/.test(s)) { b = s.split(/\s+/); }
                 else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s)) { b = s.split(':'); }
+                else if (types[oid] === 'STRING' && /^".*"$/.test(raw)) {
+                    var t = raw.substring(1, raw.length - 1).replace(/\\(["\\])/g, '$1');
+                    if (t.length === 6 && !/[^\x20-\x7e]/.test(t)) {
+                        b = [];
+                        for (var c = 0; c < 6; c++) { b.push(t.charCodeAt(c).toString(16)); }
+                    }
+                }
                 if (!b || b.length !== 6) { return null; }
                 for (var j = 0; j < 6; j++) { b[j] = String(parseInt(b[j], 16)); }
                 return b;
@@ -3592,6 +4231,20 @@ zabbix_export:
                 else if (k.indexOf(OID.ifIndex) === 0) { ifx[k.substring(OID.ifIndex.length)] = true; }
             }
             bpKeys.sort(function (a, b) { return a - b; });
+            // the only link aggregation of the device (an aggregator other than the port itself, a bridge port): the ifIndex of
+            // the addresses of port 0; null when there is none or more than one
+            var aggs = {}, aggN = 0, lag0 = null;
+            for (var ag in vals) {
+                if (ag.indexOf(OID.aggAttached) !== 0) { continue; }
+                var av = intVal(vals[ag]);
+                if (av !== null && av > 0 && String(av) !== ag.substring(OID.aggAttached.length) && !aggs[av]) { aggs[av] = true; aggN++; lag0 = av; }
+            }
+            if (aggN !== 1 || !ifx[String(lag0)]) { lag0 = null; }
+            else {
+                var isBp = false;
+                for (var b0 in bp) { if (bp[b0] === lag0) { isBp = true; } }
+                if (hasBp && !isBp) { lag0 = null; }
+            }
             function ifIndexOf(port) {
                 if (!hasBp) { return port; }
                 if (bp[String(port)] !== undefined) { return bp[String(port)]; }
@@ -3603,12 +4256,14 @@ zabbix_export:
             var seen = {};          // "ifIndex|mac" -> true
             var ports = {};         // ifIndex -> [mac, ...]
             var unmapped = 0, total = {};
-            function add(port, status, octets) {
-                if (port === null || port <= 0 || status === 2 || status === 4 || status === 5) { return; }
+            function add(port, status, octets, isIf) {
+                if (port === 0 && lag0 !== null && status === 3) { port = -1; }    // learned on the link aggregation
+                else if (port === null || port <= 0 || status === 2 || status === 4) { return; }
+                if (status === 5 && hasBp && bp[String(port)] === undefined && !ifx[String(port)]) { return; }
                 var mac = '';
                 for (var j = 0; j < 6; j++) { mac += hex2(parseInt(octets[j], 10) & 255); }
                 if (mac === '000000000000' || (parseInt(mac.substring(0, 2), 16) & 1)) { return; }  // multicast / broadcast
-                var x = ifIndexOf(port);
+                var x = port === -1 ? lag0 : isIf ? port : ifIndexOf(port);
                 if (x === undefined || x === null) { unmapped++; return; }
                 var key = x + '|' + mac;
                 if (seen[key]) { return; }
@@ -3624,12 +4279,22 @@ zabbix_export:
                     if (parts.length >= 7) { add(intVal(vals[q]), intVal(vals[OID.qStatus + idx]), parts.slice(-6)); }
                 }
             }
+            var hasD = false;
             if (!hasQ) {
                 for (var d in vals) {
                     if (d.indexOf(OID.dPort) === 0) {
+                        hasD = true;
                         var didx = d.substring(OID.dPort.length), dparts = didx.split('.');   // m1..m6 (6.m1..m6, or a row number)
                         var octets = dparts.length >= 6 ? dparts.slice(-6) : macOctets(OID.dAddr + didx);
                         if (octets) { add(intVal(vals[d]), intVal(vals[OID.dStatus + didx]), octets); }
+                    }
+                }
+            }
+            if (!hasQ && !hasD) {
+                for (var h in vals) {
+                    if (h.indexOf(OID.hwPort) === 0) {
+                        var hparts = h.substring(OID.hwPort.length).split('.');      // m1..m6.VLAN.VSI name
+                        if (hparts.length >= 7) { add(intVal(vals[h]), 3, hparts.slice(0, 6), true); }
                     }
                 }
             }

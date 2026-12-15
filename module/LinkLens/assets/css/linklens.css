@@ -537,6 +537,8 @@ html[theme="hc-dark"] .pm-tooltip .pm-st-up, html[theme="hc-dark"] .pm-tooltip .
 .pm-find { display: grid; gap: 12px; }
 .pm-find-sec { background: var(--ll-card); border: 1px solid var(--ll-border); border-radius: 6px; padding: 10px 12px; min-width: 0; }
 .pm-find-sec h3 { margin: 0 0 8px; font-size: 13px; font-weight: bold; color: var(--ll-text); }
+.pm-find-sub { margin: 10px 0 6px; font-size: 12px; font-weight: bold; color: var(--ll-text); }
+.pm-find-out > .pm-find-sub:first-child { margin-top: 0; }
 .pm-find-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
 .pm-find-ip { width: 170px; }
 .pm-find-msg { padding: 6px 10px; margin: 0 0 8px; border-left: 4px solid var(--ll-border-strong); }

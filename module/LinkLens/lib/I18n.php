@@ -24,7 +24,7 @@ class I18n {
 	private static array $loaded = [];
 
 	public static function localeDir(): string {
-		return realpath(__DIR__.'/..').'/locale';
+		return dirname(__DIR__).'/locale';
 	}
 
 	/** Codes of the bundled catalogs ("ja", "pt_BR", ...): the names of the files, which are not read for it. */

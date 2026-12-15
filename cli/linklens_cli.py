@@ -173,8 +173,10 @@ class ZabbixAPI:
             body = r.json()
         except ValueError:  # a web page, not the API: the URL is not that of the Zabbix frontend
             raise RuntimeError('%s: not an answer of the Zabbix API (%s)' % (method, self.url))
+        if not isinstance(body, dict) or ('error' not in body and 'result' not in body):
+            raise RuntimeError('%s: not an answer of the Zabbix API (%s)' % (method, self.url))
         if 'error' in body:
-            e = body['error']
+            e = body['error'] if isinstance(body['error'], dict) else {'message': body['error']}
             raise RuntimeError('%s: %s %s' % (method, e.get('message'), e.get('data')))
         return body['result']
 
@@ -856,7 +858,7 @@ def device_fields(raw):
         return raw[k].strip()[:n] if isinstance(raw.get(k), str) else ''
     out = {'model': text('model', 64), 'name': text('name', 80),
            'members': min(raw['members'], 999) if _is_int(raw.get('members')) and raw['members'] > 1 else 1,
-           'serial': text('serial', 64), 'version': text('version', 64), 'descr': text('descr', 200)}
+           'serial': text('serial', 200), 'version': text('version', 64), 'descr': text('descr', 200)}
     return None if out['model'] == '' and out['descr'] == '' else out
 
 
@@ -875,7 +877,7 @@ def port_details(api, hids):
         js = _load_json(it.get('lastvalue'))
         if it['key_'] == SERIAL_KEY:
             if isinstance(js, dict) and isinstance(js.get('serial'), str) and js['serial'].strip():
-                serials[it['hostid']] = js['serial'].strip()[:64]
+                serials[it['hostid']] = js['serial'].strip()[:200]
             continue
         device = device_fields(js) if isinstance(js, dict) else None
         if device:
@@ -1194,21 +1196,45 @@ def mac_has_part(mac, part):
     return False
 
 
+def neighbor_matches(nbr, kind, value, name_ips=()):
+    """An LLDP / CDP neighbor matches a search (kind, value of classify_query()): its management address (or the start
+    of it), its chassis ID or port ID as a MAC address (or a part of one), its system name (a part of it, case ignored)
+    or the address of a Zabbix host with that name (name_ips). As EndpointFinder::neighborMatches()."""
+    ip = str(nbr.get('mgmt_ip') or '')
+    if kind in ('ip', 'ipprefix'):
+        return ip != '' and (ip == value if kind == 'ip' else ip.startswith(value))
+    if kind == 'mac':
+        for ident in (nbr.get('chassis_id'), nbr.get('port_id')):
+            hx = mac_hex(ident)
+            if hx and (hx == value if len(value) == 12 else mac_has_part(hx, value)):
+                return True
+        return False
+    return value.lower() in str(nbr.get('sysname') or '').lower() or (ip != '' and ip in name_ips)
+
+
 def find_endpoints(api, hosts, q):
     """The switch ports where the devices matching q (MAC address or a part of it, IPv4 address or the start of it,
-    Zabbix host name) are connected, from the MAC address tables and the ARP tables. hosts: {hostid: entry} of the
-    loaded model. Returns {'kind', 'results': [...], 'truncated', 'tables', 'arp'}; as EndpointFinder::find() of the
-    module, where the rows are described."""
+    Zabbix host name) are connected, from the MAC address tables, the ARP tables and the LLDP / CDP neighbors. hosts:
+    {hostid: entry} of the loaded model. Returns {'kind', 'results': [...], 'truncated', 'tables', 'arp', 'neighbors':
+    [...], 'nbr_truncated', 'nbrs'}; as EndpointFinder::find() of the module, where the rows are described."""
     kind, value = classify_query(q)
     hids = sorted(hosts, key=int)
     arp = LinkLensRepository(api)._arp_table(hids) if hids else {}
     out = {'kind': 'ip' if kind == 'ipprefix' else kind, 'results': [], 'truncated': False, 'tables': 0,
-           'arp': len(arp)}
+           'arp': len(arp), 'neighbors': [], 'nbr_truncated': False, 'nbrs': 0}
     if value == '':
         return out
-    hits = _listing_ports(api, hids, _wanted_addresses(api, kind, value, arp), value, out)
-    if not hits:
-        return out
+    name_ips = _host_addresses(api, value) if kind == 'name' else set()
+    hits = _listing_ports(api, hids, _wanted_addresses(kind, value, arp, name_ips), value, out)
+    if hits:
+        _address_rows(api, hosts, hits, arp, out)
+    _neighbor_rows(api, hosts, hids, kind, value, name_ips, out)
+    return out
+
+
+def _address_rows(api, hosts, hits, arp, out):
+    """The rows of the addresses found (hits of _listing_ports()) in out['results'], by IP address
+    (EndpointFinder::addressRows())."""
     ports = {hid: {int(p['ifindex']): p for p in hosts[hid]['ports']}
              for hid in {h for places in hits.values() for h, _, _ in places}}
     ip_hosts = _hosts_of_addresses(api, sorted({arp[m] for m in hits if arp.get(m)}))
@@ -1218,19 +1244,46 @@ def find_endpoints(api, hosts, q):
         row.update(_places_row(mac, places, ports, hosts))
         out['results'].append(row)
     out['results'].sort(key=lambda r: (r['ip'] == '', ip_num(r['ip']) or 0, r['mac']))
-    return out
 
 
-def _wanted_addresses(api, kind, value, arp):
+def _neighbor_rows(api, hosts, hids, kind, value, name_ips, out):
+    """The ports with an LLDP / CDP neighbor that matches the search in out['neighbors'] (at most FIND_RESULT_MAX,
+    out['nbr_truncated'] when more), the neighbors gone through in out['nbrs'] (EndpointFinder::neighborRows())."""
+    rows = []
+    for hid in hids:
+        for p in sorted((p for p in hosts[hid].get('ports', []) if p.get('nbrs')), key=lambda p: int(p['ifindex'])):
+            for n in p['nbrs']:
+                out['nbrs'] += 1
+                if not neighbor_matches(n, kind, value, name_ips):
+                    continue
+                if len(rows) >= FIND_RESULT_MAX:
+                    out['nbr_truncated'] = True
+                    continue
+                rows.append({'hostid': str(hid), 'switch': hosts[hid]['name'], 'ifindex': int(p['ifindex']),
+                             'port': str(p.get('name', '')), 'alias': p.get('alias') or '',
+                             'name': n.get('sysname') or '', 'chassis_id': n.get('chassis_id') or '',
+                             'port_id': n.get('port_id') or '', 'port_desc': n.get('port_desc') or '',
+                             'ip': n.get('mgmt_ip') or '', 'proto': n.get('proto') or 'lldp'})
+    ip_hosts = _hosts_of_addresses(api, sorted({r['ip'] for r in rows if r['ip']}))
+    for r in rows:
+        r['host'] = ip_hosts.get(r['ip'])
+    out['neighbors'] = rows
+
+
+def _host_addresses(api, name):
+    """The interface addresses of the Zabbix hosts whose name contains name (EndpointFinder::hostAddresses())."""
+    return {i['ip'] for h in api.call('host.get', {
+        'output': ['hostid'], 'selectInterfaces': ['ip'], 'search': {'name': name, 'host': name},
+        'searchByAny': True, 'limit': FIND_RESULT_MAX}) for i in h.get('interfaces', []) if i['ip']}
+
+
+def _wanted_addresses(kind, value, arp, name_ips):
     """The addresses looked for (a set of MAC addresses), None for a part of a MAC address
     (EndpointFinder::wantedAddresses())."""
     if kind in ('ip', 'ipprefix'):
         return {m for m, ip in arp.items() if (ip == value if kind == 'ip' else ip.startswith(value))}
     if kind == 'name':
-        ips = {i['ip'] for h in api.call('host.get', {
-            'output': ['hostid'], 'selectInterfaces': ['ip'], 'search': {'name': value, 'host': value},
-            'searchByAny': True, 'limit': FIND_RESULT_MAX}) for i in h.get('interfaces', [])}
-        return {m for m, ip in arp.items() if ip in ips}
+        return {m for m, ip in arp.items() if ip in name_ips}
     return {value} if len(value) == 12 else None
 
 
@@ -1625,11 +1678,13 @@ def add_mac_devices(places, nodes, links, arp, by_ip, names):
 # --------------------------------------------------------------------------------------------
 # CSV cells (the -o CSV of find / path / discover; the port list CSV of LinkLens Pro: linklens_pro.py)
 # --------------------------------------------------------------------------------------------
-# Cell values come from SNMP/LLDP (e.g. a neighbor's sysName): a leading = + - @ (or tab / CR) would be run as a
-# formula by Excel / LibreOffice, so such cells are prefixed with ' ("CSV injection").
+# Cell values come from SNMP/LLDP (e.g. a neighbor's sysName): a leading = + - @ (also after spaces, and the full-width
+# ＝ ＋ － ＠ that Japanese Excel takes as these) or tab / CR would be run as a formula by Excel / LibreOffice, so such
+# cells are prefixed with ' ("CSV injection"). So is a cell that starts with ' itself: the prefix is taken away again
+# when a CSV is read for a comparison (LinkLens Pro), only before a cell that needs it.
 # Numbers joined by - / or : alone (a VLAN range like "10-13", a port name like "1/1", "1/1/1" or "1:1") would become
 # a date or a time in Excel: guarded the same way.
-CSV_FORMULA_RE = re.compile(r'^[=+\-@\t\r]')
+CSV_FORMULA_RE = re.compile(r"^(?:[ \u3000]*[=+\-@\uff1d\uff0b\uff0d\uff20]|[\t\r'])")
 CSV_NUMBER_RE = re.compile(r'^[+-]?\d+(\.\d+)?$')
 CSV_DATELIKE_RE = re.compile(r'^\d{1,4}([-/:])\d{1,4}(?:\1\d{1,4})?$')
 
@@ -1711,7 +1766,7 @@ def write_output(args, rows, write):
 
 FIND_COLUMNS = [('mac', 'MAC'), ('ip', 'IP address'), ('host', 'Zabbix host'), ('switch', 'Switch'), ('port', 'Port'),
                 ('alias', 'Description (ifAlias)'), ('pvid', 'PVID'), ('count', 'Addresses on the port'),
-                ('others', 'Other ports')]
+                ('others', 'Other ports'), ('nbr', 'Neighbor')]
 PATH_COLUMNS = [('n', '#'), ('name', 'Host'), ('in', 'In'), ('out', 'Out'), ('next', 'Next hop'), ('prefix', 'Route'),
                 ('proto', 'Protocol')]
 
@@ -1724,17 +1779,22 @@ def write_table_csv(rows, fp, columns):
 
 
 def find_rows(res):
-    """The results of find_endpoints() as CSV rows (FIND_COLUMNS)."""
+    """The results of find_endpoints() as CSV rows (FIND_COLUMNS): the addresses of the MAC address tables, then the
+    ports with a matching LLDP / CDP neighbor (column "Neighbor": its name and port, the MAC address its chassis ID)."""
     return [{'mac': r['mac'], 'ip': r['ip'], 'host': (r['host'] or {}).get('name', ''), 'switch': r['switch'],
              'port': r['port'], 'alias': r['alias'], 'pvid': '' if r['pvid'] is None else r['pvid'],
              'count': r['count'],
              'others': '; '.join('%s %s (%d)' % (o['switch'], o['port'], o['count']) for o in r['others'])
-             + (' ...' if r['others_more'] else '')} for r in res['results']]
+             + (' ...' if r['others_more'] else '')} for r in res['results']] + \
+        [{'mac': fmt_mac(mac_hex(n['chassis_id'])) if mac_hex(n['chassis_id']) else '', 'ip': n['ip'],
+          'host': (n['host'] or {}).get('name', ''), 'switch': n['switch'], 'port': n['port'], 'alias': n['alias'],
+          'nbr': '%s (%s)' % (n['name'] or n['chassis_id'], n['port_id'] or n['port_desc'])
+          if n['port_id'] or n['port_desc'] else n['name'] or n['chassis_id']} for n in res['neighbors']]
 
 
 def cmd_find(args, api=None):
-    """find: the switch ports where a MAC address / IP address / Zabbix host is connected; --history (LinkLens Pro):
-    the ports a MAC address was on before."""
+    """find: the switch ports where a MAC address / IP address / Zabbix host / LLDP or CDP neighbor is connected;
+    --history (LinkLens Pro): the ports a MAC address was on before."""
     pro = load_pro() if args.history else None
     if args.history and pro is None:
         return pro_notice()
@@ -1751,9 +1811,12 @@ def cmd_find(args, api=None):
     if res['truncated']:
         print('WARNING: more than %d addresses match; only the first %d are listed.'
               % (FIND_RESULT_MAX, FIND_RESULT_MAX), file=sys.stderr)
+    if res['nbr_truncated']:
+        print('WARNING: more than %d LLDP / CDP neighbors match; only the first %d are listed.'
+              % (FIND_RESULT_MAX, FIND_RESULT_MAX), file=sys.stderr)
     if not rows:
-        print('not found (%d hosts with a MAC address table, %d addresses in the ARP tables)'
-              % (res['tables'], res['arp']), file=sys.stderr)
+        print('not found (%d hosts with a MAC address table, %d addresses in the ARP tables, %d LLDP / CDP neighbors)'
+              % (res['tables'], res['arp'], res['nbrs']), file=sys.stderr)
     return 0 if rows else 3
 
 
@@ -1843,21 +1906,30 @@ def is_candidate(n):
         and not set(DISCOVER_ENDPOINT_CAPS) & set(n.get('caps') or [])
 
 
+def discover_later(n):
+    """A candidate listed after the switches and routers: an access point (capability WLAN), or a host that announces
+    a MAC address as port ID (LLDP port ID subtype 3: the virtual switch of ESXi, lldpd on a Linux hypervisor). As
+    Discovery::listedLater()."""
+    return 'wlan' in (n.get('caps') or []) or n.get('port_subtype') == 3
+
+
 def discover(model):
-    """The candidates of a loaded model (neighbors resolved), by address: [{'ip', 'name', 'chassis_id', 'caps',
-    'descr', 'proto', 'from_hostid', 'from', 'from_port', 'seen'}]. As Discovery::candidates()."""
-    found = {}
+    """The candidates of a loaded model (neighbors resolved), switches and routers first, then the others
+    (discover_later()), each by address: [{'ip', 'name', 'chassis_id', 'caps', 'descr', 'proto', 'from_hostid', 'from',
+    'from_port', 'seen'}]. As Discovery::candidates()."""
+    found, later = {}, {}
     for h in model['hosts']:
         for p in h['ports']:
             for n in p.get('nbrs') or []:
                 if not is_candidate(n):
                     continue
+                later.setdefault(n['mgmt_ip'], discover_later(n))
                 row = found.setdefault(n['mgmt_ip'], {
                     'ip': n['mgmt_ip'], 'name': n.get('sysname') or '', 'chassis_id': n.get('chassis_id') or '',
                     'caps': list(n['caps']), 'descr': n.get('sys_desc') or '', 'proto': n.get('proto') or 'lldp',
                     'from_hostid': h['hostid'], 'from': h['name'], 'from_port': p['name'], 'seen': 0})
                 row['seen'] += 1
-    return [found[ip] for ip in sorted(found, key=ip_num)]
+    return [found[ip] for ip in sorted(found, key=lambda ip: (later[ip], ip_num(ip)))]
 
 
 def discovered_host_name(sysname, ip):
@@ -1968,15 +2040,24 @@ def regex(s):
         raise argparse.ArgumentTypeError('%r is not a regular expression: %s' % (s, e))
 
 
-def non_negative_int(s):
-    """argparse type: an integer >= 0 (a negative --keep would delete the oldest snapshots instead of keeping some)."""
+def _int_from(s, least):
     try:
         n = int(s)
     except ValueError:
         raise argparse.ArgumentTypeError('%r is not an integer' % s)
-    if n < 0:
-        raise argparse.ArgumentTypeError('must be 0 or more, not %d' % n)
+    if n < least:
+        raise argparse.ArgumentTypeError('must be %d or more, not %d' % (least, n))
     return n
+
+
+def non_negative_int(s):
+    """argparse type: an integer >= 0 (a negative --keep would delete the oldest snapshots instead of keeping some)."""
+    return _int_from(s, 0)
+
+
+def positive_int(s):
+    """argparse type: an integer >= 1 (--limit: a number of hosts)."""
+    return _int_from(s, 1)
 
 
 def build_parser():
@@ -2015,14 +2096,16 @@ def output_arg(p):
 def _find_parser(sub, pro):
     """pro: " (LinkLens Pro)" after the help of --history in the free edition."""
     p = sub.add_parser('find', help='where a device is connected: the switch port of a MAC address (or a part of '
-                                    'it), an IPv4 address or a Zabbix host name (template 7.0-9+)')
+                                    'it), an IPv4 address, a Zabbix host name (template 7.0-9+) or an LLDP / CDP '
+                                    'neighbor')
     p.add_argument('query', help='MAC address (any notation, or 6+ hex digits of it), IPv4 address (or its start: '
-                                 '"10.1."), or a part of a Zabbix host name')
+                                 '"10.1."), or a part of a Zabbix host name or of the system name of an LLDP / CDP '
+                                 'neighbor')
     scope_args(p)
     p.add_argument('--history', action='store_true',
                    help='the ports the MAC address was on before, from the history of the MAC address tables' + pro)
     p.add_argument('--days', type=non_negative_int, default=7, help='period of --history in days (default 7)')
-    p.add_argument('--limit', type=int, default=1000, help='max hosts to load (default 1000)')
+    p.add_argument('--limit', type=positive_int, default=1000, help='max hosts to load (default 1000)')
     output_arg(p)
     p.set_defaults(func=cmd_find)
 
@@ -2033,7 +2116,7 @@ def _path_parser(sub):
     p.add_argument('src', help='source IPv4 address')
     p.add_argument('dst', help='destination IPv4 address')
     scope_args(p)
-    p.add_argument('--limit', type=int, default=1000, help='max hosts to load (default 1000)')
+    p.add_argument('--limit', type=positive_int, default=1000, help='max hosts to load (default 1000)')
     output_arg(p)
     p.set_defaults(func=cmd_path)
 
@@ -2048,7 +2131,7 @@ def _discover_parser(sub):
                         'sees them')
     p.add_argument('--match', metavar='REGEX', type=regex, help='only neighbors whose name or address matches')
     p.add_argument('--dry-run', action='store_true', help='with --register: only say what would be created')
-    p.add_argument('--limit', type=int, default=1000, help='max hosts to load (default 1000)')
+    p.add_argument('--limit', type=positive_int, default=1000, help='max hosts to load (default 1000)')
     output_arg(p)
     p.set_defaults(func=cmd_discover)
 

@@ -225,6 +225,8 @@ FDB_OIDS = [
     '1.3.6.1.2.1.17.4.3.1',          # dot1dTpFdbEntry (address, port, status): devices without Q-BRIDGE-MIB
     '1.3.6.1.2.1.17.1.4.1.2',        # dot1dBasePortIfIndex
     '1.3.6.1.2.1.2.2.1.1',           # ifIndex (port numbers that are ifIndexes)
+    '1.2.840.10006.300.43.1.2.1.1.13',   # dot3adAggPortAttachedAggID: the link aggregation of port 0 (AlliedWare Plus)
+    '1.3.6.1.4.1.2011.5.25.42.2.1.3.1.4',  # Huawei hwDynFdbPort: VRP without the table of Q-BRIDGE-MIB (7.0-17)
     # sysUpTime: always there, so that the walk is not an error ("No Such Instance") on devices without the table
     # (Cisco IOS: per VLAN only) and the item stays supported
     '1.3.6.1.2.1.1.3',
@@ -344,6 +346,7 @@ DOM_OIDS = [
     '1.3.6.1.2.1.47.1.1.1.1.13',         # entPhysicalModelName: the transceiver (H3C, Arista; template 7.0-12)
     '1.3.6.1.2.1.47.1.3.2.1.2',          # entAliasMappingIdentifier
     '1.3.6.1.2.1.26.2.2.1.2',            # ifJackType (MAU-MIB): fiber connectors (HPE; template 7.0-12)
+    '1.3.6.1.4.1.25506.2.70.1.1.1.2',    # hh3cTransceiverType: Comware without ENTITY-MIB transceivers (7.0-17)
     '1.3.6.1.2.1.99.1.1.1',              # entPhySensorEntry
     '1.3.6.1.4.1.9.9.91.1.1.1.1',        # entSensorValueEntry (Cisco)
     '1.3.6.1.4.1.2636.3.60.1.1.1.1.5',   # jnxDomCurrentRxLaserPower
@@ -376,8 +379,19 @@ DEVICE_OIDS = [
     '1.3.6.1.2.1.47.1.1.1.1.2',          # entPhysicalDescr
     '1.3.6.1.2.1.47.1.1.1.1.4',          # entPhysicalContainedIn
     '1.3.6.1.2.1.47.1.1.1.1.5',          # entPhysicalClass
+    '1.3.6.1.2.1.47.1.1.1.1.7',          # entPhysicalName: the model of AlliedWare Plus (template 7.0-15)
+    '1.3.6.1.2.1.47.1.1.1.1.9',          # entPhysicalFirmwareRev: the version of Edgecore, FS, Eltex MES (7.0-17)
     '1.3.6.1.2.1.47.1.1.1.1.10',         # entPhysicalSoftwareRev
     '1.3.6.1.2.1.47.1.1.1.1.13',         # entPhysicalModelName
+    # without ENTITY-MIB, or a better version than its own (template 7.0-17):
+    '1.3.6.1.2.1.16.19.2',               # probeSoftwareRev (RMON2): the firmware of D-Link and TP-Link
+    '1.3.6.1.4.1.2636.3.1.2',            # Juniper jnxBoxDescr: "Juniper EX3400-48T Switch"
+    '1.3.6.1.4.1.14988.1.1.4.4',         # MikroTik mtxrLicVersion: the RouterOS version
+    '1.3.6.1.4.1.11863.6.1.1.5',         # TP-Link: the model and hardware version ("T2600G-28TS 3.0")
+    '1.3.6.1.4.1.11863.6.1.1.6',         # TP-Link: the software version
+    '1.3.6.1.4.1.890.1.15.3.1.6',        # Zyxel: the firmware version ("V4.70(ABBI.2) | 12/17/2021")
+    '1.3.6.1.4.1.890.1.15.3.1.11',       # Zyxel: the model
+    '1.3.6.1.4.1.8691.602.1.1.2.2.1',    # Moxa MX-NOS: the firmware version ("v4.1 Build 2024_0513_0921")
 ]
 # The serial number in an item of its own (template 7.0-13): entPhysicalSerialNum has a row for every entity, and some
 # devices answer the ones of the transceivers slowly or not at all (NEC QX stack: no answer for the ports of the other
@@ -388,6 +402,22 @@ SERIAL_OIDS = [
     '1.3.6.1.2.1.47.1.1.1.1.5',          # entPhysicalClass
     '1.3.6.1.2.1.47.1.1.1.1.11',         # entPhysicalSerialNum
     '1.3.6.1.2.1.47.1.1.1.1.13',         # entPhysicalModelName: the chassis with a model first, as for the model
+    # without a serial number in ENTITY-MIB (template 7.0-17): sysDescr ("Serial No.:SW0849...": DCN, SNR, QTech) and
+    # the scalars of the vendors
+    '1.3.6.1.2.1.1.1',                   # sysDescr
+    '1.3.6.1.4.1.2636.3.1.3',            # Juniper jnxBoxSerialNo
+    '1.3.6.1.4.1.14988.1.1.7.3',         # MikroTik mtxrSerialNumber
+    '1.3.6.1.4.1.11863.6.1.1.8',         # TP-Link
+    '1.3.6.1.4.1.890.1.15.3.1.12',       # Zyxel
+    '1.3.6.1.4.1.1991.1.1.1.1.2',        # Brocade / Ruckus FastIron snChasSerNum
+    '1.3.6.1.4.1.171.12.1.1.12',         # D-Link agentSerialNumber
+    '1.3.6.1.4.1.171.12.11.1.9.4.1.17',  # D-Link: the serial number of each unit
+    '1.3.6.1.4.1.2272.1.4.2',            # Extreme VOSS rcChasSerialNumber
+    '1.3.6.1.4.1.4526.10.1.1.1.4',       # NETGEAR agentInventorySerialNumber
+    '1.3.6.1.4.1.11.2.36.1.1.2.9',       # HPE ProCurve hpHttpMgSerialNumber
+    '1.3.6.1.4.1.6027.3.10.1.2.2.1.12',  # Dell Force10 chStackUnitSerialNumber
+    '1.3.6.1.4.1.36673.100.1.2.1.1.3',   # IP Infusion OcNOS
+    '1.3.6.1.4.1.8691.602.1.1.2.2.3',    # Moxa MX-NOS
 ]
 assert all(len('walk[' + ','.join(o) + ']') <= 512
            for o in (PORTX_OIDS, HUB_OIDS, CISCO_OIDS, DOM_OIDS, L3_OIDS, DEVICE_OIDS, SERIAL_OIDS))
@@ -524,7 +554,8 @@ for d, macro, label, mib in (('in', '{#INOID}', 'received', 'In'), ('out', '{#OU
         'uuid': uid('ip:util:' + d), 'name': 'Port {#IFNAME}: Bandwidth utilization (%s)' % d,
         'type': 'CALCULATED', 'key': 'linklens.if.util.%s[{#IFINDEX}]' % d, 'delay': '{$LINKLENS.INTERVAL}',
         'history': '7d', 'value_type': 'FLOAT', 'units': '%',
-        'params': '100*last(//linklens.if.%s.bps[{#IFINDEX}])/(%s+(%s=0))' % (d, sp, sp),
+        # 0 without a speed (ifHighSpeed 0: management ports, bonds): (sp=0) only keeps the division away from 0
+        'params': '100*last(//linklens.if.%s.bps[{#IFINDEX}])*(%s>0)/(%s+(%s=0))' % (d, sp, sp, sp),
         'tags': ptags([{'tag': 'linklens', 'value': 'util'}]),
     })
 for d, oid in (('in', '1.3.6.1.2.1.2.2.1.14'), ('out', '1.3.6.1.2.1.2.2.1.20')):
@@ -622,8 +653,9 @@ discovery = [{
         {'lld_macro': '{#SPEEDMULT}', 'path': '$.speed_mult'},
         {'lld_macro': '{#MAXBPS}', 'path': '$.max_bps'},
     ],
-    # rows with the OIDs of the per-port items (see the script)
-    'preprocessing': [{'type': 'JAVASCRIPT', 'parameters': [Lit(DISCOVERY_JS)]}],
+    # rows with the OIDs of the per-port items (see the script); the rule runs again only when they change (a port
+    # added, renamed or of another speed), not on every link up / down of linklens.ports, as the other rules
+    'preprocessing': [{'type': 'JAVASCRIPT', 'parameters': [Lit(DISCOVERY_JS)]}, dict(UNCHANGED_1H)],
 }, {
     'uuid': uid('lld:parts'), 'name': 'LinkLens: port table parts', 'type': 'DEPENDENT',
     'key': 'linklens.ports.parts', 'delay': '0', 'lifetime': '1d',
@@ -760,7 +792,7 @@ export = {'zabbix_export': {
                        'Port details (link aggregation, duplex, spanning tree, PoE, optical levels), Cisco VLANs, '
                        'OSPF / BGP neighbors and the routing table with walks of their own. '
                        'Requires Zabbix 7.0+ (walk[] item).',
-        'vendor': {'name': 'Kionas Inc.', 'version': '7.0-14'},
+        'vendor': {'name': 'Kionas Inc.', 'version': '7.0-17'},
         'groups': [{'name': 'Templates/LinkLens'}],
         'items': items,
         'discovery_rules': discovery,
@@ -776,11 +808,19 @@ with open(out, 'w', encoding='utf-8') as f:
 print('written', out)
 
 
+# Subtrees the dump walks besides those of the template: tables the template does not read (yet), to see whether a
+# device has them. The routing table of RFC 1213 (ipRouteTable: destination, ifIndex, next hop, type, protocol, mask)
+# of devices without IP-FORWARD-MIB (Yamaha RTX).
+DUMP_EXTRA_OIDS = ['1.3.6.1.2.1.4.21.1.1', '1.3.6.1.2.1.4.21.1.2', '1.3.6.1.2.1.4.21.1.7', '1.3.6.1.2.1.4.21.1.8',
+                   '1.3.6.1.2.1.4.21.1.9', '1.3.6.1.2.1.4.21.1.11']
+
+
 def dump_oids():
     """The subtrees cli/linklens_snmpdump.sh walks for a report: every OID of the SNMP items of the template (the
-    routing tables as their discovery fills the item prototype in), whole entries where the template reads some of
-    their columns (system, ifEntry, ifXEntry, entPhysicalEntry, LLDP-V2-MIB), none inside another."""
-    oids = set()
+    routing tables as their discovery fills the item prototype in) and DUMP_EXTRA_OIDS, whole entries where the
+    template reads some of their columns (system, ifEntry, ifXEntry, entPhysicalEntry, LLDP-V2-MIB), none inside
+    another."""
+    oids = set(DUMP_EXTRA_OIDS)
 
     def collect(node):
         if isinstance(node, dict):
@@ -807,7 +847,7 @@ def dump_oids():
 dump = os.path.join(ROOT, 'cli/linklens_snmpdump.sh')
 with open(dump, encoding='utf-8') as f:
     text = f.read()
-begin, end = '# BEGIN OIDS (the OIDs the template reads)\nOIDS="\n', '"\n# END OIDS'
+begin, end = '# BEGIN OIDS (the OIDs the template reads, and DUMP_EXTRA_OIDS)\nOIDS="\n', '"\n# END OIDS'
 assert text.count(begin) == 1 and text.count(end) == 1, 'markers of the OID list in ' + dump
 text = text[:text.index(begin) + len(begin)] + ''.join(o + '\n' for o in dump_oids()) + text[text.index(end):]
 with open(dump, 'w', encoding='utf-8') as f:

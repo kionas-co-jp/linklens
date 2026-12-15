@@ -39,13 +39,18 @@ random.seed(7)
 
 # ------------------------------------------------------------------ network definition
 class Dev:
-    def __init__(self, name, mac, ports, ip, zbx=True, templ=True, local_mode='name', lldp='v1'):
+    def __init__(self, name, mac, ports, ip, zbx=True, templ=True, local_mode='name', lldp='v1', caps_octets=2):
         self.name, self.mac, self.ip, self.zbx, self.templ = name, mac, ip, zbx, templ
         self.lldp = lldp  # 'v1': LLDP-MIB; 'v2': LLDP-V2-MIB only (AlaxalA AX / NEC IP8800)
         self.ports = ports  # list of (ifindex, ifName, ifDescr, speedMbps)
         self.nbrs = {}       # ifindex -> list of dict
         self.admin, self.oper, self.alias = {}, {}, {}
+        # LLDP local port: 'name' lldpLocPortNum = ifIndex, port ID its name; 'index' the same, port ID the number;
+        # 'number' the port number 1.. (not the ifIndex), port ID its name (Allied Telesis AlliedWare Plus)
         self.local_mode = local_mode
+        # lldpRemSysCapEnabled: 2 octets "28 00" (Hex-STRING), or 1 octet as AlliedWare Plus sends it, which net-snmp
+        # prints as text when it is printable: STRING: "(" (template 7.0-15)
+        self.caps_octets = caps_octets
         # port details, Cisco VLAN MIBs, routing (template 7.0-11): set below for some devices
         self.lags, self.lag_mib, self.half, self.stp_block, self.poe = {}, 'lag', set(), set(), None
         self.dom, self.dom_mib, self.vlan_mib, self.routing = {}, 'cisco', 'q-bridge', None
@@ -71,7 +76,7 @@ devs = {
     'core-sw01': Dev('core-sw01', '00:1a:00:00:01:00', cisco_ports(24), '10.0.0.1'),        # 24 x 1G + 4 x 10G
     'core-sw02': Dev('core-sw02', '00:1a:00:00:02:00', cisco_ports(24), '10.0.0.2'),        # 24 x 1G + 4 x 10G
     'access-sw01': Dev('access-sw01', '00:0a:00:00:11:00', at_ports(16), '10.0.1.11',       # 16 x 1G + 2 uplinks,
-                       local_mode='index'),                                                  # LLDP local port = ifIndex
+                       local_mode='number', caps_octets=1),                                  # as AlliedWare Plus
     'access-sw02': Dev('access-sw02', '00:0a:00:00:12:00', _p48, '10.0.1.12'),              # 48 x 1G + 4 x 10G
     'edge-sw01': Dev('edge-sw01', '00:1b:00:00:21:00',                                      # 8 x 1G,
                      [(i, 'Gi0/%d' % i, 'GigabitEthernet0/%d' % i, 1000) for i in range(1, 9)], '10.0.1.21',
@@ -208,6 +213,9 @@ for dev, n in (('access-sw01', 'port1.0.1'), ('access-sw02', 'Gi1/0/1'), ('acces
                ('edge-sw01', 'Gi0/5')):
     devs[dev].trunks[pi(dev, n)] = [10, 20, 99]  # APs: SSID VLANs, management VLAN 99 native
     devs[dev].pvid[pi(dev, n)] = 99
+# AlliedWare Plus: a trunk without a native VLAN has PVID 0 (no PVID; template 7.0-15), on a spare port of the 1F switch
+devs['access-sw01'].trunks[pi('access-sw01', 'port1.0.13')] = [10, 20]
+devs['access-sw01'].pvid[pi('access-sw01', 'port1.0.13')] = 0
 for dev, n, vlan in (('access-sw01', 'port1.0.12', 30), ('access-sw02', 'Gi1/0/31', 30),
                      ('access-sw02', 'Gi1/0/32', 30), ('access-sw02', 'Gi1/0/40', 30),
                      ('access-sw02', 'Gi1/0/37', 40), ('edge-sw01', 'Gi0/4', 30)):
@@ -293,8 +301,16 @@ devs['core-sw01'].device = {
 devs['core-sw02'].device = {
     'descr': devs['core-sw01'].device['descr'],
     'entities': [(1, 11, 0, 'c93xx Stack', '', '', ''), (1000, 3, 1, C9300, 'C9300-24T', 'FOC2401X2CD', '17.09.04')]}
-devs['access-sw01'].device = {'descr': 'AlliedWare Plus (TM) 5.5.2-2.1', 'entities': [
-    (1, 3, 0, 'x230-18GP', 'AT-x230-18GP', 'A04882H183900123', '5.5.2-2.1')]}
+# AlliedWare Plus: no chassis, the container "Base" in the stack member, with the model as its name; the two uplinks
+# in SFP slots ("Port Container"), each with a module that names its port: a copper SFP that does not say it is a
+# transceiver (its model) and an SX one (its description) (template 7.0-15)
+devs['access-sw01'].device = {
+    'descr': 'Allied Telesis router/switch, Software (AlliedWare Plus) Version 5.5.2-2.1', 'entities': [
+        (1, 11, 0, 'VCStack', '', '', '', 'x230 Stack'), (2, 11, 1, 'Stack Member', '', '', '', 'x230'),
+        (3, 5, 2, 'Base', '', 'A04882H183900123', '5.5.2-2.1', 'AT-x230-18GP'),
+        (20, 5, 3, 'SFP', '', '', '', 'Port Container'), (21, 5, 3, 'SFP', '', '', '', 'Port Container'),
+        (22, 10, 20, '1000BASE-T', 'AT-SPTX', 'A0A1B2C3D4E5F601', '', 'port1.0.17'),
+        (23, 10, 21, '1000BASE-SX', 'AT-SPSX', 'A0A1B2C3D4E5F602', '', 'port1.0.18')]}
 devs['access-sw02'].device = {
     'descr': IOS_XE.format(train='Gibraltar', image='CAT3K_CAA-UNIVERSALK9-M', version='16.12.10a', fc=1),
     'entities': [(1, 11, 0, 'c38xx Stack', '', '', ''),
@@ -576,12 +592,13 @@ def poe_state(d, idx):
 
 
 def poe_ports(d):
-    """[(ifIndex, port number of POWER-ETHERNET-MIB)] of the PoE ports: the 1G ports that are not uplinks."""
+    """[(ifIndex, port number of POWER-ETHERNET-MIB)] of the PoE ports: the 1G ports that are not uplinks (trunks of
+    all VLANs; the trunks to the APs and a spare trunk are PoE ports)."""
     if not getattr(d, 'poe', None):
         return []
+    uplinks = {i for i, v in getattr(d, 'trunks', {}).items() if set(v) == set(ALL_VLANS)}
     return [(idx, n) for n, (idx, nm, _d, sp) in enumerate(d.ports, 1)
-            if sp <= 1000 and not nm.startswith('Te') and idx not in getattr(d, 'trunks', {}).keys() - set(
-                i for i in d.nbrs if any(x['caps'] & 0x10 for x in d.nbrs[i]))]
+            if sp <= 1000 and not nm.startswith('Te') and idx not in uplinks]
 
 
 def detail_walk_text(d):
@@ -650,7 +667,8 @@ def device_walk_text(d, roots=None):
     dv = getattr(d, 'device', None) or {}
     L = ['.1.3.6.1.2.1.1.1.0 = STRING: "%s"' % dv.get('descr', 'LinkLens test switch'),
          '.1.3.6.1.2.1.1.5.0 = STRING: "%s.example.local"' % d.name]
-    for idx, cls, parent, descr, model, serial, sw in dv.get('entities', []):
+    for idx, cls, parent, descr, model, serial, sw, *name in dv.get('entities', []):
+        L += ['.1.3.6.1.2.1.47.1.1.1.1.7.%d = STRING: "%s"' % (idx, name[0])] if name else []
         L += ['.1.3.6.1.2.1.47.1.1.1.1.2.%d = STRING: "%s"' % (idx, descr),
               '.1.3.6.1.2.1.47.1.1.1.1.4.%d = INTEGER: %d' % (idx, parent),
               '.1.3.6.1.2.1.47.1.1.1.1.5.%d = INTEGER: %d' % (idx, cls),
@@ -662,10 +680,11 @@ def device_walk_text(d, roots=None):
     return '\n'.join(L)
 
 
-# the OIDs of the device items (tools/build_template.py DEVICE_OIDS / SERIAL_OIDS, template 7.0-13)
+# the OIDs of the device items (tools/build_template.py DEVICE_OIDS / SERIAL_OIDS, template 7.0-15)
 ENT = '1.3.6.1.2.1.47.1.1.1.1.'
-DEVICE_ROOTS = {'1.3.6.1.2.1.1.1', '1.3.6.1.2.1.1.5'} | {ENT + c for c in ('2', '4', '5', '10', '13')}
+DEVICE_ROOTS = {'1.3.6.1.2.1.1.1', '1.3.6.1.2.1.1.5'} | {ENT + c for c in ('2', '4', '5', '7', '10', '13')}
 SERIAL_ROOTS = {'1.3.6.1.2.1.1.5'} | {ENT + c for c in ('4', '5', '11', '13')}
+DOM_ROOTS = {ENT + c for c in ('2', '4', '7', '13')}
 
 
 def dom_walk_text(d):
@@ -697,6 +716,8 @@ def dom_walk_text(d):
                       '.1.3.6.1.2.1.99.1.1.1.5.%d = INTEGER: 1' % (module + j)]
     L += ['.1.3.6.1.2.1.26.2.2.1.2.%d.1.1 = INTEGER: %d' % (idx, jack)
           for idx, jack in sorted(getattr(d, 'jacks', {}).items())]
+    # the entities of the device identity (as the walk of linklens.dom has them: transceivers in their slots)
+    L += [x for x in device_walk_text(d).split('\n') if x.split(' = ')[0].lstrip('.').rsplit('.', 1)[0] in DOM_ROOTS]
     L.append('.1.3.6.1.2.1.1.3.0 = Timeticks: (123456) 0:20:34.56')
     return '\n'.join(L)
 
@@ -831,6 +852,13 @@ def portlist_hex(bridge_ports, n_ports):
     return ' '.join('%02X' % b for b in octets)
 
 
+def caps_text(caps, octets):
+    """lldpRemSysCapEnabled as net-snmp prints it: 2 octets (Hex-STRING), or 1 octet, as text when it is printable."""
+    if octets == 1:
+        return 'STRING: "%s"' % chr(caps) if 32 <= caps < 127 and chr(caps) not in '"\\' else 'Hex-STRING: %02X ' % caps
+    return 'Hex-STRING: %02X 00' % caps
+
+
 def walk_text(d):
     L = ['.1.3.6.1.2.1.1.5.0 = STRING: "%s.example.local"' % d.name]
     for idx, nm, descr, sp in d.ports:
@@ -873,11 +901,11 @@ def walk_text(d):
     if not v2:
         L += ['.%s.1.0 = INTEGER: 4' % loc, '.%s.2.0 = Hex-STRING: %s' % (loc, hexs(d.mac)),
               '.%s.3.0 = STRING: "%s.example.local"' % (loc, d.name)]
-    for idx, nm, descr, sp in d.ports:
-        lp = idx
+    for k, (idx, nm, descr, sp) in enumerate(d.ports, 1):
+        lp = k if d.local_mode == 'number' else idx
         if v2:
             pass
-        elif d.local_mode == 'name':
+        elif d.local_mode in ('name', 'number'):
             L += ['.%s.7.1.2.%d = INTEGER: 5' % (loc, lp), '.%s.7.1.3.%d = STRING: "%s"' % (loc, lp, nm)]
         else:
             L += ['.%s.7.1.2.%d = INTEGER: 7' % (loc, lp), '.%s.7.1.3.%d = STRING: "%d"' % (loc, lp, lp)]
@@ -895,7 +923,7 @@ def walk_text(d):
             L += ['.%s.%d.%s = STRING: "%s"' % (rem, col(8), sfx, n['port_desc']),
                   '.%s.%d.%s = STRING: "%s"' % (rem, col(9), sfx, n['sysname']),
                   '.%s.%d.%s = STRING: "demo device %s"' % (rem, col(10), sfx, n['sysname']),
-                  '.%s.%d.%s = Hex-STRING: %02X 00' % (rem, col(12), sfx, n['caps'])]
+                  '.%s.%d.%s = %s' % (rem, col(12), sfx, caps_text(n['caps'], d.caps_octets))]
             if n['ip']:
                 L += ['.%s.%s.1.4.%s = INTEGER: 2' % (man, sfx, n['ip'])]
     return '\n'.join(L)
@@ -1352,6 +1380,12 @@ def check_network(model):
             a1['port1.0.17']['tagged_vlans']) == ('10,20', '10,20,30,40,99', '', '10,20,30,40,99'), \
         (a2['Gi1/0/1']['tagged_vlans'], a2['Te1/1/1']['tagged_vlans'], a2['Gi1/0/31']['tagged_vlans'])
     assert a2['Gi1/0/41']['admin'] == 2 and a1['port1.0.16']['admin'] == 2 and a2['Gi1/0/30']['speed'] == 100e6
+    # AlliedWare Plus (template 7.0-15): a trunk without a native VLAN (PVID 0) has no PVID, its tagged VLANs stay;
+    # the LLDP local ports are port numbers (not ifIndexes), the capabilities of the neighbors one octet
+    assert (a1['port1.0.13']['pvid'], a1['port1.0.13']['tagged_vlans']) == (None, '10,20'), a1['port1.0.13']
+    caps = {n['sysname']: n['caps'] for p in a1.values() for n in p['nbrs']}
+    assert (caps['ap-1f-01'], caps['SEP00AABB0102'], caps['prn-1f-01'], caps['core-sw01.example.local']) == (
+        ['wlan'], ['bridge', 'phone'], ['station'], ['bridge']), caps
     assert a2['Te1/1/1']['alias'] == 'TRUNK to core-sw01 Te1/1/4'
     # topology: core pair, both cores to the 16-port, core-sw01 to the 48-port, 8-port behind the 48-port
     assert len(between('core-sw01', 'core-sw02')) == 2, 'core<->core must be deduplicated to 2 links'
@@ -1531,6 +1565,9 @@ def check_port_details(api, model, checks):
                                               'tx_dbm': -2.2}, extras('core-sw02', 'Te1/1/3')
     # the transceiver (template 7.0-12): from ENTITY-MIB (core-sw01), else the fiber connector of MAU-MIB (core-sw02)
     assert extras('core-sw02', 'Te1/1/1')['xcvr'] == 'LC' and 'xcvr' not in extras('core-sw01', 'Gi1/0/1')
+    # AlliedWare Plus (template 7.0-15): modules in SFP slots, a copper one by its model, an SX one by its description
+    assert [extras('access-sw01', n).get('xcvr') for n in ('port1.0.16', 'port1.0.17', 'port1.0.18')] == [
+        None, 'AT-SPTX', '1000BASE-SX']
     assert 'lag' not in extras('core-sw01', 'Te1/1/1') and extras('core-sw01', 'Te1/1/1')['rx_dbm'] == -2.1
     # half duplex, blocked port, weak light; a port without a link has neither duplex nor a spanning tree state
     assert extras('access-sw02', 'Gi1/0/30')['duplex'] == 'half'
@@ -1663,6 +1700,23 @@ def check_find(api, model):
     assert [(o['switch'], o['port'], o['count'], o['uplink']) for o in f['others']] == [
         ('core-sw01', 'Gi1/0/1', 10, True), ('core-sw02', 'Gi1/0/1', 10, True), ('access-sw02', 'Te1/1/1', 17, True),
         ('edge-sw01', 'Gi0/8', 52, True)] and f['others_more'] == 0, f
+    res_phone = res
+    assert [(n['switch'], n['port'], n['name'], n['host']) for n in res['neighbors']] == \
+        [('access-sw01', 'port1.0.2', 'SEP00AABB0102', None)] and res['nbrs'] > 40, res['neighbors']
+    # LLDP / CDP neighbors not in Zabbix: by system name (a part of it, case ignored), management address, chassis ID;
+    # found also where no MAC address table or ARP table has them
+    res = pm.find_endpoints(api, by_id, 'AP-1F')
+    assert res['results'] == [] and [(n['switch'], n['port'], n['name'], n['ip'], n['proto'], n['host'])
+                                     for n in res['neighbors']] == \
+        [('access-sw01', 'port1.0.1', 'ap-1f-01', '10.0.99.11', 'lldp', None)], res
+    assert [n['name'] for n in pm.find_endpoints(api, by_id, '10.0.99.11')['neighbors']] == ['ap-1f-01']
+    assert [n['name'] for n in pm.find_endpoints(api, by_id, '00:11:22:33:01')['neighbors']] == ['ap-1f-01']
+    assert [n['name'] for n in pm.find_endpoints(api, by_id, '10.0.99.')['neighbors']] == \
+        ['ap-1f-01', 'ap-2f-01', 'ap-2f-02', 'ap-mtg-01']
+    # a Zabbix host seen as a neighbor of the other switches (by its system name and its Zabbix host name)
+    res = pm.find_endpoints(api, by_id, 'core-sw02')
+    assert {(n['switch'], n['host']['name']) for n in res['neighbors']} == \
+        {('core-sw01', 'core-sw02'), ('access-sw01', 'core-sw02')}, res['neighbors']
     res = pm.find_endpoints(api, by_id, 'file-srv')             # a Zabbix host: by its address in the ARP tables
     f = res['results'][0]
     assert (res['kind'], f['ip'], f['host'], f['switch'], f['port']) == \
@@ -1682,13 +1736,17 @@ def check_find(api, model):
     assert res['kind'] == 'ip' and len(res['results']) > 10 and not res['truncated'] \
         and [x['ip'] for x in res['results']] == sorted((x['ip'] for x in res['results']), key=pm.ip_num), res
     assert pm.find_endpoints(api, by_id, 'ff:ff:ff:00:00:01')['results'] == []
-    assert pm.find_endpoints(api, by_id, '')['results'] == []
+    assert pm.find_endpoints(api, by_id, 'ff:ff:ff:00:00:01')['neighbors'] == []
+    assert pm.find_endpoints(api, by_id, '')['results'] == [] and pm.find_endpoints(api, by_id, '')['nbrs'] == 0
     fa = pm.build_parser().parse_args(['find', '00aabb000102', '-o', os.path.join(DEMO, 'find.csv')])
     assert pm.cmd_find(fa, api) == 0
     with open(fa.output, encoding='utf-8-sig') as fcsv:
         lines = fcsv.read().splitlines()
     assert lines[0] == 'MAC,IP address,Zabbix host,Switch,Port,Description (ifAlias),PVID,Addresses on the port,' \
-        'Other ports' and lines[1].startswith('00:aa:bb:00:01:02,,,access-sw01,port1.0.2,'), lines[:2]
+        'Other ports,Neighbor' and lines[1].startswith('00:aa:bb:00:01:02,,,access-sw01,port1.0.2,'), lines[:2]
+    # the phone is also the LLDP neighbor of its port: a row of its own, with its name and port in "Neighbor"
+    assert len(lines) == 3 and lines[2].startswith('00:aa:bb:00:01:02,,,access-sw01,port1.0.2,') \
+        and lines[2].endswith(',SEP00AABB0102 (' + res_phone['neighbors'][0]['port_id'] + ')'), lines
     fa = pm.build_parser().parse_args(['find', 'ff:ff:ff:00:00:01'])
     assert pm.cmd_find(fa, api) == 3
     pa = pm.build_parser().parse_args(['path', '192.168.60.5', '8.8.8.8', '-o', os.path.join(DEMO, 'path.csv')])
@@ -1744,10 +1802,16 @@ def check_discovery(api, model):
     """Both editions: the network devices not in Zabbix (neighbors that work as a switch / router), registered."""
     core1 = next(h['hostid'] for h in model['hosts'] if h['name'] == 'core-sw01')
     cand = pm.discover(model)
+    # switches and routers first, then the hosts that announce a MAC address as port ID (ESXi) and access points
     assert [(c['ip'], c['name'], c['from'], c['from_port'], c['seen']) for c in cand] == [
+        ('203.0.113.2', 'isp-gw01', 'core-sw01', 'Gi1/0/21', 1),
         ('10.0.2.21', 'esxi01', 'core-sw01', 'Gi1/0/11', 2), ('10.0.2.22', 'esxi02', 'core-sw01', 'Gi1/0/12', 2),
-        ('10.0.2.23', 'esxi03', 'core-sw01', 'Gi1/0/13', 2),
-        ('203.0.113.2', 'isp-gw01', 'core-sw01', 'Gi1/0/21', 1)], cand
+        ('10.0.2.23', 'esxi03', 'core-sw01', 'Gi1/0/13', 2)], cand
+    assert pm.discover_later({'caps': ['bridge', 'wlan'], 'port_subtype': 5}) \
+        and pm.discover_later({'caps': ['bridge', 'router'], 'port_subtype': 3}) \
+        and not pm.discover_later({'caps': ['bridge', 'router'], 'port_subtype': 5}) \
+        and not pm.discover_later({'caps': ['router'], 'port_subtype': 7}) \
+        and not pm.discover_later({'caps': ['bridge'], 'proto': 'cdp'})
     assert pm.is_candidate({'hostid': None, 'mgmt_ip': '10.0.0.9', 'caps': ['bridge', 'wlan']}) \
         and not pm.is_candidate({'hostid': None, 'mgmt_ip': '10.0.0.9', 'caps': ['bridge', 'phone']}) \
         and not pm.is_candidate({'hostid': None, 'mgmt_ip': '10.0.0.9', 'caps': ['router', 'station']})
@@ -1769,20 +1833,20 @@ def check_discovery(api, model):
         {'macro': '{$LINKLENS.CISCO.FDB.OPTIONS}', 'value': '-l authPriv -u lab -A s3cret', 'type': '0',
          'description': ''},
         {'macro': '{$LINKLENS.CISCO.FDB.OPTIONS:"x"}', 'value': '-A s3cret', 'type': '0', 'description': ''}]
-    created, errors = pm.register(api, cand[3:], dry_run=True)
+    created, errors = pm.register(api, cand[:1], dry_run=True)
     assert [c['name'] for c in created] == ['isp-gw01'] and not errors and not api.created, created
     da = pm.build_parser().parse_args(['discover', '--register', '--match', '^(isp|esxi0[12])',
                                        '-o', os.path.join(DEMO, 'discover.csv')])
-    assert pm.cmd_discover(da, api) == 0 and [h['host'] for h in api.created] == ['esxi01', 'esxi02', 'isp-gw01']
+    assert pm.cmd_discover(da, api) == 0 and [h['host'] for h in api.created] == ['isp-gw01', 'esxi01', 'esxi02']
     with open(da.output, encoding='utf-8-sig') as fcsv:
         lines = fcsv.read().splitlines()
     os.remove(da.output)
     assert lines[0] == 'Management IP,Name,Chassis ID,Capabilities,System description,Host,Port' \
-        and lines[3] == '203.0.113.2,isp-gw01,isp-gw01-chassis,router,demo device isp-gw01,core-sw01,Gi1/0/21', \
+        and lines[1] == '203.0.113.2,isp-gw01,isp-gw01-chassis,router,demo device isp-gw01,core-sw01,Gi1/0/21', \
         lines
     # disabled, the groups / template / proxy of the switch, its SNMP version and port without the community (the
     # macro {$SNMP_COMMUNITY} of the switch is not copied either), no macro that can hold credentials
-    nh = api.created[2]
+    nh = api.created[0]
     assert nh['host'] == 'isp-gw01' and nh['status'] == 1 and nh['groups'] == [{'groupid': '1'}] \
         and nh['templates'] == [{'templateid': '10001'}] \
         and nh['tags'] == [{'tag': 'linklens', 'value': 'discovered'}] \
@@ -1800,7 +1864,7 @@ def check_discovery(api, model):
     # once they are hosts they are no candidates (the neighbors resolve by address, disabled hosts too); a name that
     # is taken
     assert [c['name'] for c in pm.discover(pm.LinkLensRepository(api).load())] == ['esxi03']
-    created, errors = pm.register(api, [dict(cand[0], ip='10.0.2.21', name='isp-gw01')])
+    created, errors = pm.register(api, [dict(cand[1], ip='10.0.2.21', name='isp-gw01')])
     assert not created and len(errors) == 1 and errors[0].startswith('10.0.2.21: '), errors
 
 

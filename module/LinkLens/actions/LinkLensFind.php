@@ -8,7 +8,8 @@ use Modules\LinkLens\Lib\EndpointFinder;
 
 /**
  * Find tab of the module page: the switch ports where the devices matching a MAC address, an IP address or a Zabbix
- * host name are connected (lib/EndpointFinder.php). Read only, with the permissions of the user.
+ * host name are connected, from the MAC address tables, the ARP tables and the LLDP / CDP neighbors
+ * (lib/EndpointFinder.php). Read only, with the permissions of the user.
  */
 class LinkLensFind extends JsonAction {
 
@@ -28,7 +29,8 @@ class LinkLensFind extends JsonAction {
 		$this->respondData(function (): array {
 			$views = $this->scopeViews();
 
-			return (new EndpointFinder($views->repository(), $views->scopeHosts()))->find($this->getInput('q', ''));
+			return (new EndpointFinder($views->repository(), $views->scopeHosts(), $views->statsAll()))
+				->find($this->getInput('q', ''));
 		});
 	}
 }

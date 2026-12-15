@@ -8,7 +8,10 @@
  * (linklens.arp[N]) of the hosts in scope. The template keeps the addresses of the ports with at most 64 of them
  * (LIST_MAX of template/src/fdb.js; the ports with more lead to further switches): a device is found on the
  * ports that list its address, the port with the fewest addresses first, ports with an LLDP / CDP neighbor (links
- * between switches) last. Mirrors find_endpoints() of cli/linklens_cli.py and LOCAL.find of linklens.js.
+ * between switches) last. A device that sends LLDP / CDP is also found on the ports that have it as a neighbor, by
+ * its system name, management address or chassis / port ID (a MAC address): also when no MAC address table or ARP
+ * table has it (a switch behind a link aggregation, a device whose address no router in scope has seen).
+ * Mirrors find_endpoints() of cli/linklens_cli.py and find() of tests/demo_server.js.
  */
 
 namespace Modules\LinkLens\Lib;
@@ -27,10 +30,13 @@ final class EndpointFinder {
 	private LinkLensRepository $repo;
 	/** hostid => scope row */
 	private array $scope;
+	/** hostid => statistics of the port table (LinkLensRepository::stats()): the hosts without neighbors are not read */
+	private array $stats;
 
-	public function __construct(LinkLensRepository $repo, array $scope) {
+	public function __construct(LinkLensRepository $repo, array $scope, array $stats = []) {
 		$this->repo = $repo;
 		$this->scope = $scope;
+		$this->stats = $stats;
 	}
 
 	/**
@@ -82,34 +88,76 @@ final class EndpointFinder {
 	}
 
 	/**
+	 * An LLDP / CDP neighbor matches a search ($kind, $value of classify()): its management address (or the start of
+	 * it), its chassis ID or port ID as a MAC address (or a part of one), its system name (a part of it, case ignored)
+	 * or the address of a Zabbix host with that name ($name_ips: address => true).
+	 */
+	public static function neighborMatches(array $nbr, string $kind, string $value, array $name_ips = []): bool {
+		$ip = (string) ($nbr['mgmt_ip'] ?? '');
+		if ($kind === 'ip' || $kind === 'ipprefix') {
+			return $ip !== '' && ($kind === 'ip' ? $ip === $value : strncmp($ip, $value, strlen($value)) === 0);
+		}
+		if ($kind === 'mac') {
+			foreach ([$nbr['chassis_id'] ?? '', $nbr['port_id'] ?? ''] as $id) {
+				$hex = MacTables::macHex($id);
+				if ($hex !== '' && (strlen($value) === 12 ? $hex === $value : self::macHasPart($hex, $value))) {
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		return mb_stripos((string) ($nbr['sysname'] ?? ''), $value) !== false
+			|| ($ip !== '' && array_key_exists($ip, $name_ips));
+	}
+
+	/**
 	 * The ports where the devices matching $q are connected.
 	 *
+	 * @param bool $neighbors  also the ports with a matching LLDP / CDP neighbor ("neighbors")
+	 *
 	 * @return array ['kind' => 'ip' | 'mac' | 'name', 'results' => [row, ...], 'truncated' => more than RESULT_MAX
-	 *               addresses, 'tables' => hosts with a MAC address table, 'arp' => addresses in the ARP tables]
+	 *               addresses, 'tables' => hosts with a MAC address table, 'arp' => addresses in the ARP tables,
+	 *               'neighbors' => [neighbor row, ...], 'nbr_truncated' => more than RESULT_MAX of them, 'nbrs' =>
+	 *               LLDP / CDP neighbors gone through]
 	 *   row: ['mac' => "aa:bb:cc:dd:ee:ff", 'ip' => ARP address | '', 'host' => ['hostid', 'name'] | null (the
 	 *        Zabbix host with that address), 'hostid', 'switch', 'ifindex', 'port', 'alias', 'pvid', 'count'
 	 *        (addresses on the port), 'uplink' (the port has an LLDP / CDP neighbor that is not the device with the
 	 *        address itself: the address is seen through that neighbor),
 	 *        'others' => [['hostid', 'switch', 'ifindex', 'port', 'count', 'uplink'], ...] (further ports that list
 	 *        the address, at most OTHERS_MAX), 'others_more' => those left out]
+	 *   neighbor row: ['hostid', 'switch', 'ifindex', 'port', 'alias' (the port where the neighbor is seen), 'name'
+	 *        (system name), 'chassis_id', 'port_id', 'port_desc', 'ip' (management address), 'proto' (lldp | cdp),
+	 *        'host' => ['hostid', 'name'] | null (the Zabbix host with that address)], in hostid and ifIndex order
 	 */
-	public function find(string $q): array {
+	public function find(string $q, bool $neighbors = true): array {
 		[$kind, $value] = self::classify($q);
 		// the hosts in hostid order: which addresses are kept when there are too many does not depend on the scope
 		$hids = array_map('strval', array_keys($this->scope));
 		usort($hids, static fn(string $a, string $b): int => (int) $a <=> (int) $b);
 		$arp = self::arpTable($hids);
 		$out = ['kind' => $kind === 'ipprefix' ? 'ip' : $kind, 'results' => [], 'truncated' => false, 'tables' => 0,
-			'arp' => count($arp)
+			'arp' => count($arp), 'neighbors' => [], 'nbr_truncated' => false, 'nbrs' => 0
 		];
 		if ($value === '') {
 			return $out;
 		}
 
-		$hits = $this->listingPorts($hids, self::wantedAddresses($kind, $value, $arp), $value, $out);
-		if (!$hits) {
-			return $out;
+		$name_ips = $kind === 'name' ? self::hostAddresses($value) : [];
+		$hits = $this->listingPorts($hids, self::wantedAddresses($kind, $value, $arp, $name_ips), $value, $out);
+		if ($hits) {
+			$this->addressRows($hits, $arp, $out);
 		}
+		if ($neighbors) {
+			$this->neighborRows($hids, $kind, $value, $name_ips, $out);
+		}
+
+		return $out;
+	}
+
+	/** The rows of the addresses found ($hits of listingPorts()) in $out['results'], by IP address. */
+	private function addressRows(array $hits, array $arp, array &$out): void {
 		$ports = $this->portsOf($hits);
 		$ip_hosts = self::hostsOfAddresses(array_values(array_intersect_key($arp, $hits)));
 		foreach ($hits as $mac => $places) {
@@ -122,8 +170,51 @@ final class EndpointFinder {
 			[$a['ip'] === '', (int) sprintf('%u', ip2long($a['ip'] ?: '0.0.0.0')), $a['mac']]
 				<=> [$b['ip'] === '', (int) sprintf('%u', ip2long($b['ip'] ?: '0.0.0.0')), $b['mac']]
 		);
+	}
 
-		return $out;
+	/**
+	 * The ports of the hosts in scope ($hids, in hostid order) with an LLDP / CDP neighbor that matches the search, in
+	 * $out['neighbors'] (at most RESULT_MAX; $out['nbr_truncated'] when more), the neighbors gone through in
+	 * $out['nbrs']. The hosts whose statistics count no neighbor are not read.
+	 */
+	private function neighborRows(array $hids, string $kind, string $value, array $name_ips, array &$out): void {
+		$hosts = [];
+		foreach ($hids as $hostid) {
+			if (!array_key_exists($hostid, $this->stats) || (int) ($this->stats[$hostid]['nbrs'] ?? 0) > 0) {
+				$hosts[$hostid] = $this->scope[$hostid];
+			}
+		}
+		$rows = [];
+		foreach (LinkLensRepository::batches($hosts, $this->stats, false) as $batch) {
+			$tables = LinkLensRepository::neighborPorts(array_map('strval', array_keys($batch)));
+			foreach (array_keys($batch) as $hostid) {
+				foreach ($tables[$hostid] ?? [] as $port) {
+					foreach ($port['nbrs'] as $nbr) {
+						$out['nbrs']++;
+						if (!self::neighborMatches($nbr, $kind, $value, $name_ips)) {
+							continue;
+						}
+						if (count($rows) >= self::RESULT_MAX) {
+							$out['nbr_truncated'] = true;
+							continue;
+						}
+						$rows[] = ['hostid' => (string) $hostid, 'switch' => (string) $this->scope[$hostid]['name'],
+							'ifindex' => (int) $port['ifindex'], 'port' => (string) $port['name'],
+							'alias' => (string) ($port['alias'] ?? ''), 'name' => (string) ($nbr['sysname'] ?? ''),
+							'chassis_id' => (string) ($nbr['chassis_id'] ?? ''), 'port_id' => (string) ($nbr['port_id'] ?? ''),
+							'port_desc' => (string) ($nbr['port_desc'] ?? ''), 'ip' => (string) ($nbr['mgmt_ip'] ?? ''),
+							'proto' => (string) ($nbr['proto'] ?? '') ?: 'lldp'
+						];
+					}
+				}
+			}
+		}
+		$ip_hosts = self::hostsOfAddresses(array_column($rows, 'ip'));
+		foreach ($rows as &$row) {
+			$row['host'] = $ip_hosts[$row['ip']] ?? null;
+		}
+		unset($row);
+		$out['neighbors'] = $rows;
 	}
 
 	/** The ARP tables of the hosts: MAC address (12 hex digits) => IPv4 address. */
@@ -136,12 +227,33 @@ final class EndpointFinder {
 		return $arp;
 	}
 
+	/** The interface addresses of the Zabbix hosts whose name contains $name: address => true. */
+	private static function hostAddresses(string $name): array {
+		$ips = [];
+		foreach (API::Host()->get([
+			'output' => ['hostid'],
+			'selectInterfaces' => ['ip'],
+			'search' => ['name' => $name, 'host' => $name],
+			'searchByAny' => true,
+			'limit' => self::RESULT_MAX
+		]) as $host) {
+			foreach ($host['interfaces'] as $interface) {
+				if ($interface['ip'] !== '') {
+					$ips[$interface['ip']] = true;
+				}
+			}
+		}
+
+		return $ips;
+	}
+
 	/**
 	 * The addresses looked for (MAC address => true) of a search ($kind, $value of classify()): those the ARP tables
-	 * give an IP address (or the start of one) or the address of a Zabbix host with that name, or the MAC address
-	 * itself; null for a part of a MAC address (every address that contains it is looked for: macHasPart()).
+	 * give an IP address (or the start of one) or the address of a Zabbix host with that name ($name_ips of
+	 * hostAddresses()), or the MAC address itself; null for a part of a MAC address (every address that contains it
+	 * is looked for: macHasPart()).
 	 */
-	private static function wantedAddresses(string $kind, string $value, array $arp): ?array {
+	private static function wantedAddresses(string $kind, string $value, array $arp, array $name_ips): ?array {
 		if ($kind === 'ip' || $kind === 'ipprefix') {
 			return array_fill_keys(array_keys(array_filter($arp, static fn(string $ip): bool => $kind === 'ip'
 				? $ip === $value
@@ -149,21 +261,8 @@ final class EndpointFinder {
 			)), true);
 		}
 		if ($kind === 'name') {
-			$ips = [];
-			foreach (API::Host()->get([
-				'output' => ['hostid'],
-				'selectInterfaces' => ['ip'],
-				'search' => ['name' => $value, 'host' => $value],
-				'searchByAny' => true,
-				'limit' => self::RESULT_MAX
-			]) as $host) {
-				foreach ($host['interfaces'] as $interface) {
-					$ips[$interface['ip']] = true;
-				}
-			}
-
 			return array_fill_keys(array_keys(array_filter($arp,
-				static fn(string $ip): bool => array_key_exists($ip, $ips)
+				static fn(string $ip): bool => array_key_exists($ip, $name_ips)
 			)), true);
 		}
 

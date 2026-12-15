@@ -20,7 +20,7 @@ class LinkLensLayoutDelete extends JsonAction {
 
 	protected function doAction(): void {
 		try {
-			$output = (new LayoutStore())->delete($this->getInput('name'), Access::user())
+			$output = (new LayoutStore())->delete(trim($this->getInput('name')), Access::user())
 				? ['deleted' => true]
 				: ['error' => ['messages' => [I18n::t('Cannot delete layout file.')]]];
 		}

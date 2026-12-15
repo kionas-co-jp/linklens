@@ -726,7 +726,7 @@
 				mutate(() => { L.notes.push(n); updateMembership(n.id, n.x, n.y); });
 				select({kind: 'note', id: n.id});
 			}
-			else {
+			else if (Object.prototype.hasOwnProperty.call(TYPES, kind)) {	// a device type (not any text dropped)
 				const count = L.custom_nodes.filter((n) => n.type === kind).length + 1;
 				const n = {id: uid('c:'), type: kind, label: tr(TYPES[kind].label) + ' ' + count, sub: '', x: snap(x), y: snap(y), color: ''};
 				mutate(() => { L.custom_nodes.push(n); updateMembership(n.id, n.x, n.y); });
@@ -1145,22 +1145,24 @@
 			return s.kind === 'area' ? areaPanel(t) : notePanel(t);
 		}
 
-		// ports of a host for the "bind to a port" select
+		// ports of a host for the "bind to a port" select; the answer for a host chosen before another one is dropped
 		async function fillPorts(sel, hostid, current) {
 			sel.hidden = false;
 			sel.disabled = true;
+			sel.dataset.host = hostid;
 			sel.innerHTML = `<option value="">${esc(tr('Loading...'))}</option>`;
+			const stale = () => !sel.isConnected || sel.dataset.host !== String(hostid);
 			let ports = ed.portsCache[hostid];
 			if (!ports) {
 				try {
 					ports = ed.portsCache[hostid] = (await st.ctx.api('ports', {hostid})).ports;
 				}
 				catch (e) {
-					sel.innerHTML = `<option value="">${esc(e.message)}</option>`;
+					if (!stale()) sel.innerHTML = `<option value="">${esc(e.message)}</option>`;
 					return;
 				}
 			}
-			if (!sel.isConnected) return;
+			if (stale()) return;
 			sel.innerHTML = '<option value="">-</option>' + ports.filter((p) => p.show).map((p) =>
 				`<option value="${esc(p.ifindex)}"${String(p.ifindex) === String(current) ? ' selected' : ''}>${esc(p.name)}</option>`).join('');
 			sel.disabled = false;
@@ -1361,6 +1363,7 @@
 			snapshotPositions();
 			const payload = Object.assign(clone(st.layout), {scope: st.ctx.scope || {}});
 			const base = name === ed.current && ed.currentMeta ? ed.currentMeta.updated : 0;
+			const pick = ed.pick;	// another layout shown before the answer: it stays as it is
 			try {
 				let r;
 				try {
@@ -1371,12 +1374,13 @@
 					if (!confirm(tr('Another user ({user}) has updated this layout. Overwrite?', {user: err.updated_by || '?'}))) return false;
 					r = await ed.api.save(name, payload, base, true);
 				}
+				ed.layouts = await ed.api.list();
+				if (ed.pick !== pick) { core.updateBars(); toast(tr('Saved "{name}"', {name})); return true; }
 				ed.current = name;
 				ed.currentMeta = {updated: r.updated, updated_by: r.updated_by};
 				ed.savedJson = layoutJson(st.layout);
 				st.knownIds = new Set(Object.keys(st.layout.nodes));
 				localStorage.setItem(lastKey(), name);
-				ed.layouts = await ed.api.list();
 				core.draw(); core.updateBars();
 				toast(tr('Saved "{name}"', {name}));
 				return true;
@@ -1390,9 +1394,11 @@
 		// the map stays as it is, as an unsaved automatic layout
 		async function removeLayout() {
 			if (!ed.current || !ownsLayout(ed.current) || !confirm(tr('Delete layout "{name}"?', {name: ed.current}))) return;
+			const pick = ed.pick;	// another layout shown before the answer: it stays as it is
 			try {
 				await ed.api.remove(ed.current);
 				ed.layouts = await ed.api.list();
+				if (ed.pick !== pick) { core.updateBars(); toast(tr('Deleted')); return; }
 				ed.current = ''; ed.currentMeta = null;
 				ed.savedJson = '';
 				st.knownIds = null;

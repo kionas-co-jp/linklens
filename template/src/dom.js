@@ -26,6 +26,10 @@
 //     (Juniper, without " @ ..."), the model "10G_BASE_SR_SFP" (H3C / HPE Comware), "Xcvr for Ethernet2" with the model
 //     "SFP-1G-T" (Arista); some devices describe the slot ("40G QSFP+ port", "SFP+,10G/1G cage"), also when it is
 //     empty. Not the modules and chassis with several ports ("PIC: 10x 1GE(LAN) SFP", "52-port SFP+"), the sensors.
+//   ENTITY-MIB: else the model or description of the entity of a port in an entity whose description names a
+//     transceiver (Allied Telesis: "AT-SP10TM", a 10GBASE-T module in the slot "SFP-PLUS").
+//   else HH3C-TRANSCEIVER-INFO-MIB hh3cTransceiverType (by ifIndex): "1000_BASE_LX_SFP" (H3C / HPE Comware without the
+//     transceivers in ENTITY-MIB; template 7.0-17)
 //   else MAU-MIB ifJackType: a fiber connector ("LC", "SC", ...) or an SFP+ direct attach cable ("SFP+ DA") (HPE,
 //     H3C). It may be an empty slot.
 var SIZE_MAX = 60000;      // Zabbix keeps at most 65,535 bytes of a text value
@@ -37,7 +41,7 @@ var OID = {
     jnxRx: '1.3.6.1.4.1.2636.3.60.1.1.1.1.5.', jnxTx: '1.3.6.1.4.1.2636.3.60.1.1.1.1.7.',
     jnxLaneRx: '1.3.6.1.4.1.2636.3.60.1.2.1.1.6.', jnxLaneTx: '1.3.6.1.4.1.2636.3.60.1.2.1.1.8.',
     hpTx: '1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.14.', hpRx: '1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.15.',
-    ifName: '1.3.6.1.2.1.31.1.1.1.1.', ifDescr: '1.3.6.1.2.1.2.2.1.2.'
+    ifName: '1.3.6.1.2.1.31.1.1.1.1.', ifDescr: '1.3.6.1.2.1.2.2.1.2.', h3cType: '1.3.6.1.4.1.25506.2.70.1.1.1.2.'
 };
 
 var vals = {}, types = {}, last = null;
@@ -79,7 +83,7 @@ function put(x, field, dbm) {
 }
 
 // ---------- entities: children, the interface of an entity, the interfaces by name ----------
-var children = {}, aliasIf = {}, byName = {}, k;
+var children = {}, aliasIf = {}, byName = Object.create(null), k;     // byName: by the names of the device
 for (k in vals) {
     if (k.indexOf(OID.entIn) === 0) {
         var parent = String(intVal(vals[k]));
@@ -198,29 +202,93 @@ for (k in vals) {
 for (k in out) { if (out[k].rx === 0 && out[k].tx === 0) { delete out[k]; } }
 
 // ---------- transceivers ----------
+// Also the Cisco part numbers GLC-... (SFP) and QDD-... (QSFP-DD), and the types Cisco IOS XE gives a transceiver: "GE T",
+// "GE LX", "10GE SR", "10GE CU3M" (a direct attach cable), "10G AOC2M" (an active optical cable)
 var RE_XCVR = new RegExp('(^|[^a-z])(q?sfp(\\+|28|56|-?dd)?|xfp|gbic|cfp[248]?|osfp)([^a-z]|$)' +
-    '|\\d+g?[-_ ]?base[-_]?(sx|lx|lh|zx|ex|bx|sr|lr|er|zr|lrm|fx)(\\d|[^a-z]|$)', 'i');
+    '|\\d+g?[-_ ]?base[-_]?(sx|lx|lh|zx|ex|bx|sr|lr|er|zr|lrm|fx)(\\d|[^a-z]|$)|(^|[^a-z])(glc|qdd)-' +
+    '|(^|\\s)(\\d+(/\\d+)?)?g(b|be|e)? (t|sx|lx|lh|zx|ex|bx[du]?|[sledzf]r\\d*|lrm|cu\\d+(\\.\\d+)?m|aoc\\d+(\\.\\d+)?m)' +
+    '(-s)?(\\s|$)', 'i');
 var RE_NOT = /(^|\D)\d+\s*x\s*\d|(^|\D)\d+[- ]?ports?([^a-z]|$)|sensor|temperature|voltage|bias/i;
-function xcvrText(s) {
+// a part number (the model, one word) may hold "4X10G": a breakout cable ("QSFP-4X10G-AOC3M"), no module with ports
+var RE_NOT_MODEL = /(^|\D)\d+[- ]?ports?([^a-z]|$)|sensor|temperature|voltage|bias/i;
+function xcvrText(s, model) {
     s = s.replace(/\s+(@|for\s).*$/i, '').replace(/\s+/g, ' ').trim();
-    return RE_XCVR.test(s) && !RE_NOT.test(s) ? s.substring(0, 40) : '';
+    var not = model && !/\s/.test(s) ? RE_NOT_MODEL : RE_NOT;
+    return RE_XCVR.test(s) && !not.test(s) ? cut40(s) : '';
+}
+var NONE = /^(|n\/?a|none|unknown|unspecified)$/i;
+// at most 40 characters, cut at a comma or a space ("1000BASE-LX/LH SFP transceiver module, MMF/SMF, 1310nm, DOM":
+// "1000BASE-LX/LH SFP transceiver module")
+function cut40(s) {
+    if (s.length <= 40) { return s; }
+    var c = s.substring(0, 41), at = c.lastIndexOf(',');
+    if (at < 10) { at = c.lastIndexOf(' '); }
+    return (at >= 10 ? c.substring(0, at) : c.substring(0, 40)).replace(/[\s,;:(\-]+$/, '');
+}
+// the text of a transceiver entity: its description or model when one names a transceiver, else the model of an entity
+// that calls itself a transceiver ("Transceiver(slot:1-port:25)" with the model "LTF8501-BC+": Cisco NX-OS)
+function entXcvr(e) {
+    var t = xcvrText(strVal(OID.entDescr + e)) || xcvrText(strVal(OID.entModel + e), true);
+    if (t !== '' || !/^transceiver\b/i.test(strVal(OID.entDescr + e))) { return t; }
+    var md = strVal(OID.entModel + e).replace(/\s+/g, ' ').trim();
+    return NONE.test(md) ? '' : cut40(md);
+}
+// the interface of the entity of a transceiver: its own, the one of the entity it is in or of the entity above that
+// (Cisco IOS XR: port > "slot mau" > "module mau"), else the one entity in it with an interface when it has a model,
+// a transceiver (Cisco IOS XE routers: "GE LX" with the model "GLC-LH-SMD" holds the port "GigabitEthernet0/0/0"), not
+// a slot (Allied Telesis: the container "QSFP" holds the port of the module in it)
+function xcvrPort(e) {
+    var a = e;
+    for (var level = 0; level < 3 && a !== 'null' && a !== '0'; level++) {
+        if (aliasIf[a] !== undefined) { return aliasIf[a]; }
+        a = String(intVal(vals[OID.entIn + a]));
+    }
+    if (NONE.test(strVal(OID.entModel + e))) { return undefined; }
+    var ch = children[e] || [], found = null;
+    for (var j = 0; j < ch.length; j++) {
+        if (aliasIf[ch[j]] === undefined || aliasIf[ch[j]] === found) { continue; }
+        if (found !== null) { return undefined; }
+        found = aliasIf[ch[j]];
+    }
+    return found === null ? undefined : found;
 }
 var xcvr = {}, e;
 for (k in vals) {
     if (k.indexOf(OID.entIn) !== 0) { continue; }
     e = k.substring(OID.entIn.length);
     if (vals[OID.std + '1.' + e] !== undefined || vals[OID.cisco + '1.' + e] !== undefined) { continue; }  // a sensor
-    var text = xcvrText(strVal(OID.entDescr + e)) || xcvrText(strVal(OID.entModel + e));
+    var text = entXcvr(e);
     if (text === '') { continue; }
-    var px = aliasIf[e] !== undefined ? aliasIf[e] : aliasIf[String(intVal(vals[k]))];
+    var px = xcvrPort(e);
     if (px === undefined) { px = portByName(strVal(OID.entName + e) + ' ' + strVal(OID.entDescr + e), true); }
     if (px !== null && px !== undefined && xcvr[px] === undefined) { xcvr[px] = text; }
 }
 // entities without entPhysicalContainedIn: a port entity with its own entAliasMappingIdentifier
 for (e in aliasIf) {
     if (xcvr[aliasIf[e]] === undefined && vals[OID.entIn + e] === undefined) {
-        var own = xcvrText(strVal(OID.entDescr + e)) || xcvrText(strVal(OID.entModel + e));
+        var own = entXcvr(e);
         if (own !== '') { xcvr[aliasIf[e]] = own; }
+    }
+}
+// a transceiver that does not say it is one, in a slot that does: the entity of a port (entAliasMappingIdentifier, or
+// it names the port) in an entity whose description names a transceiver (Allied Telesis AlliedWare Plus: "port1.0.25"
+// with the description "10GBASE-TM" and the model "AT-SP10TM", in the container "SFP-PLUS"; template 7.0-15): its
+// model, else its description
+for (k in vals) {
+    if (k.indexOf(OID.entIn) !== 0) { continue; }
+    e = k.substring(OID.entIn.length);
+    if (vals[OID.std + '1.' + e] !== undefined || vals[OID.cisco + '1.' + e] !== undefined) { continue; }  // a sensor
+    if (xcvrText(strVal(OID.entDescr + String(intVal(vals[k])))) === '') { continue; }
+    var pe = aliasIf[e] !== undefined ? aliasIf[e] : portByName(strVal(OID.entName + e), true);
+    if (pe === null || pe === undefined || xcvr[pe] !== undefined) { continue; }
+    var mt = strVal(OID.entModel + e).replace(/\s+/g, ' ').trim(), dt = strVal(OID.entDescr + e).replace(/\s+/g, ' ').trim();
+    var it = !NONE.test(mt) ? mt : dt;
+    if (!NONE.test(it) && !RE_NOT.test(it)) { xcvr[pe] = cut40(it); }
+}
+for (k in vals) {
+    if (k.indexOf(OID.h3cType) === 0) {
+        var hx = k.substring(OID.h3cType.length), ht = strVal(k).replace(/\s+/g, ' ').trim();
+        if (/^\d+$/.test(hx) && xcvr[hx] === undefined && !NONE.test(ht) && /\d/.test(ht)) { xcvr[hx] = cut40(ht); }
     }
 }
 var JACK = {8: 'SC', 9: 'MIC', 10: 'ST', 12: 'MT-RJ', 14: 'LC', 16: 'SFP+ DA'};

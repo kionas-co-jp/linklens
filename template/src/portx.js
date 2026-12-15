@@ -9,7 +9,9 @@
 //    half duplex>, "trunc": <ports left out for the size>}
 //   lag: name of the link aggregation the port is a member of
 //        (IEEE8023-LAG-MIB dot3adAggPortAttachedAggID / SelectedAggID, CISCO-PAGP-MIB pagpGroupIfIndex, else
-//        IF-MIB ifStackStatus: the ports below an interface of ifType ieee8023adLag)
+//        IF-MIB ifStackStatus: the ports below an interface of ifType ieee8023adLag). An aggregator that is an
+//        Ethernet port not attached to itself is the number of the aggregation (APRESIA: 1 for the first one): the
+//        n-th interface of ifType ieee8023adLag, left out without one.
 //   dx:  EtherLike-MIB dot3StatsDuplexStatus 2 half, 3 full (unknown: left out)
 //   stp: BRIDGE-MIB dot1dStpPortState 2 blocking, 3 listening, 4 learning, 5 forwarding, 6 broken (disabled: left
 //        out). The state of a link aggregation is given to its members. Cisco PVST+: the state in VLAN 1 only.
@@ -84,7 +86,19 @@ function isUp(x) { return intVal(vals[OID.oper + x]) === 1; }
 function nameOf(x) { return strVal(OID.ifName + x) || strVal(OID.ifDescr + x) || String(x); }
 
 // ---------- link aggregation: member ifIndex -> aggregation ifIndex ----------
-var lagOf = {}, members = {};
+var lagOf = {}, members = {}, lagTypes = [], selfAgg = {};
+for (var kt in vals) {
+    if (kt.indexOf(OID.ifType) === 0 && intVal(vals[kt]) === LAG_TYPE) { lagTypes.push(parseInt(kt.substring(OID.ifType.length), 10)); }
+    else if (kt.indexOf(OID.aggAtt) === 0 && kt.substring(OID.aggAtt.length) === String(intVal(vals[kt]))) {
+        selfAgg[kt.substring(OID.aggAtt.length)] = true;
+    }
+}
+lagTypes.sort(function (a, b) { return a - b; });
+// the aggregator of IEEE8023-LAG-MIB as an ifIndex: an Ethernet port that is not an aggregator of its own is a number
+function aggIfIndex(agg) {
+    if (agg === null || !ETHERNET[intVal(vals[OID.ifType + agg])] || selfAgg[String(agg)]) { return agg; }
+    return agg >= 1 && agg <= lagTypes.length ? lagTypes[agg - 1] : null;
+}
 function setLag(member, agg) {
     if (agg === null || agg <= 0 || String(agg) === String(member) || lagOf[member] !== undefined) { return; }
     lagOf[member] = agg;
@@ -92,9 +106,9 @@ function setLag(member, agg) {
 }
 var c, r;
 c = column(OID.aggAtt);
-for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
+for (r = 0; r < c.length; r++) { setLag(c[r][0], aggIfIndex(intVal(c[r][1]))); }
 c = column(OID.aggSel);
-for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
+for (r = 0; r < c.length; r++) { setLag(c[r][0], aggIfIndex(intVal(c[r][1]))); }
 c = column(OID.pagp);
 for (r = 0; r < c.length; r++) { setLag(c[r][0], intVal(c[r][1])); }
 // ifStackStatus <higher>.<lower>: the interfaces below a link aggregation (and the ports below these: Junos puts

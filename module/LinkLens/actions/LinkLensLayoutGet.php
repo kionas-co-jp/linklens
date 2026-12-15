@@ -29,7 +29,7 @@ class LinkLensLayoutGet extends JsonAction {
 		try {
 			$store = new LayoutStore();
 			$output = $this->hasInput('name')
-				? $this->layoutOutput($store, $this->getInput('name'))
+				? $this->layoutOutput($store, trim($this->getInput('name')))
 				: ['layouts' => array_map([self::class, 'withoutUsers'], $store->list(Access::user()))];
 		}
 		catch (\Throwable $e) {

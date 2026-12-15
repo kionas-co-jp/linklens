@@ -421,11 +421,17 @@ html[theme^="hc-"] .pmx-area-box{stroke-width:2.5}
 		return out;
 	}
 
-	// (an entry whose id is such a name gets a new one, as an entry without id)
+	// (an entry whose id is such a name gets a new one, as an entry without id; so does an id of another kind, which
+	// could be the one of a device of the map, "h:...", and an id of an entry before)
 	function pickList(src, spec, need, prefix) {
+		const seen = new Set();
 		return (Array.isArray(src) ? src.slice(0, 2000) : []).map((o) => pick(o, spec))
 			.filter((o) => need.every((k) => has(o, k)))
-			.map((o) => (has(o, 'id') && !protoKey(o.id) ? o : Object.assign(o, {id: uid(prefix)})));
+			.map((o) => {
+				if (!has(o, 'id') || protoKey(o.id) || !o.id.startsWith(prefix) || seen.has(o.id)) o.id = uid(prefix);
+				seen.add(o.id);
+				return o;
+			});
 	}
 
 	// a layout from the server, a file or the undo history; name / updated / updated_by are not kept
@@ -1176,12 +1182,20 @@ html[theme^="hc-"] .pmx-area-box{stroke-width:2.5}
 
 		// ---------------------------------------------------------------- VLANs
 		// name of a VLAN from the switches (the first that names it), '' without
+		// the name of a VLAN: the first host that names it. Made once per data (setData()): the VLAN choice asks for
+		// every VLAN of the map (up to 4094) after each edit
+		let vlanNameMap = null, vlanNameData = null;
 		function vlanName(v) {
-			for (const h of (st.data && st.data.hosts) || []) {
-				const n = h.vlan_names && h.vlan_names[v];
-				if (n) return String(n);
+			if (vlanNameData !== st.data) {
+				vlanNameData = st.data;
+				vlanNameMap = new Map();
+				for (const h of (st.data && st.data.hosts) || []) {
+					for (const k in h.vlan_names || {}) {
+						if (h.vlan_names[k] && !vlanNameMap.has(k)) vlanNameMap.set(k, String(h.vlan_names[k]));
+					}
+				}
 			}
-			return '';
+			return vlanNameMap.get(String(v)) || '';
 		}
 
 		// the VLANs of the map: of the switches' ports and of the ends of the lines, sorted

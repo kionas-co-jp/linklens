@@ -8,3 +8,5 @@ tests/demo/
 # runtime layout storage of the frontend module (keep the access guard only)
 module/LinkLens/data/*
 !module/LinkLens/data/.htaccess
+# SNMP walks of real devices (cli/linklens_snmpdump.sh)
+linklens-walk/

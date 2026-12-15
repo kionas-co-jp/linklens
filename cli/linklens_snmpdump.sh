@@ -4,9 +4,10 @@
 #
 # LinkLens for Zabbix - the SNMP values of a device, for a problem report.
 #
-# Reads, in one run, every SNMP value LinkLens reads from the device and the private MIB of its maker, and writes them
-# to linklens-walk.txt: attach that file to the report. Run it where Zabbix monitors the device from (the Zabbix
-# server, or the proxy). Needs snmpbulkwalk (Net-SNMP: net-snmp-utils on RHEL, snmp on Debian / Ubuntu).
+# Reads, in one run, every SNMP value LinkLens reads from the device, the private MIB of its maker and the routing
+# table of RFC 1213 (ipRouteTable, for devices without IP-FORWARD-MIB), and writes them to linklens-walk.txt: attach
+# that file to the report. Run it where Zabbix monitors the device from (the Zabbix server, or the proxy). Needs
+# snmpbulkwalk (Net-SNMP: net-snmp-utils on RHEL, snmp on Debian / Ubuntu).
 #
 #   sh linklens_snmpdump.sh -v2c -c public 192.0.2.10
 #   sh linklens_snmpdump.sh -v3 -l authPriv -u zabbix -a SHA -A <auth> -x AES -X <priv> 192.0.2.10
@@ -34,6 +35,11 @@ OUT=${LINKLENS_DUMP_OUT:-linklens-walk.txt}
 MAX=${LINKLENS_DUMP_MAX:-20000}
 PER=${LINKLENS_DUMP_SUBTREE_TIME:-60}
 TOTAL=${LINKLENS_DUMP_TIME:-300}
+for v in "LINKLENS_DUMP_MAX=$MAX" "LINKLENS_DUMP_SUBTREE_TIME=$PER" "LINKLENS_DUMP_TIME=$TOTAL"; do
+    case ${v#*=} in
+        '' | *[!0-9]*) echo "${v%%=*}: 数を指定してください / a number: ${v#*=}" >&2; exit 2 ;;
+    esac
+done
 START=$(date +%s)
 
 # timeout(1) of coreutils, or of BusyBox (older ones: timeout -t SECONDS); without it, the line limit only
@@ -42,7 +48,7 @@ elif timeout -t 1 true 2>/dev/null; then LIMIT="timeout -t $PER"
 else LIMIT=""
 fi
 
-# BEGIN OIDS (the OIDs the template reads)
+# BEGIN OIDS (the OIDs the template reads, and DUMP_EXTRA_OIDS)
 OIDS="
 1.0.8802.1.1.2.1.3
 1.0.8802.1.1.2.1.4
@@ -52,6 +58,12 @@ OIDS="
 1.3.6.1.2.1.2.2.1
 1.3.6.1.2.1.4.20.1.2
 1.3.6.1.2.1.4.20.1.3
+1.3.6.1.2.1.4.21.1.1
+1.3.6.1.2.1.4.21.1.2
+1.3.6.1.2.1.4.21.1.7
+1.3.6.1.2.1.4.21.1.8
+1.3.6.1.2.1.4.21.1.9
+1.3.6.1.2.1.4.21.1.11
 1.3.6.1.2.1.4.22.1.2
 1.3.6.1.2.1.4.22.1.4
 1.3.6.1.2.1.4.24.3
@@ -71,6 +83,7 @@ OIDS="
 1.3.6.1.2.1.15.3.1.1
 1.3.6.1.2.1.15.3.1.2
 1.3.6.1.2.1.15.3.1.9
+1.3.6.1.2.1.16.19.2
 1.3.6.1.2.1.17.1.4.1.2
 1.3.6.1.2.1.17.2.15.1.3
 1.3.6.1.2.1.17.4.3.1
@@ -102,13 +115,35 @@ OIDS="
 1.3.6.1.4.1.9.9.402.1.2.1.11
 1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.14
 1.3.6.1.4.1.11.2.14.11.5.1.82.1.1.1.1.15
+1.3.6.1.4.1.11.2.36.1.1.2.9
+1.3.6.1.4.1.171.12.1.1.12
+1.3.6.1.4.1.171.12.11.1.9.4.1.17
+1.3.6.1.4.1.890.1.15.3.1.6
+1.3.6.1.4.1.890.1.15.3.1.11
+1.3.6.1.4.1.890.1.15.3.1.12
 1.3.6.1.4.1.1182.2.3.13.1.4
 1.3.6.1.4.1.1182.2.3.13.1.5
 1.3.6.1.4.1.1182.2.3.13.1.7
+1.3.6.1.4.1.1991.1.1.1.1.2
+1.3.6.1.4.1.2011.5.25.42.2.1.3.1.4
+1.3.6.1.4.1.2272.1.4.2
+1.3.6.1.4.1.2636.3.1.2
+1.3.6.1.4.1.2636.3.1.3
 1.3.6.1.4.1.2636.3.60.1.1.1.1.5
 1.3.6.1.4.1.2636.3.60.1.1.1.1.7
 1.3.6.1.4.1.2636.3.60.1.2.1.1.6
 1.3.6.1.4.1.2636.3.60.1.2.1.1.8
+1.3.6.1.4.1.4526.10.1.1.1.4
+1.3.6.1.4.1.6027.3.10.1.2.2.1.12
+1.3.6.1.4.1.8691.602.1.1.2.2.1
+1.3.6.1.4.1.8691.602.1.1.2.2.3
+1.3.6.1.4.1.11863.6.1.1.5
+1.3.6.1.4.1.11863.6.1.1.6
+1.3.6.1.4.1.11863.6.1.1.8
+1.3.6.1.4.1.14988.1.1.4.4
+1.3.6.1.4.1.14988.1.1.7.3
+1.3.6.1.4.1.25506.2.70.1.1.1.2
+1.3.6.1.4.1.36673.100.1.2.1.1.3
 1.3.111.2.802.1.1.13.1
 "
 # END OIDS
@@ -166,10 +201,10 @@ walk() {  # walk <oid> <options...>: the subtree with numeric OIDs, at most MAX 
         }'
 }
 
-# the large tables, walked last: MAC address table, ARP / IP-MIB neighbors, routes
+# the large tables, walked last: MAC address table, ARP / IP-MIB neighbors, routes (IP-FORWARD-MIB, RFC 1213)
 large() {
     case "$1" in
-        1.3.6.1.2.1.17.4.3*|1.3.6.1.2.1.17.7.1.2.2*|1.3.6.1.2.1.4.22*|1.3.6.1.2.1.4.35*|1.3.6.1.2.1.4.24.4*|1.3.6.1.2.1.4.24.7*) return 0 ;;
+        1.3.6.1.2.1.17.4.3*|1.3.6.1.2.1.17.7.1.2.2*|1.3.6.1.2.1.4.22*|1.3.6.1.2.1.4.35*|1.3.6.1.2.1.4.24.4*|1.3.6.1.2.1.4.24.7*|1.3.6.1.2.1.4.21.*) return 0 ;;
     esac
     return 1
 }

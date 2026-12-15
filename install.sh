@@ -159,7 +159,7 @@ cleanup() {  # on a failure while replacing a module: the previous version is pu
     dest=${REPLACING%%|*}
     if [ "$status" != 0 ] && [ -n "$RETIRED" ] && [ -d "$RETIRED" ] && [ ! -e "$dest" ]; then
         if [ -d "$STAGING/data" ] && [ ! -e "$RETIRED/data" ]; then mv "$STAGING/data" "$RETIRED/data" || true; fi
-        mv "$RETIRED" "$dest" && restored=1
+        mv "$RETIRED" "$dest" && restored=1 && rmdir "${RETIRED%/*}" 2>/dev/null || true
     fi
     [ -z "$STAGING" ] || rm -rf "$STAGING"
     if [ "$status" != 0 ] && [ -n "$REPLACING" ]; then
@@ -210,9 +210,10 @@ install_module() {
         return 0
     fi
     mkdir -p "$parent"
-    STAGING=$parent/.$name.new.$$  # same file system: the module is replaced by one rename
-    rm -rf "$STAGING"
-    cp -R "$HERE/module/$name" "$STAGING"
+    # same file system: the module is replaced by one rename. mktemp: a new directory of its own (mode 700 until the
+    # chmod below), never one or a link that somebody else put there
+    STAGING=$(mktemp -d "$parent/.$name.new.XXXXXX")
+    cp -R "$HERE/module/$name/." "$STAGING"
     # data/ of the package holds only .htaccess; a checkout used by a frontend may hold its layouts too
     [ ! -d "$STAGING/data" ] || find "$STAGING/data" -mindepth 1 ! -name .htaccess -exec rm -rf {} +
     if [ "$name" = LinkLens ]; then
@@ -240,7 +241,7 @@ install_module() {
         done
         rm -rf "$STAGING"
     else
-        RETIRED=$parent/.$name.old.$$
+        RETIRED=$(mktemp -d "$parent/.$name.old.XXXXXX")/$name
         mv "$dest" "$RETIRED"
         if [ -d "$RETIRED/data" ]; then
             rm -rf "$STAGING/data"
@@ -248,7 +249,7 @@ install_module() {
         fi
         mv "$STAGING" "$dest"
         STAGING=''
-        rm -rf "$RETIRED"
+        rm -rf "${RETIRED%/*}"
     fi
     STAGING='' REPLACING='' RETIRED=''
 }
@@ -312,7 +313,7 @@ setup_zabbix() {
         [ -z "$template" ] || echo "    + template.get; configuration.import $template (if Zabbix does not have the template, has an older version or lacks items of it)"
         return 0
     fi
-    if LL_JA=$JA LL_INSECURE=$INSECURE LL_TEMPLATE=$template python3 - "$@" <<'EOF'; then TEMPLATE_DONE=${template:+1}
+    if LL_JA=$JA LL_INSECURE=$INSECURE LL_TEMPLATE=$template python3 -I - "$@" <<'EOF'; then TEMPLATE_DONE=${template:+1}
 import json, os, re, ssl, sys, tempfile, time, urllib.error, urllib.request
 
 ja = os.environ.get('LL_JA') == '1'
@@ -320,6 +321,16 @@ url = os.environ['ZABBIX_URL'].rstrip('/')
 if not url.endswith('api_jsonrpc.php'):
     url += '/api_jsonrpc.php'
 ctx = ssl._create_unverified_context() if os.environ.get('LL_INSECURE') == '1' else None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is refused: it would carry the API token (Authorization) to the address it names."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, 'redirected to %s: give that URL as ZABBIX_URL' % newurl,
+                                     headers, fp)
+
+
+opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), NoRedirect)
 failed = False
 
 
@@ -337,7 +348,7 @@ def call(method, params, auth=True, timeout=30):
     if auth:
         headers['Authorization'] = 'Bearer ' + os.environ['ZABBIX_TOKEN']
     req = urllib.request.Request(url, body, headers)
-    with urllib.request.urlopen(req, context=ctx, timeout=timeout) as r:
+    with opener.open(req, timeout=timeout) as r:
         res = json.load(r)
     if 'error' in res:
         raise ValueError('%s: %s %s' % (method, res['error'].get('message'), res['error'].get('data')))
@@ -437,8 +448,8 @@ def template(path):
         now = after.get(m['macro'])
         if now and m['type'] == now['type'] and m.get('value') is not None and m['value'] != now.get('value'):
             call('usermacro.update', {'hostmacroid': now['hostmacroid'], 'value': m['value']})
-            say('マクロ %s の値はそのままです: %s (このパッケージの既定値: %s)' % (m['macro'], m['value'], now.get('value')),
-                'macro %s keeps its value %s (default of this package: %s)' % (m['macro'], m['value'], now.get('value')))
+            # not the value: a macro can hold SNMPv3 pass phrases ({$LINKLENS.CISCO.FDB.OPTIONS})
+            say('マクロ %s の値はそのままです' % m['macro'], 'macro %s keeps its value' % m['macro'])
 
 
 try:

@@ -339,6 +339,9 @@ The devices are those that announce a switch or router (LLDP: Bridge / Router, C
 and virtualization hosts with a virtual switch (such as ESXi) are included. Devices that announce a telephone or a
 station are not, even when they announce a bridge too (an IP phone with a PC port).
 
+The list has the switches and routers first, then the access points (devices that announce a WLAN access point) and the
+virtualization hosts (devices that announce a MAC address as port ID), each in the order of their management addresses.
+
 The host is added to **Data collection > Hosts** with the status "Disabled", and the SNMP credentials (community, SNMPv3
 credentials) of the switch are not copied.
 
@@ -411,7 +414,7 @@ Open **Monitoring > Port map** and choose host groups and hosts.
   duplex or blocked by spanning tree. Hover over a port to see its link aggregation, duplex, spanning tree state, PoE,
   transceiver and optical levels.
   The model of the device is shown next to the host name (with the number of members of a stack, e.g. "C9300-48P ×2").
-  Hover over it to see the serial number, the software version and the system description (sysDescr). Click it to keep
+  Hover over it to see the serial number (of every member of a stack), the software version and the system description (sysDescr). Click it to keep
   this open and select and copy its text (click elsewhere or press Escape to close it). On the map, the tooltip of a
   device shows its model.
   The button next to the filter (an icon of two chevrons) opens or closes the connection list of every device on the
@@ -463,7 +466,9 @@ Open **Monitoring > Port map** and choose host groups and hosts.
 - **Find**: enter a MAC address (or a part of one), an IP address or a host name to see the switch port the device is
   connected to. LinkLens searches the MAC address tables and the ARP tables and shows the port with the fewest addresses
   (the one closest to the device); the other ports where the MAC address was seen (ports between switches, ...) are in
-  the "Other ports" column.
+  the "Other ports" column. A device that sends LLDP / CDP is also shown on the ports that see it as a neighbor: it is
+  found by its system name (or a part of it), management address or chassis ID (MAC address), also when it is not a
+  host in Zabbix.
   - **Path between two addresses**: enter a source and a destination IPv4 address to see the devices on the path with
     the next hop, route and protocol of each, following the routing tables. The trace stops at a device whose routing
     table is not in Zabbix.
@@ -520,28 +525,30 @@ Zabbix server stops, so size it for the total number of monitored ports.
   devices with traffic at the time of polling appear. The MAC address table of Cisco IOS / IOS XE is read only after the
   setup in [MAC address table of Cisco IOS / IOS XE](#mac-address-table-of-cisco-ios--ios-xe).
 - VLANs are read from Q-BRIDGE-MIB and from Cisco's CISCO-VTP-MIB / CISCO-VLAN-MEMBERSHIP-MIB. Devices that return
-  neither have no VLAN data.
+  neither have no VLAN data. On Juniper (Junos) only the PVID is shown.
 - The front panel is a diagram of the ports the device returns over SNMP. Their arrangement can be changed ("Front
   panel layout"); the kind of port (RJ45, SFP, ...) is not shown. A combo port, used either as RJ45 or as SFP, is one
   port: the device returns it as one.
   A built-in switching hub that is one interface, as LAN1 of a Yamaha RTX, is shown as the ports of the hub, "LAN1.1",
-  "LAN1.2", ... (from Yamaha's own MIB). Only the link state is known per port of the hub: the traffic, the utilization
-  and the rows of the port list are those of the interface (LAN1).
+  "LAN1.2", ... (from Yamaha's own MIB), on the front panel and in its connection list, and the number of ports counts
+  them one by one. Only the link state is known per port of the hub: the traffic, the utilization and the rows of the
+  port list are those of the interface (LAN1).
 - The transceiver mark (light blue diamond) is shown only on ports for which the device returns the type of the
-  transceiver (ENTITY-MIB), the fiber connector (MAU-MIB) or the optical levels. A port without it is not necessarily
+  transceiver (ENTITY-MIB; H3C / HPE Comware: HH3C-TRANSCEIVER-INFO-MIB), the fiber connector (MAU-MIB) or the optical levels. A port without it is not necessarily
   an RJ45 port (an empty SFP slot, or a device that returns none of these), and on some devices empty SFP slots have
   it too.
 - The port details show what the device returns. The PoE power (W) is available on Cisco only. On Cisco (PVST+), the
   spanning tree state is the one in VLAN 1. Optical levels are shown for devices that return ENTITY-SENSOR-MIB (Cisco,
   Arista, ...), JUNIPER-DOM-MIB or HP-ICF-TRANSCEIVER-MIB.
-- The model is read from the chassis in ENTITY-MIB (entPhysicalModelName). On devices without it, a model at the start
-  of sysDescr or elsewhere in it is shown (Juniper, Arista, Dell, Edgecore, MikroTik, NEC QX, Yamaha, ...); devices with
-  neither show no model. The model is read every hour: it can take up to an hour after linking the template until it
+- The model is read from the chassis in ENTITY-MIB (entPhysicalModelName). On devices without it, the model in the vendor's
+  own MIB (Juniper, TP-Link, Zyxel) or at the start of sysDescr or elsewhere in it is shown (Arista, Dell,
+  Edgecore, MikroTik, NEC QX, Yamaha, APRESIA, Buffalo, ...); Allied Telesis (AlliedWare Plus): the name of its base or chassis in ENTITY-MIB (entPhysicalName). Devices with neither show no model. The model is read every hour: it can take up to an hour after linking the template until it
   is shown.
-- Find searches the MAC address tables of the switches and the ARP tables of the routers / L3 switches monitored in
-  Zabbix. Up to 64 MAC addresses are recorded per port. For a port with 65 or more (a port between switches, for
+- Find searches the MAC address tables and the LLDP / CDP neighbors of the switches and the ARP tables of the routers /
+  L3 switches monitored in Zabbix. Up to 64 MAC addresses are recorded per port. For a port with 65 or more (a port between switches, for
   example) only the number is recorded, so the addresses are not found on that port. On the map, up to 8 devices per
-  port are shown one by one.
+  port are shown one by one. On Huawei (VRP) devices that return the table neither in Q-BRIDGE-MIB nor in BRIDGE-MIB it is read from HUAWEI-L2MAM-MIB. The addresses Allied Telesis (AlliedWare Plus) learns on a link aggregation are recorded
+  on the link aggregation when the device has one only.
 - The path and the OSPF / BGP neighbors are IPv4 only. Most devices do not return the routes of VRFs other than the
   default one. The routing table of a device with more routes than `{$LINKLENS.ROUTE.MAX}` is not read: a path through
   it stops at that device.
@@ -563,7 +570,8 @@ Report security vulnerabilities as described in [SECURITY.md](../SECURITY.md), n
 
 ### Getting the SNMP values
 
-`cli/linklens_snmpdump.sh` reads, in one run, every value LinkLens reads and the private MIB of the maker of the device.
+`cli/linklens_snmpdump.sh` reads, in one run, every value LinkLens reads, the private MIB of the maker of the device and
+the routing table of RFC 1213 (ipRouteTable).
 
 1. Copy `cli/linklens_snmpdump.sh` to where Zabbix monitors the device from (the Zabbix server, or the proxy if the
    device is monitored through one). It needs `snmpbulkwalk` of Net-SNMP (package `net-snmp-utils` on RHEL and

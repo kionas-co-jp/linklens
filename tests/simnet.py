@@ -93,7 +93,8 @@ def walk_to_snmprec(text):
         oid = oid.lstrip('.')
         if typ == 'STRING':
             val = val[1:-1] if val.startswith('"') else val
-            if val and (not val.isprintable() or '|' in val or not val.isascii()):
+            # (as hex also a text with spaces at either end: snmpsim would drop them, " " is an LLDP capability)
+            if val and (not val.isprintable() or '|' in val or not val.isascii() or val != val.strip()):
                 out[oid] = '4x|' + val.encode().hex()
             else:
                 out[oid] = '4|' + val

@@ -45,8 +45,8 @@ class LinkLensPath extends JsonAction {
 
 		$finder = new EndpointFinder($views->repository(), $scope);
 
-		return $output + ['src' => $src, 'dst' => $dst, 'src_at' => $finder->find($src)['results'][0] ?? null,
-			'dst_at' => $finder->find($dst)['results'][0] ?? null, 'routers' => count($addrs), 'tables' => count($routes)
+		return $output + ['src' => $src, 'dst' => $dst, 'src_at' => $finder->find($src, false)['results'][0] ?? null,
+			'dst_at' => $finder->find($dst, false)['results'][0] ?? null, 'routers' => count($addrs), 'tables' => count($routes)
 		];
 	}
 

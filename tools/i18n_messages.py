@@ -346,7 +346,8 @@ MESSAGES = [
     "Where is a device connected?",
     "MAC address, IP address or host name",
     "Search",
-    "Not found. Searched {tables} MAC address tables and {arp} ARP entries.",
+    "Not found. Searched {tables} MAC address tables, {arp} ARP entries and {nbrs} LLDP / CDP neighbors.",
+    "LLDP / CDP neighbors",  # find tab: heading of the ports where the device found is an LLDP / CDP neighbor
     "Only the first {n} are shown.",
     "Seen through a neighbor device",
     "Location history",

@@ -23,8 +23,20 @@ for (var i = 0; i < lines.length; i++) {
     if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
 }
 
+// the 6 characters of a STRING value that are the octets of a MAC address: net-snmp prints an address whose octets are
+// all printable as text ("*ABCDE" = 2a:41:42:43:44:45), with " and \ escaped; else null
+function textOctets(oid) {
+    var raw = String(vals[oid]);
+    if (types[oid] !== 'STRING' || !/^".*"$/.test(raw)) { return null; }
+    var t = raw.substring(1, raw.length - 1).replace(/\\(["\\])/g, '$1');
+    if (t.length !== 6 || /[^\x20-\x7e]/.test(t)) { return null; }
+    var b = [];
+    for (var j = 0; j < 6; j++) { b.push(t.charCodeAt(j).toString(16)); }
+    return b;
+}
+
 // a MAC address as 12 hex digits: Hex-STRING "00 50 56 AA BB CC", or "0:50:56:aa:bb:cc" (PhysAddress display hint
-// with the MIB loaded), else null
+// with the MIB loaded), or the octets as text (textOctets()), else null
 function macOf(oid) {
     var s = String(vals[oid]).replace(/"/g, ''), b;
     if (types[oid] === 'Hex-STRING' || /^\s*[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){5}\s*$/.test(s)) {
@@ -33,7 +45,7 @@ function macOf(oid) {
     else if (/^[0-9A-Fa-f]{1,2}(:[0-9A-Fa-f]{1,2}){5}$/.test(s.replace(/^\s+|\s+$/g, ''))) {
         b = s.replace(/^\s+|\s+$/g, '').split(':');
     }
-    else { return null; }
+    else if (!(b = textOctets(oid))) { return null; }
     if (b.length !== 6) { return null; }
     var mac = '';
     for (var j = 0; j < 6; j++) { mac += (b[j].length === 1 ? '0' : '') + b[j].toLowerCase(); }

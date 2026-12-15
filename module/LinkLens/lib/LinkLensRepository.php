@@ -118,6 +118,43 @@ class LinkLensRepository {
 		return $stats;
 	}
 
+	/**
+	 * The statistics for the summary: a host with a built-in switching hub (Yamaha RTX, linklens.hub: template 7.0-13)
+	 * has the ports of the hub counted one by one, as its front panel draws them (ports, up, down, admin_down:
+	 * PortDetails::hubCounts()); the rest (the rows of the port list, the ports with neighbors) stays per interface.
+	 * Only the hosts with a hub have their port table read.
+	 */
+	public function hubStats(array $stats): array {
+		$hubs = [];
+		foreach (array_chunk(array_keys($stats), 500) as $chunk) {
+			foreach (API::Item()->get([
+				'output' => ['hostid', 'lastvalue', 'lastclock'],
+				'hostids' => $chunk,
+				'filter' => ['key_' => PortDetails::HUB_KEY],
+				'monitored' => true
+			]) as $item) {
+				$json = strpos((string) $item['lastvalue'], '"hub"') !== false && $item['lastclock'] > 0
+					? json_decode((string) $item['lastvalue'], true)
+					: null;
+				foreach (is_array($json['ports'] ?? null) ? $json['ports'] : [] as $ifindex => $raw) {
+					$hub = is_array($raw) && ctype_digit((string) $ifindex) ? PortDetails::fields($raw)['hub'] ?? null : null;
+					if ($hub !== null) {
+						$hubs[$item['hostid']][(int) $ifindex] = $hub;
+					}
+				}
+			}
+		}
+		foreach (array_chunk(array_map('strval', array_keys($hubs)), self::BATCH) as $chunk) {
+			foreach (self::portTables($chunk) as $hostid => $table) {
+				if (isset($stats[$hostid])) {
+					$stats[$hostid] = PortDetails::hubCounts($table['ports'], $hubs[$hostid]) + $stats[$hostid];
+				}
+			}
+		}
+
+		return $stats;
+	}
+
 	/** Same counts as template/src/ports_stats.js, from a port table. */
 	public static function tableStats(array $table): array {
 		$local = is_array($table['local'] ?? null) ? $table['local'] : [];
@@ -457,6 +494,21 @@ class LinkLensRepository {
 		$this->resolveNeighbors($entries, self::chassisIndex($stats), $scope);
 
 		return $entries[$hostid];
+	}
+
+	/**
+	 * The ports with an LLDP / CDP neighbor of the hosts, from their port tables only (no metrics, triggers or
+	 * details): hostid => [port, ...] in ifIndex order (EndpointFinder).
+	 */
+	public static function neighborPorts(array $hostids): array {
+		$out = [];
+		foreach (self::portTables($hostids) as $hostid => $table) {
+			$ports = array_values(array_filter($table['ports'], static fn(array $port): bool => (bool) $port['nbrs']));
+			usort($ports, static fn(array $a, array $b): int => $a['ifindex'] <=> $b['ifindex']);
+			$out[$hostid] = $ports;
+		}
+
+		return $out;
 	}
 
 	/**

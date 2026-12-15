@@ -48,6 +48,69 @@ let r = fdb([
 assert.deepStrictEqual(r.ports, {'10101': '005056aa0001', '10102': [2, ['005056aa0002', '005056aa0003']]});
 assert.strictEqual(r.macs, 3);
 
+// ---- Allied Telesis AlliedWare Plus: devices on its ports with status mgmt(5) (kept), the addresses learned on a
+// link aggregation with port 0 (left out); a static address on a port that is no bridge port nor ifIndex is left out
+r = fdb([
+    '.1.3.6.1.2.1.2.2.1.1.5001 = INTEGER: 5001', '.1.3.6.1.2.1.2.2.1.1.5002 = INTEGER: 5002',
+    '.1.3.6.1.2.1.2.2.1.1.4601 = INTEGER: 4601',
+    '.1.3.6.1.2.1.17.1.4.1.2.1 = INTEGER: 5001', '.1.3.6.1.2.1.17.1.4.1.2.2 = INTEGER: 5002',
+    '.1.3.6.1.2.1.17.1.4.1.2.3 = INTEGER: 4601',
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.78.${mac('00:1a:00:00:02:01')} = INTEGER: 2`,     // neighbor switch on port1.0.2
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.78.${mac('00:1a:00:00:02:01')} = INTEGER: 5`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.78.${mac('00:50:56:cc:00:01')} = INTEGER: 1`,     // PC on port1.0.1
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.78.${mac('00:50:56:cc:00:01')} = INTEGER: 5`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.78.${mac('00:50:56:cc:00:02')} = INTEGER: 0`,     // behind the aggregation
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.78.${mac('00:50:56:cc:00:02')} = INTEGER: 3`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.78.${mac('00:50:56:cc:00:03')} = INTEGER: 3`,     // learned on bridge port 3
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.78.${mac('00:50:56:cc:00:03')} = INTEGER: 3`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.78.${mac('00:1a:00:00:02:99')} = INTEGER: 9`,     // static on port 9: not a port
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.78.${mac('00:1a:00:00:02:99')} = INTEGER: 5`,
+].join('\n'));
+assert.deepStrictEqual(r.ports, {'5001': '005056cc0001', '5002': '001a00000201', '4601': '005056cc0003'});
+// with IEEE8023-LAG-MIB: the device has one link aggregation (4601, bridge port 3): the addresses of port 0 learned
+// there (not its own static ones); a port attached to itself (Buffalo) is no aggregation
+const AWP_LAG = ['.1.2.840.10006.300.43.1.2.1.1.13.5001 = INTEGER: 0', '.1.2.840.10006.300.43.1.2.1.1.13.5003 = INTEGER: 4601',
+    '.1.2.840.10006.300.43.1.2.1.1.13.5004 = INTEGER: 4601', '.1.2.840.10006.300.43.1.2.1.1.13.5005 = INTEGER: 5005'];
+const awp0 = [
+    '.1.3.6.1.2.1.2.2.1.1.5001 = INTEGER: 5001', '.1.3.6.1.2.1.2.2.1.1.4601 = INTEGER: 4601',
+    '.1.3.6.1.2.1.2.2.1.1.4602 = INTEGER: 4602',
+    '.1.3.6.1.2.1.17.1.4.1.2.1 = INTEGER: 5001', '.1.3.6.1.2.1.17.1.4.1.2.3 = INTEGER: 4601',
+    '.1.3.6.1.2.1.17.1.4.1.2.4 = INTEGER: 4602',
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.1.${mac('00:50:56:cc:00:02')} = INTEGER: 0`,      // learned on the aggregation
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.1.${mac('00:50:56:cc:00:02')} = INTEGER: 3`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.78.${mac('00:50:56:cc:00:02')} = INTEGER: 0`,     // the same in another VLAN
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.78.${mac('00:50:56:cc:00:02')} = INTEGER: 3`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.1.${mac('00:50:56:cc:00:04')} = INTEGER: 0`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.1.${mac('00:50:56:cc:00:04')} = INTEGER: 3`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.1.${mac('00:1a:00:00:02:00')} = INTEGER: 0`,      // its own: status self
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.1.${mac('00:1a:00:00:02:00')} = INTEGER: 4`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.2.1.${mac('00:1a:00:00:02:02')} = INTEGER: 0`,      // static: not learned there
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.1.${mac('00:1a:00:00:02:02')} = INTEGER: 5`,
+];
+r = fdb(awp0.concat(AWP_LAG).join('\n'));
+assert.deepStrictEqual(r.ports, {'4601': [2, ['005056cc0002', '005056cc0004']]});
+assert.strictEqual(r.macs, 2);
+// two link aggregations: port 0 says nothing
+r = fdb(awp0.concat(AWP_LAG, ['.1.2.840.10006.300.43.1.2.1.1.13.5006 = INTEGER: 4602']).join('\n'));
+assert.deepStrictEqual(r.ports, {});
+// the aggregation is no bridge port: left out
+r = fdb(awp0.filter((l) => !l.startsWith('.1.3.6.1.2.1.17.1.4.1.2.3 ')).concat(AWP_LAG).join('\n'));
+assert.deepStrictEqual(r.ports, {});
+
+// ---- Huawei VRP (template 7.0-17): no table of Q-BRIDGE-MIB / BRIDGE-MIB, HUAWEI-L2MAM-MIB hwDynFdbPort has the ifIndex
+// (index: address, VLAN, VSI name); not used where Q-BRIDGE-MIB or BRIDGE-MIB has the table
+const hw = (m, vlan, ifx) => `.1.3.6.1.4.1.2011.5.25.42.2.1.3.1.4.${mac(m)}.${vlan}.1.48 = INTEGER: ${ifx}`;
+r = fdb([hw('00:50:56:dd:00:01', 10, 6), hw('00:50:56:dd:00:01', 20, 6), hw('00:50:56:dd:00:02', 10, 7),
+    hw('01:00:5e:00:00:01', 10, 7), '.1.3.6.1.2.1.17.1.4.1.2.1 = INTEGER: 6'].join('\n'));
+assert.deepStrictEqual(r.ports, {'6': '005056dd0001', '7': '005056dd0002'});
+assert.strictEqual(r.macs, 2);
+r = fdb([hw('00:50:56:dd:00:01', 10, 6), `.1.3.6.1.2.1.17.7.1.2.2.1.2.10.${mac('00:50:56:dd:00:09')} = INTEGER: 1`,
+    `.1.3.6.1.2.1.17.7.1.2.2.1.3.10.${mac('00:50:56:dd:00:09')} = INTEGER: 3`, '.1.3.6.1.2.1.17.1.4.1.2.1 = INTEGER: 8'].join('\n'));
+assert.deepStrictEqual(r.ports, {'8': '005056dd0009'});
+r = fdb([hw('00:50:56:dd:00:01', 10, 6), `.1.3.6.1.2.1.17.4.3.1.2.${mac('00:50:56:dd:00:08')} = INTEGER: 1`,
+    `.1.3.6.1.2.1.17.4.3.1.3.${mac('00:50:56:dd:00:08')} = INTEGER: 3`, '.1.3.6.1.2.1.17.1.4.1.2.1 = INTEGER: 8'].join('\n'));
+assert.deepStrictEqual(r.ports, {'8': '005056dd0008'});
+
 // ---- more than 64 addresses: only their number; up to 64: listed (the search finds a device by its address also
 // behind an access point or a small switch); the index with the length 6 before the address (ZyXEL, Aruba CX)
 const many = (count) => {
@@ -74,6 +137,9 @@ r = fdb([
 ].join('\n'));
 assert.deepStrictEqual(r.ports, {'1': '000418d62a47', '2': '7483c2581329'});
 assert.strictEqual(r.unmapped, 1, 'port 32768: no bridge port, no ifIndex');
+r = fdb(['.1.3.6.1.2.1.17.1.4.1.2.1 = INTEGER: 1', '.1.3.6.1.2.1.17.4.3.1.1.1 = STRING: "*ABCDE"',
+    '.1.3.6.1.2.1.17.4.3.1.2.1 = INTEGER: 1'].join('\n'));
+assert.deepStrictEqual(r.ports, {'1': '2a4142434445'}, 'the address as text');
 
 // ---- port numbers that are not bridge ports: the ifIndex itself (Ruijie), else the n-th bridge port (JetStream)
 r = fdb([
@@ -117,6 +183,10 @@ const a = arp([
 ].join('\n'));
 assert.deepStrictEqual(a.m, {'005056aa0001': '10.0.10.21', '005056aa0002': '10.0.10.22', '005056aa0004': '10.0.10.24'});
 assert.strictEqual(a.trunc, 0);
+// an address whose octets are all printable is printed as text, " and \ escaped ("*ABCDE" = 2a:41:42:43:44:45)
+assert.deepStrictEqual(arp(['.1.3.6.1.2.1.4.22.1.2.5.10.0.10.30 = STRING: "*ABCDE"',
+    '.1.3.6.1.2.1.4.22.1.2.5.10.0.10.31 = STRING: "*A\\"B\\\\C"'].join('\n')).m,
+{'2a4142434445': '10.0.10.30', '2a4122425c43': '10.0.10.31'});
 
 // ---- IP addresses (ipAddrTable): mask as IpAddress (with / without MIB) or Hex-STRING, sorted by ifIndex and address;
 // loopback 127/8, 0.0.0.0, link-local and non-contiguous masks left out; /32 kept (the frontend leaves it out); the

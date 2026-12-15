@@ -1,10 +1,136 @@
 # Changelog
 
-## Unreleased
+## 1.5.2 (template 7.0-17)
 
+Import the new template after updating the module.
+
+- Network devices not in Zabbix: the list has the switches and routers first, then the access points and the
+  virtualization hosts (devices that announce a MAC address as LLDP port ID, such as ESXi), each by management address.
+  In a data center the hypervisors could fill the 500 rows of the list before the switches and routers were shown.
+  The CLI command `discover` lists them in the same order.
 - Excel workbook (LinkLens Pro): the sheets of the device list and of the lines between devices are named "Device list"
   and "Cabling" (in Japanese 機器一覧 and 結線表, as in the documents of a network), not "Devices" and "Links". The
   counts on the cover keep their names.
+- Front panel: the connection list of a Yamaha RTX router has the ports of its built-in switching hubs one by one, as
+  the panel draws them ("LAN1.1" .. "LAN1.4"), not one row per hub: an RTX3510 had 4 rows (LAN1 .. LAN4) for its 10
+  ports. The neighbors of a hub are on its one port that is up; when several are up (which one is not known), on a
+  row of the hub itself, before its ports. The traffic of a port of a hub is the one of the hub, marked "(LAN1)". The
+  counts above the tabs (ports, link up, link down) count the ports of the hubs one by one too, as the header of the
+  device does. The port list and its CSV stay one row per interface. Other devices are counted as before.
+- Find: a device that sends LLDP / CDP is found on the ports that see it as a neighbor, by its system name (or a part
+  of it), its management address (or the start of it) or its chassis ID / port ID (a MAC address, or a part of one).
+  The results have a table of their own ("LLDP / CDP neighbors") after the one from the MAC address tables. Before, a
+  device was found only when a MAC address table listed its address on a port, and by IP address or host name only
+  when an ARP table in scope had that address: a device seen by LLDP was often not found, and one not in Zabbix never
+  by its name. The CLI command `find` lists these ports too (column "Neighbor").
+- `cli/linklens_snmpdump.sh` also reads the routing table of RFC 1213 (ipRouteTable: destination, interface, next
+  hop, type, protocol, mask), after the other large tables. It shows whether a device without IP-FORWARD-MIB (Yamaha
+  RTX) has a routing table the path between two addresses could use. The template does not read it.
+- Device: the serial numbers of all members of a stack are shown ("A1, A2"), not only the first member's. The module
+  and the CLI keep up to 200 characters of it (64 before).
+- Page: a refresh of the front panels or the port list left the listeners of the headers that follow the scrolling of
+  the tables drawn before until the next scroll: a page left open on a wall display took more and more memory.
+- Map editor: a port list of a host chosen before another one, answered later, is no longer offered for the other one
+  (a line was bound to a port of the wrong host). Saving or deleting a layout while another one was opened no longer
+  marks the other one as saved under the first name. A text dropped on the map that is not a kind of device is ignored.
+- Layouts: a hand-added device, line, area or note whose id is not one of its kind ("h:12", the id of a device of the
+  map, in a layout imported or saved by hand) or repeats one gets a new id (page, module, CLI): it could take the
+  place of the device. The module refuses a layout text with more than 100,000 objects and arrays or 500,000 values
+  before reading it (a text of 6 MB in tiny objects took hundreds of MB of PHP memory). Super admins can save layouts
+  when other users have saved 500. A layout file that cannot be read has no known owner: only Super admins change or
+  delete it. The subnets of the L3 view named after a device that is not a host (a device found by its MAC address)
+  are checked against the hosts the user can see, as the others. Names with spaces around them are found when a
+  layout is opened or deleted.
+- CSV files: cells that start with = + - @ after spaces, with the full-width ＝ ＋ － ＠ (taken as formulas by
+  Japanese Excel) or with ' are guarded with ' too; reading a CSV for a comparison takes the guard away again (a
+  description "'-test" was reported as changed).
+- Map: the VLAN choice reads the names of the VLANs once per data, not for each VLAN after each edit.
+- install.sh: runs Python in isolated mode (a json.py in the current directory was imported, as root), refuses a
+  redirect of the Zabbix API (it would carry the API token to the address it names), prints the names of the macros
+  it keeps, not their values (SNMPv3 pass phrases), and makes its directories next to the modules with mktemp.
+- CLI: `netbox` follows only next pages on the server of NETBOX_URL (a next page "@other.host/..." was requested on
+  another server, with the token) and stops at a page it read before; `--limit` takes 1 or more; an answer of the
+  Zabbix API without result and error, and a CSV that cannot be read (`diff`) are reported as errors, not as a
+  traceback.
+- `linklens_snmpdump.sh`: a setting that is not a number (LINKLENS_DUMP_TIME, ...) is refused at the start.
+
+Template 7.0-17:
+
+- Bandwidth utilization: a port without speed (ifHighSpeed 0: management ports, bonds) had 100 times its traffic in
+  bits per second as utilization: "High bandwidth usage" fired on it and did not end. It is 0 there.
+- Port table: a local LLDP port named "constructor" or "__proto__" (any case) made the port table item unsupported,
+  and with it the neighbors and the port discovery.
+- ARP and MAC address tables: an address whose octets are all printable characters, which net-snmp prints as text
+  ("*ABCDE"), was left out.
+- Port table: the VLAN port lists are decoded once (twice before, without skipping empty octets): a chassis with 4,094
+  VLANs and 2,000 ports took about 11 s. Neighbors with the same name and port are in one order on every engine.
+  Device: only the first 1,000 characters of sysDescr are read (a much longer text could stop the script).
+- Port discovery: runs again only when the ports it finds change (a port added, renamed, of another speed), not on
+  every link up or down.
+- `linklens_ciscofdb.sh`: SNMPv1 options are refused (snmpbulkwalk cannot use it). When the first two VLANs give no
+  answer and nothing was read, the other VLANs are not tried: the item reports the access needed to the VLANs before
+  the timeout of the item, instead of a timeout.
+
+- Device model, serial number and version, checked with walks of 23 real devices:
+  - Allied Telesis AlliedWare Plus without a stack (x230, x330, x530L, ...): no model, serial number or version was
+    shown. ENTITY-MIB has the base ("Base") there in a module at the top ("Unit"), not in a stack member.
+  - Allied Telesis SwitchBlade x8100: no model or serial number. Its chassis "SBx8100" holds the chassis "AT-SBx8112"
+    with the serial number; the version, on a card only, is taken from sysDescr ("Version 5.5.6-0.1").
+  - NEC QX stack: counted as 1 member (its chassis have no model in ENTITY-MIB), now 3; the description of the chassis
+    ("QX-S5628GT-4X2Q Software Version 7.3.24") is no longer shown as the product name.
+  - APRESIA ("Hitachi Cable Ethernet Switch Apresia3424GT-SS Ver.7.18.01") and Buffalo ("BUFFALO BS-GS2016P"): the
+    model from sysDescr, and the version "Ver.7.18.01".
+- MAC address table: Allied Telesis AlliedWare Plus gives the addresses learned on a link aggregation port 0. When the
+  device has one link aggregation (IEEE8023-LAG-MIB), they are taken as learned there: an edge switch with its uplink
+  over a link aggregation had most of its table left out (x530L: 32 of 35 addresses, x230: 351 of 404). The MAC
+  address table item also walks dot3adAggPortAttachedAggID. With more than one link aggregation they stay left out.
+- Link aggregation: APRESIA gives the number of the aggregation (1) as its aggregator, not its interface: its members
+  were shown in the aggregation "Fastether-1" (port 1). An aggregator that is an Ethernet port not attached to itself is
+  now the n-th interface of type ieee8023adLag.
+- LLDP: a management address 0.0.0.0 (network cards of servers) is none; another address of the neighbor is used.
+- Cisco, checked with the recordings of 112 Cisco devices (IOS, IOS XE, IOS XR, NX-OS, Small Business):
+  - Transceivers: the type was not shown for most transceivers of Cisco IOS XE, IOS XR and NX-OS. Now also the types
+    IOS XE gives ("GE T", "GE LX", "10GE SR", the direct attach cable "10GE CU3M", the active optical cable
+    "10G AOC2M"), the Cisco part numbers GLC-... and QDD-..., the model of a breakout cable ("QSFP-4X10G-AOC3M"), the
+    transceiver that holds its port (IOS XE routers), the one two levels below its port (IOS XR: port > "slot mau" >
+    "module mau"), and the entity "Transceiver(...)" of NX-OS (its model). A description longer than 40 characters is
+    cut at a comma or a space ("1000BASE-LX/LH SFP transceiver module"). Checked against 458 recordings of other
+    vendors: no other transceiver changed.
+  - VLAN: Cisco Small Business (Sx350 / Sx550X, CBS350, Catalyst 1200 / 1300) gives the PVID 1 on access ports of
+    other VLANs and on trunks with another native VLAN: the port tables showed VLAN 1. A PVID of a VLAN the port is no
+    member of, or the PVID 1 on a port that sends VLAN 1 tagged, is now the one VLAN the port sends untagged.
+  - Device: Cisco Small Business stacks (also Eltex MES) were counted with their empty places (4 or 8 members for one
+    switch); IOS XE shows the version without the code name of the release ("16.6.7", not "Everest 16.6.7");
+    IOS XR without ENTITY-MIB had no version ("Version 5.3.4[Default]").
+- Other vendors, checked with the recordings of 660 devices (LibreNMS):
+  - Device model, serial number and version: of the 660 devices, the model of 250 (204 before), the serial number of 145
+    (78) and the version of 282 (78) are now the ones LibreNMS expects. New sources: the vendor MIBs of Juniper
+    (jnxBoxDescr, jnxBoxSerialNo), MikroTik, TP-Link, Zyxel and Moxa, and for the serial number also of Brocade /
+    Ruckus, D-Link, Extreme VOSS, NETGEAR, HPE ProCurve, Dell Force10 and IP Infusion OcNOS; RMON probeSoftwareRev
+    (D-Link) and entPhysicalFirmwareRev (Edgecore and other switches of the ISS family) for the version; and sysDescr in
+    more forms ("Software Version: X", "Version 8.5 (CE6850 V100R005C10)" as "8.5 V100R005", "JUNOS 18.4R3",
+    "TiMOS-B-16.0.R6", "Serial No.: X", "(MODEL: X)", RouterOS and SwOS). A version number or a hash in
+    entPhysicalModelName is no longer shown as the model.
+  - MAC address table: Huawei VRP switches without the table in Q-BRIDGE-MIB and BRIDGE-MIB had none. It is read
+    from HUAWEI-L2MAM-MIB (hwDynFdbPort) there.
+  - VLAN: Juniper Junos gives the ports of a VLAN as a list of its own numbers ("516,517"), not as a port list:
+    wrong ports were shown as members. Its VLAN members and names are no longer read; the PVID is still shown.
+  - Transceivers: the type of a transceiver of H3C / HPE Comware without it in ENTITY-MIB
+    (HH3C-TRANSCEIVER-INFO-MIB hh3cTransceiverType, "1000_BASE_LX_SFP").
+- MAC address table: the addresses of status "mgmt" (static entries) are kept. Allied Telesis AlliedWare Plus reports
+  the devices on its ports so, and most of its table was dropped: of 42 addresses of an x530L 1 was kept, and an LLDP
+  neighbor on an access port was not found by its MAC address. A static address is kept only on a port that is a
+  bridge port or an interface. The addresses AlliedWare Plus learns on a link aggregation have no port (0) and are
+  still left out.
+- LLDP: the capabilities of a neighbor (bridge, router, ...) were lost when the device sends them in one octet that
+  net-snmp prints as text (`STRING: "("` for bridge and router; Allied Telesis AlliedWare Plus). Such neighbors had no
+  capabilities: "Network devices not in Zabbix" did not list them, and the map did not tell switches from routers.
+- Allied Telesis AlliedWare Plus (x530L, x930, ...): no model, serial number or software version was shown. These
+  devices have no chassis in ENTITY-MIB: the model is the name of the container "Base" in the stack member, with the
+  serial number and version there; a stack counts its members. The item `linklens.device` walks entPhysicalName too.
+- Transceivers: a module in an SFP slot that does not say it is a transceiver (Allied Telesis: the 10GBASE-T module
+  AT-SP10TM in the slot "SFP-PLUS") is marked with its model.
+- VLANs: a PVID of 0 (a trunk without a native VLAN, Allied Telesis) is no PVID: shown as "-", not "0".
 
 ## 1.5.1 (template 7.0-14)
 

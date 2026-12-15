@@ -56,6 +56,32 @@ assert.strictEqual(vby['Gi1/0/2'].tagged_vlans, '30');
 assert.strictEqual(vby['Te1/1/1'].tagged_vlans, '10-13');
 assert.strictEqual(vby['Gi1/0/3'].tagged_vlans, null);     // not a bridge port
 
+// A PVID that the PortLists contradict (template 7.0-17). Cisco Small Business: dot1qPvid 1 on an access port of VLAN
+// 120 (no member of VLAN 1) and on a trunk with the native VLAN 99 (VLAN 1 tagged): the VLAN sent untagged. Not a PVID
+// of a VLAN the port sends tagged, other than 1 (BUFFALO: PVID 10, VLAN 10 tagged, marked untagged in VLAN 1).
+const pvWalk = fs.readFileSync(file, 'utf8') + [
+    '.1.3.6.1.2.1.17.1.4.1.2.3 = INTEGER: 49', '.1.3.6.1.2.1.17.7.1.4.5.1.1.3 = Gauge32: 1',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.2.1 = Hex-STRING: 60 ', '.1.3.6.1.2.1.17.7.1.4.3.1.4.1 = Hex-STRING: 40 ',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.2.10 = Hex-STRING: 60 ', '.1.3.6.1.2.1.17.7.1.4.3.1.4.10 = Hex-STRING: 00 ',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.2.99 = Hex-STRING: 20 ', '.1.3.6.1.2.1.17.7.1.4.3.1.4.99 = Hex-STRING: 20 ',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.2.120 = Hex-STRING: 80 ', '.1.3.6.1.2.1.17.7.1.4.3.1.4.120 = Hex-STRING: 80 '
+].join('\n');
+const pvBy = Object.fromEntries(JSON.parse(fn(pvWalk)).ports.map(p => [p.name, p]));
+assert.deepStrictEqual([pvBy['Gi1/0/1'].pvid, pvBy['Gi1/0/1'].tagged_vlans], [120, '']);
+assert.deepStrictEqual([pvBy['Te1/1/1'].pvid, pvBy['Te1/1/1'].tagged_vlans], [99, '1,10']);
+assert.deepStrictEqual([pvBy['Gi1/0/2'].pvid, pvBy['Gi1/0/2'].tagged_vlans], [10, '']);
+// Junos (EX with ELS): the port lists are text and the VLAN indexes are its own (template 7.0-17): no tagged VLANs nor
+// names from them, the PVID still (dot1qPvid has the VLAN ID)
+const jnWalk = fs.readFileSync(file, 'utf8') + [
+    '.1.3.6.1.2.1.17.1.4.1.2.3 = INTEGER: 49', '.1.3.6.1.2.1.17.7.1.4.5.1.1.3 = Gauge32: 30',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.1.5 = STRING: "OFFICE"',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.2.5 = STRING: "1,2,3"', '.1.3.6.1.2.1.17.7.1.4.3.1.4.5 = STRING: "1,2"',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.2.6 = STRING: "3"', '.1.3.6.1.2.1.17.7.1.4.3.1.4.6 = ""'
+].join('\n');
+const jn = JSON.parse(fn(jnWalk)), jnBy = Object.fromEntries(jn.ports.map(p => [p.name, p]));
+assert.deepStrictEqual([jnBy['Te1/1/1'].pvid, jnBy['Te1/1/1'].tagged_vlans], [30, null]);
+assert.deepStrictEqual(jn.local.vlans, {});
+
 // Comware (NEC QX-S5628GT-4X2Q): dot1qPvid indexed by the ifIndex, the link aggregations' bridge ports are not their
 // ifIndexes (ifIndex 637 = bridge port 633); the PortLists stay by bridge port
 const portList = (bps) => {   // PortList as net-snmp prints it: hex octets, 16 a line
@@ -173,6 +199,13 @@ assert.deepStrictEqual([v2by[2].nbrs[0].sysname, v2by[2].nbrs[0].port_id, v2by[2
 assert.deepStrictEqual(v2by[2].nbrs[0].caps, ['bridge', 'router']);
 assert.strictEqual(v2by[1].nbrs.length, 0);
 assert.strictEqual(v2out.lldp_unmapped, 1);
+// management address 0.0.0.0 (a server's network card, NEC QX: LLDP-MIB and LLDP-V2-MIB): none, another one first
+const MGMT = '.1.3.111.2.802.1.1.13.1.4.2.1.3.0.2.1.1.1.4.10.0.0.1 = INTEGER: 2';
+const v2Zero = (rows) => JSON.parse(fn(v2Base.filter((l) => l !== MGMT).concat(rows).join('\n'))).ports
+    .find((p) => p.ifindex === 2).nbrs[0].mgmt_ip;
+assert.strictEqual(v2Zero(['.1.3.111.2.802.1.1.13.1.4.2.1.3.0.2.1.1.1.4.0.0.0.0 = INTEGER: 2']), '');
+assert.strictEqual(v2Zero(['.1.3.111.2.802.1.1.13.1.4.2.1.3.0.2.1.1.1.4.0.0.0.0 = INTEGER: 2',
+    '.1.3.111.2.802.1.1.13.1.4.2.1.3.0.2.1.1.1.4.10.0.0.2 = INTEGER: 2']), '10.0.0.2');
 // a device with both MIBs: LLDP-MIB wins, the LLDP-V2-MIB rows add nothing
 const both = JSON.parse(fn(v2Base.concat([
     '.1.0.8802.1.1.2.1.3.2.0 = Hex-STRING: 00 12 E2 00 00 02 ', '.1.0.8802.1.1.2.1.3.1.0 = INTEGER: 4',
@@ -269,6 +302,28 @@ assert.strictEqual(JSON.parse(fn(oobWalk.concat([
     '.1.0.8802.1.1.2.1.3.7.1.2.77 = INTEGER: 5', '.1.0.8802.1.1.2.1.3.7.1.3.77 = STRING: "1/1/9"',
     '.1.0.8802.1.1.2.1.4.1.1.9.0.77.1 = STRING: "lost"']).join('\n'))).lldp_unmapped, 1);
 
+// Allied Telesis AlliedWare Plus (x530L, as net-snmp / Zabbix print it): the LLDP capabilities in one octet, printed as
+// text when it is printable (" " 0x20 bridge, "(" 0x28 bridge and router); PVID 0 on a trunk without a native VLAN
+// is none, its tagged VLANs stay
+const awIf = (i, name) => [`.1.3.6.1.2.1.2.2.1.2.${i} = STRING: "${name}"`, `.1.3.6.1.2.1.2.2.1.3.${i} = INTEGER: 6`,
+    `.1.3.6.1.2.1.31.1.1.1.1.${i} = STRING: "${name}"`];
+const awRem = (port, rem, name, caps) => [`.1.0.8802.1.1.2.1.4.1.1.9.8294.${port}.${rem} = STRING: "${name}"`,
+    `.1.0.8802.1.1.2.1.4.1.1.12.8294.${port}.${rem} = ${caps}`];
+const awWalk = [].concat(awIf(5006, 'port1.0.6'), awIf(5025, 'port1.0.25'), awIf(5026, 'port1.0.26'),
+    ['.1.0.8802.1.1.2.1.3.7.1.2.6 = INTEGER: 5', '.1.0.8802.1.1.2.1.3.7.1.3.6 = STRING: "port1.0.6"',
+        '.1.0.8802.1.1.2.1.3.7.1.2.25 = INTEGER: 5', '.1.0.8802.1.1.2.1.3.7.1.3.25 = STRING: "port1.0.25"',
+        '.1.0.8802.1.1.2.1.3.7.1.2.26 = INTEGER: 5', '.1.0.8802.1.1.2.1.3.7.1.3.26 = STRING: "port1.0.26"'],
+    awRem(6, 1, 'edge-sw81', 'STRING: " "'), awRem(25, 2, 'core-sw00', 'STRING: "("'), awRem(26, 3, 'core-sw00', 'STRING: ""'),
+    ['.1.3.6.1.2.1.17.1.4.1.2.6 = INTEGER: 5006', '.1.3.6.1.2.1.17.1.4.1.2.25 = INTEGER: 5025',
+        '.1.3.6.1.2.1.17.7.1.4.5.1.1.6 = Gauge32: 78', '.1.3.6.1.2.1.17.7.1.4.5.1.1.25 = Gauge32: 0',
+        '.1.3.6.1.2.1.17.7.1.4.3.1.2.57 = Hex-STRING: 00 00 00 80', '.1.3.6.1.2.1.17.7.1.4.3.1.4.57 = Hex-STRING: 00 00 00 00',
+        '.1.3.6.1.2.1.17.7.1.4.3.1.2.78 = Hex-STRING: 04 00 00 80', '.1.3.6.1.2.1.17.7.1.4.3.1.4.78 = Hex-STRING: 04 00 00 00']);
+const awBy = Object.fromEntries(JSON.parse(fn(awWalk.join('\n'))).ports.map(p => [p.name, p]));
+assert.deepStrictEqual(['port1.0.6', 'port1.0.25', 'port1.0.26'].map(n => awBy[n].nbrs.map(x => x.caps)),
+    [[['bridge']], [['bridge', 'router']], [[]]]);
+assert.deepStrictEqual([awBy['port1.0.6'].pvid, awBy['port1.0.6'].tagged_vlans], [78, '']);
+assert.deepStrictEqual([awBy['port1.0.25'].pvid, awBy['port1.0.25'].tagged_vlans], [null, '57,78']);
+
 // the template's default {$LINKLENS.IFNAME.NOT_MATCHES}: ZyXEL ZyNOS internal interfaces are not front panel ports
 // (enet0 is: the management port of MGS3712, enet1.. the uplinks of IES-5000), nor the bridge interfaces of Yamaha RTX
 // (BRIDGE1, ifType 6; LAN1.. are), nor port channels (Po1, Port-Channel1), but ports named "Port 1" (Buffalo) are
@@ -292,5 +347,13 @@ assert.deepStrictEqual(buf.map(p => [p.name, p.alias, p.show]),
 // not without a port named "Port N": ifName kept, fibreChannel not a front panel port
 const other = JSON.parse(fnDefault(bufWalk(bufIf.slice(1, 3).concat([['SFP', bufIf[3][1], 56]])))).ports;
 assert.deepStrictEqual(other.map(p => [p.name, p.show]), [['CCTV', 1], ['LAB-SW-01', 1], ['SFP', 0]]);
+
+// a local port named after a property of every object ("constructor", "__proto__"): not taken for a port of its own
+const protoWalk = ['.1.3.6.1.2.1.31.1.1.1.1.1 = STRING: "Gi1"', '.1.3.6.1.2.1.2.2.1.3.1 = INTEGER: 6',
+    '.1.0.8802.1.1.2.1.3.7.1.4.5 = STRING: "Constructor"', '.1.0.8802.1.1.2.1.3.7.1.3.5 = STRING: "__proto__"',
+    '.1.0.8802.1.1.2.1.4.1.1.4.0.5.1 = INTEGER: 4', '.1.0.8802.1.1.2.1.4.1.1.5.0.5.1 = Hex-STRING: 00 11 22 33 44 55',
+    '.1.0.8802.1.1.2.1.4.1.1.9.0.5.1 = STRING: "nbr"'].join('\n');
+const proto = JSON.parse(fnDefault(protoWalk));
+assert.deepStrictEqual(proto.ports.map(p => [p.name, p.nbrs.length]), [['Gi1', 0]]);
 
 console.error('ALL ASSERTIONS PASSED');

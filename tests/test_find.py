@@ -35,6 +35,8 @@ QUERIES = [
     '10.0.10.5', '10.0.10', '10.0.10.', '10.0', '10.0.2.50', '192.168.50.10', '203.0.113.2', '10.9.9.9',
     '00:aa:bb:00:01:02', '00aa.bb00.0102', '00-AA-BB-00-01-02', '00aabb', '3c:52:82', '3c5282030', 'aa:bb', '0102',
     '00:50:56', 'ffff.ffff.ffff', 'core-sw01', 'CORE', 'file-srv', 'access', 'zz-none', '', '  10.0.10.5  ', '10', 'ap',
+    # LLDP / CDP neighbors: by system name, management address, chassis ID (a part of it), not in Zabbix
+    'ap-1f-01', 'PRN-', 'esxi', '10.0.99.', '10.0.99.11', '00:11:22:33', 'isp-gw01', 'SEP00AABB01',
 ]
 TEXTS = QUERIES + ['1.2.3.4.5', '256.1.1.1', '10.0.0.300', '1.2', '1.', 'abcd', 'ab:cd', 'abc', 'abcdef', 'beef',
                    'dead.beef', 'g0:11:22', '0123456789abc', '00:aa:bb:00:01:02:03', '0011.2233.4455', '192.168', 'x.y']
@@ -100,6 +102,22 @@ PORT_FIELDS = [
     {'dx': 1, 'stp': 1, 'poe': [9], 'rx': -70, 'x': ' \x01 ', 'pvid': 5000, 'tag': '1;2'}, {},
 ]
 
+# the counts of the summary with the ports of the switching hubs one by one (PortDetails::hubCounts()): LAN1 and LAN2
+# hubs of 4 ports, LAN5 a hub administratively down, WAN1 a hub not shown, LAN6 a "hub" of one port (the interface)
+HUB_PORTS = [
+    {'ifindex': 1, 'name': 'LAN1', 'show': True, 'admin': 1, 'oper': 1},
+    {'ifindex': 2, 'name': 'LAN2', 'show': True, 'admin': 1, 'oper': 1},
+    {'ifindex': 3, 'name': 'LAN3', 'show': True, 'admin': 1, 'oper': 1},
+    {'ifindex': 4, 'name': 'LAN4', 'show': True, 'admin': 1, 'oper': 2},
+    {'ifindex': 5, 'name': 'LAN5', 'show': True, 'admin': 2, 'oper': 2},
+    {'ifindex': 6, 'name': 'LAN6', 'show': True, 'admin': 1, 'oper': 1},
+    {'ifindex': 91, 'name': 'WAN1', 'show': False, 'admin': 1, 'oper': 1}]
+HUB_COUNTS = [
+    ({'ports': HUB_PORTS, 'hubs': {'1': ['up', 'down', 'down', 'down'], '2': ['down', 'up', 'unknown', 'up'],
+                                   '5': ['up', 'down'], '6': ['up'], '91': ['up', 'up']}},
+     {'ports': 13, 'up': 5, 'down': 5, 'admin_down': 2}),
+    ({'ports': HUB_PORTS, 'hubs': {}}, {'ports': 6, 'up': 4, 'down': 1, 'admin_down': 1})]
+
 
 def php_logic(cases):
     """The results of tests/php_logic.php for the cases, None without PHP."""
@@ -143,13 +161,22 @@ async def main():
         assert got == want, [(q, g, w) for q, g, w in zip(TEXTS, got, want) if g != w]
 
         # where a device is connected
-        found = 0
+        found = nbrs = 0
         for q in QUERIES:
             got = await pg.evaluate(f"(q) => {T}.demo().find({{q}})", q)
             want = norm(pm.find_endpoints(api, hosts, q))
             assert got == want, (q, got, want)
             found += len(got['results'])
-        assert found > 60, found
+            nbrs += len(got['neighbors'])
+        assert found > 60 and nbrs > 40, (found, nbrs)
+        # the PHP module: which LLDP / CDP neighbors match a search (the addresses of the Zabbix hosts of a name: those
+        # of core-sw01 and file-srv01)
+        name_ips = ['10.0.0.1', '10.0.2.50']
+        seen = {json.dumps(n, sort_keys=True): n for h in model['hosts'] for p in h['ports'] for n in p.get('nbrs', [])}
+        nbr_cases = [[n, kind, value, name_ips] for n in seen.values() for kind, value in map(pm.classify_query, QUERIES)
+                     if value != '']
+        nbr_want = [pm.neighbor_matches(n, kind, value, set(ips)) for n, kind, value, ips in nbr_cases]
+        assert sum(nbr_want) > 40, sum(nbr_want)
 
         # the path between two addresses: the routing tables of the mock network, then the tables above
         demo = data['demo']
@@ -166,7 +193,8 @@ async def main():
             # the PHP module: the same paths, what a search text is, numbers as text
             res = php_logic({'texts': TEXTS, 'addrs': addrs, 'routes': routes, 'paths': pairs, 'numbers': NUMBERS,
                              'devices': DEVICES, 'fields': PORT_FIELDS,
-                             'mac_parts': [[m, part] for m, part, _ in MAC_PARTS]})
+                             'mac_parts': [[m, part] for m, part, _ in MAC_PARTS],
+                             'hub_counts': [c for c, _ in HUB_COUNTS], 'nbr_matches': nbr_cases})
             if res is not None:
                 want = [norm(pm.trace_path(addrs, routes, src, dst)) for src, dst in pairs]
                 assert res['paths'] == want, [(p, g, w) for p, g, w in zip(pairs, res['paths'], want) if g != w]
@@ -175,6 +203,9 @@ async def main():
                 assert res['devices'] == [pm.device_fields(d) for d in DEVICES], res['devices']
                 assert res['fields'] == [pm.detail_fields(f) for f in PORT_FIELDS], res['fields']
                 assert res['mac_parts'] == [x for _, _, x in MAC_PARTS], res['mac_parts']
+                assert res['hub_counts'] == [w for _, w in HUB_COUNTS], res['hub_counts']
+                assert res['nbr_matches'] == nbr_want, [c[:3] for c, g, w in zip(nbr_cases, res['nbr_matches'], nbr_want)
+                                                        if g != w][:5]
                 php.append(len(pairs))
         assert statuses >= {'ok', 'no_source', 'no_route', 'no_table', 'unmonitored', 'blackhole', 'loop'}, statuses
         print('PHP module: %s' % ('%d paths compared' % sum(php) if php else 'not compared (no php command)'))

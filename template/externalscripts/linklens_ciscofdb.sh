@@ -46,8 +46,8 @@ args=""
 expect=""  # the option whose value comes next
 for word in $options; do
     if [ -n "$expect" ]; then
-        if [ "$expect" = -v ]; then
-            case $word in 1 | 2c | 3) ;; *) fail "-v: 1, 2c or 3" ;; esac
+        if [ "$expect" = -v ]; then  # (SNMPv1 has no GETBULK: snmpbulkwalk cannot use it)
+            case $word in 2c | 3) ;; *) fail "-v: 2c or 3" ;; esac
         fi
         args="$args $word"
         expect=""
@@ -59,7 +59,8 @@ for word in $options; do
             case $port in '' | *[!0-9]*) fail "port=: a port number" ;; esac
             [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail "port=: a port number" ;;
         -v | -l | -u | -a | -A | -x | -X | -e | -E) args="$args $word" expect=$word ;;
-        -v1 | -v2c | -v3) args="$args $word" ;;
+        -v2c | -v3) args="$args $word" ;;
+        -v?*) fail "-v: 2c or 3" ;;
         -l?* | -u?* | -a?* | -A?* | -x?* | -X?* | -e?* | -E?*) args="$args $word" ;;  # the value attached
         # (the word itself is not shown: it may be a passphrase put in the wrong place)
         *) fail "{\$LINKLENS.CISCO.FDB.OPTIONS}: only -v -l -u -a -A -x -X -e -E and port=<number> are accepted" ;;
@@ -100,16 +101,33 @@ vlans=$(walk "" 1.3.6.1.4.1.9.9.46.1.3.1.1.2 | awk '
     }' | sort -n)
 [ -n "$vlans" ] || fail "no VLANs in CISCO-VTP-MIB of $host (address, community / SNMPv3 options, or not a Cisco IOS device)"
 
-rows=$(
-    for vlan in $vlans; do
-        # bridge port -> ifIndex of the ports in this VLAN
-        walk "$vlan" 1.3.6.1.2.1.17.1.4.1.2 | grep '^\.1\.3\.6\.1\.2\.1\.17\.1\.4\.1\.2\.'
-        # dot1dTpFdbPort / Status .<MAC> -> dot1qTpFdbPort / Status .<VLAN>.<MAC>
-        walk "$vlan" 1.3.6.1.2.1.17.4.3.1 | sed -n \
-            -e "s/^\.1\.3\.6\.1\.2\.1\.17\.4\.3\.1\.2\./.1.3.6.1.2.1.17.7.1.2.2.1.2.$vlan./p" \
-            -e "s/^\.1\.3\.6\.1\.2\.1\.17\.4\.3\.1\.3\./.1.3.6.1.2.1.17.7.1.2.2.1.3.$vlan./p"
-    done | awk '!seen[$0]++'
-)
+# the rows of one VLAN
+vlan_rows() {
+    # bridge port -> ifIndex of the ports in this VLAN
+    walk "$1" 1.3.6.1.2.1.17.1.4.1.2 | grep '^\.1\.3\.6\.1\.2\.1\.17\.1\.4\.1\.2\.'
+    # dot1dTpFdbPort / Status .<MAC> -> dot1qTpFdbPort / Status .<VLAN>.<MAC>
+    walk "$1" 1.3.6.1.2.1.17.4.3.1 | sed -n \
+        -e "s/^\.1\.3\.6\.1\.2\.1\.17\.4\.3\.1\.2\./.1.3.6.1.2.1.17.7.1.2.2.1.2.$1./p" \
+        -e "s/^\.1\.3\.6\.1\.2\.1\.17\.4\.3\.1\.3\./.1.3.6.1.2.1.17.7.1.2.2.1.3.$1./p"
+}
+
+# A device that refuses the VLANs (the community <community>@<VLAN>, the contexts vlan-<VLAN>) does not answer: each
+# VLAN waits for the timeouts. When the first two VLANs end so (nothing after 3 s or more) and nothing was read yet,
+# the others are not tried: the item fails with the message below before the timeout of the item.
+rows=''
+silent=0
+for vlan in $vlans; do
+    start=$(date +%s)
+    part=$(vlan_rows "$vlan")
+    if [ -n "$part" ]; then
+        rows="$rows$part
+"
+    elif [ $(($(date +%s) - start)) -ge 3 ]; then
+        silent=$((silent + 1))
+        [ -n "$rows" ] || [ "$silent" -lt 2 ] || break
+    fi
+done
+rows=$(printf '%s' "$rows" | awk '!seen[$0]++')
 # nothing from any VLAN: no access to them (the module would otherwise take the empty table for the device's own and
 # no longer show the addresses of linklens.fdb)
 [ -n "$rows" ] || fail "nothing read from the VLANs of $host: SNMPv2c needs the community <community>@<VLAN>, SNMPv3 access to the contexts vlan-<VLAN>"

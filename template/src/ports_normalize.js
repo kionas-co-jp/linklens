@@ -176,7 +176,8 @@ function addNeighbor(p, n) {
 
 // ---------- interfaces ----------
 var IFSPEED_MAX = 4294967295;
-var ports = {}, byName = {}, byMac = {}, macCount = {};
+// byName: by names the device gives, without the names of Object.prototype (a port named "constructor")
+var ports = {}, byName = Object.create(null), byMac = {}, macCount = {};
 var reType = new RegExp(IFTYPE_MATCHES), reName = new RegExp(IFNAME_MATCHES), reNot = new RegExp(IFNAME_NOT_MATCHES);
 var idxs = suffixes(OID.ifDescr).concat(suffixes(OID.ifName));
 // Buffalo BS series: ifName is the port name set on the switch ("Port 8" until it is changed, e.g. to "CCTV"), ifDescr
@@ -244,16 +245,21 @@ for (c = 0; c < pvIdx.length; c++) {
     if (isBp[pvIdx[c]]) { onBp++; }
     if (isBpIf[pvIdx[c]]) { onIf++; }
 }
+// A PVID that is no VLAN ID (0: a trunk without a native VLAN, Allied Telesis) is none (template 7.0-15).
+function vlanId(v) {
+    var n = intVal(v);
+    return n !== null && n >= 1 && n <= 4094 ? n : null;
+}
 if (onIf > onBp) {
     for (c = 0; c < pvIdx.length; c++) {
-        var pvi = intVal(vals[OID.pvid + pvIdx[c]]);
+        var pvi = vlanId(vals[OID.pvid + pvIdx[c]]);
         if (pvi !== null && ports[pvIdx[c]]) { ports[pvIdx[c]].pvid = pvi; }
     }
 }
 else {
     for (c = 0; c < bps.length; c++) {
         var ifi = intVal(vals[OID.basePortIf + bps[c]]);
-        var pv = intVal(vals[OID.pvid + bps[c]]);
+        var pv = vlanId(vals[OID.pvid + bps[c]]);
         if (ifi !== null && ports[ifi] && pv !== null) { ports[ifi].pvid = pv; }
     }
 }
@@ -265,6 +271,7 @@ else {
 function bitPorts(v) {
     var b = rawBytes(v), out = [];
     for (var i = 0; i < b.length; i++) {
+        if (!b[i]) { continue; }        // most octets of a long list (4094 VLANs x 512 octets on a chassis)
         for (var j = 0; j < 8; j++) { if (b[i] & (0x80 >> j)) { out.push(i * 8 + j + 1); } }
     }
     return out;
@@ -279,24 +286,60 @@ function vlanRanges(list) {
     }
     return out.join(',');
 }
-// VLAN (OID suffix = VLAN ID) as tagged on the ports that send it, not untagged and not as their PVID
-function addTaggedVlan(suffix) {
-    var vid = parseInt(suffix, 10), untag = {}, eg = bitPorts(vals[OID.vlanEgress + suffix]);
-    var ut = bitPorts(vals[OID.vlanUntagged + suffix]);
-    for (var u = 0; u < ut.length; u++) { untag[ut[u]] = true; }
-    for (var e = 0; e < eg.length; e++) {
-        var tp = bpPort[eg[e]];
-        if (tp && !untag[eg[e]] && tp.pvid !== vid) { tagged[tp.ifindex].push(vid); }
+// the bridge ports of each VLAN (OID suffix = VLAN ID), decoded once, in the order of the VLAN IDs:
+// [{vid, egress: [bridge port, ...], untagged: [...]}]
+function vlanPorts() {
+    var out = [];
+    for (var v = 0; v < vids.length; v++) {
+        out.push({vid: parseInt(vids[v], 10), egress: bitPorts(vals[OID.vlanEgress + vids[v]]),
+            untagged: bitPorts(vals[OID.vlanUntagged + vids[v]])});
+    }
+    return out;
+}
+// a VLAN as tagged on the ports that send it, not untagged and not as their PVID
+function addTaggedVlan(vl) {
+    var untag = {};
+    for (var u = 0; u < vl.untagged.length; u++) { untag[vl.untagged[u]] = true; }
+    for (var e = 0; e < vl.egress.length; e++) {
+        var tp = bpPort[vl.egress[e]];
+        if (tp && !untag[vl.egress[e]] && tp.pvid !== vl.vid) { tagged[tp.ifindex].push(vl.vid); }
+    }
+}
+// A PVID that is no VLAN of the port, or 1 on a port that sends VLAN 1 tagged, on a port that sends one VLAN untagged:
+// that VLAN (Cisco Small Business, Catalyst 1200 / 1300: dot1qPvid 1 on the access ports of other VLANs and on the
+// trunks with another native VLAN; template 7.0-17). Not a PVID of a VLAN the port sends tagged, other than 1 (BUFFALO
+// BS-MS2008P: the PVID 300 of a port in VLAN 300 that is marked untagged in VLAN 1).
+function fixPvid(lists) {
+    var member = {}, untagged = {}, v, j;
+    for (v = 0; v < lists.length; v++) {
+        var eg = lists[v].egress, ut = lists[v].untagged, vid = lists[v].vid;
+        for (j = 0; j < eg.length; j++) { (member[eg[j]] = member[eg[j]] || {})[vid] = true; }
+        for (j = 0; j < ut.length; j++) { (untagged[ut[j]] = untagged[ut[j]] || []).push(vid); }
+    }
+    for (var bp in bpPort) {
+        var p = bpPort[bp], u = untagged[bp] || [];
+        if (p.pvid !== null && u.length === 1 && u[0] !== p.pvid && (p.pvid === 1 || !(member[bp] || {})[p.pvid])) {
+            p.pvid = u[0];
+        }
     }
 }
 var vids = suffixes(OID.vlanEgress), bpPort = {}, tagged = {};
-if (vids.length > 0) {
+// Junos (EX with ELS, QFX): the port lists are text ("3,4434,4443") and the VLAN indexes are its own, not the VLAN IDs
+// (template 7.0-17): no VLAN lists and names from this table there, only the PVID (dot1qPvid has the VLAN ID)
+var ownIndex = false;
+for (var jv = 0; jv < vids.length && !ownIndex; jv++) {
+    var lv = vals[OID.vlanEgress + vids[jv]];
+    ownIndex = lv && lv.type !== 'Hex-STRING' && /^\d+(,\d+)+$/.test(strVal(lv));
+}
+if (vids.length > 0 && !ownIndex) {
     for (var c2 = 0; c2 < bps.length; c2++) {
         var ifb = intVal(vals[OID.basePortIf + bps[c2]]);
         if (ifb !== null && ports[ifb]) { bpPort[bps[c2]] = ports[ifb]; tagged[ifb] = []; }
     }
     vids.sort(function (x, y) { return parseInt(x, 10) - parseInt(y, 10); });
-    for (var t = 0; t < vids.length; t++) { addTaggedVlan(vids[t]); }
+    var lists = vlanPorts();
+    fixPvid(lists);
+    for (var t = 0; t < lists.length; t++) { addTaggedVlan(lists[t]); }
     for (var ti in tagged) {
         if (tagged.hasOwnProperty(ti)) { ports[ti].tagged_vlans = vlanRanges(tagged[ti]); }
     }
@@ -306,7 +349,7 @@ if (vids.length > 0) {
 // For the VLAN choice of the map. Names that only repeat the number ("VLAN0010", "vlan10", "10") are left out, and
 // the names stop at VLAN_NAMES_MAX characters in all (part 0 of the port table carries them).
 var VLAN_NAMES_MAX = 6000;
-var vlanNames = {}, vnSize = 0, vnIds = suffixes(OID.vlanName);
+var vlanNames = {}, vnSize = 0, vnIds = ownIndex ? [] : suffixes(OID.vlanName);
 vnIds.sort(function (x, y) { return parseInt(x, 10) - parseInt(y, 10); });
 for (var vn = 0; vn < vnIds.length; vn++) {
     if (!/^\d+$/.test(vnIds[vn])) { continue; }
@@ -355,9 +398,15 @@ function oobPort(num) {
 }
 
 // The bytes of an LLDP capabilities value (BITS, two octets): "28 00", with the names of the bits after them in some
-// formats ("28 00 bridge(2) router(4)"), cut first (a value can be any length: the expression is not linear)
-function capBytes(raw) {
-    return hexBytes(String(raw).substring(0, 256).replace(/[a-z\-]+\(\d+\)/gi, ''));
+// formats ("28 00 bridge(2) router(4)"), cut first (a value can be any length: the expression is not linear); or the
+// octets as text when they are all printable, STRING: "(" for 0x28 (Allied Telesis sends one octet; template 7.0-15)
+function capBytes(v) {
+    if (v.type === 'STRING') {
+        var t = strVal(v).substring(0, 2), b = [];
+        for (var i = 0; i < t.length; i++) { b.push(t.charCodeAt(i) & 0xff); }
+        return b;
+    }
+    return hexBytes(String(v.raw).substring(0, 256).replace(/[a-z\-]+\(\d+\)/gi, ''));
 }
 
 // ---------- LLDP remote table: LLDP-MIB, else LLDP-V2-MIB ----------
@@ -390,14 +439,14 @@ for (var q = 0; q < manKeys.length; q++) {
     var ma = manAddr[mid] || (manAddr[mid] = { v4: '', v6: '' });
     if (st === 1 && !ma.v4) {
         var ip4 = (rest.length === 5 && rest[0] === '4') ? rest.slice(1) : (rest.length === 4 ? rest : null);
-        if (ip4) { ma.v4 = ip4.join('.'); }
+        if (ip4 && ip4.join('.') !== '0.0.0.0') { ma.v4 = ip4.join('.'); }   // 0.0.0.0: none (a server's NIC)
     }
     else if (st === 2 && !ma.v6) {
         var b6 = rest.length === 17 ? rest.slice(1) : rest, h = [];
         for (var z = 0; z + 1 < b6.length; z += 2) {
             h.push(((parseInt(b6[z], 10) << 8) | parseInt(b6[z + 1], 10)).toString(16));
         }
-        ma.v6 = h.join(':');
+        if (/[1-9a-f]/.test(h.join(''))) { ma.v6 = h.join(':'); }
     }
 }
 // capabilities (BITS): bit0 other,1 repeater,2 bridge,3 wlan-ap,4 router,5 phone,6 docsis,7 station
@@ -426,7 +475,7 @@ for (var rkey in remotes) {
         port_subtype: psub,
         port_desc: strVal(findCol(cols[4])),
         sys_desc: trunc(strVal(findCol(cols[6])).replace(/\s+/g, ' '), 160),
-        caps: findCol(cols[7]) ? capBytes(findCol(cols[7]).raw) : [],
+        caps: findCol(cols[7]) ? capBytes(findCol(cols[7])) : [],
         mgmt_ip: ''
     };
     n.caps = capabilityNames(n.caps);
@@ -452,9 +501,9 @@ function shortName(s) { return norm(String(s).replace(/\(.*\)\s*$/, '')).split('
 function cdpAddress(type, v) {
     if (!v) { return ''; }
     var s = strVal(v), b;
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) { return s; }
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) { return s === '0.0.0.0' ? '' : s; }
     b = (v.type === 'Hex-STRING' || /^([0-9A-Fa-f]{1,2}[: ]){3,15}[0-9A-Fa-f]{1,2}$/.test(s)) ? hexBytes(s) : rawBytes(v);
-    if (type === 1 && b.length === 4) { return b.join('.'); }
+    if (type === 1 && b.length === 4) { return b.join('.') === '0.0.0.0' ? '' : b.join('.'); }
     if (type === 20 && b.length === 16) {
         var h = [];
         for (var i = 0; i < 16; i += 2) { h.push(((b[i] << 8) | b[i + 1]).toString(16)); }
@@ -513,13 +562,21 @@ function natCmp(x, y) {
         if (nx && ny) { var d = parseInt(ax[i], 10) - parseInt(ay[i], 10); if (d !== 0) { return d; } }
         else if (ax[i] !== ay[i]) { return ax[i] < ay[i] ? -1 : 1; }
     }
-    return ax.length - ay.length;
+    return ax.length - ay.length || x.ifindex - y.ifindex;     // the same name twice: by ifIndex
+}
+// neighbors by name and port; the same ones (several agents of a device) by chassis ID and port description: one order
+// on every engine, else a new order would show as a change of the neighbors
+function nbrKey(n) { return [n.sysname + n.port_id, n.chassis_id, n.port_desc]; }
+function nbrCmp(u, v) {
+    var a = nbrKey(u), b = nbrKey(v);
+    for (var i = 0; i < a.length; i++) { if (a[i] !== b[i]) { return a[i] < b[i] ? -1 : 1; } }
+    return 0;
 }
 var list = [];
 for (var pk in ports) {
     if (!ports.hasOwnProperty(pk)) { continue; }
     var P = ports[pk];
-    P.nbrs.sort(function (u, v) { return (u.sysname + u.port_id) < (v.sysname + v.port_id) ? -1 : 1; });
+    P.nbrs.sort(nbrCmp);
     var labels = [];
     for (var w = 0; w < P.nbrs.length; w++) {
         var nb = P.nbrs[w];

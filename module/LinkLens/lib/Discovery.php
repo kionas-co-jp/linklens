@@ -6,7 +6,9 @@
  * not hosts in Zabbix, and their registration as hosts with the template.
  *
  * A candidate is a neighbor that is a switch or a router (LLDP / CDP capability bridge or router), has an IPv4
- * management address and is not resolved to a Zabbix host (chassis ID, name, address: resolveNeighbors()). It is
+ * management address and is not resolved to a Zabbix host (chassis ID, name, address: resolveNeighbors()). The list
+ * has the switches and routers first, then the access points and the hosts with a virtual switch (listedLater()), each
+ * by address: a data center can have hundreds of hypervisors, which would fill the list before the switches. It is
  * registered as a disabled host with the template "LinkLens LLDP by SNMP", an SNMP interface at its management
  * address, and the host groups and proxy of the switch that sees it. Zabbix checks the permissions (host.create needs
  * write access to the host groups). Mirrors discover() / register() of cli/linklens_cli.py.
@@ -56,13 +58,22 @@ final class Discovery {
 			&& !array_intersect(self::ENDPOINT_CAPS, $nbr['caps']);
 	}
 
+	/** A candidate that is listed after the switches and routers: an access point (capability WLAN), or a host that
+	 * announces a MAC address as port ID (LLDP port ID subtype 3: the virtual switch of ESXi, lldpd on a Linux
+	 * hypervisor; switches and routers announce an interface name). */
+	public static function listedLater(array $nbr): bool {
+		return in_array('wlan', is_array($nbr['caps'] ?? null) ? $nbr['caps'] : [], true)
+			|| (int) ($nbr['port_subtype'] ?? 0) === 3;
+	}
+
 	/**
-	 * The candidates, by address: ['rows' => [...], 'truncated' => more than LIST_MAX]
+	 * The candidates, switches and routers first, then the others (listedLater()), each by address: ['rows' => [...], 'truncated' => more than LIST_MAX]
 	 *   row: ['ip', 'name' (system name), 'chassis_id', 'caps', 'descr' (system description), 'proto', 'from_hostid',
 	 *         'from' (host that sees it), 'from_port', 'seen' (ports that see it)]
 	 */
 	public function candidates(): array {
 		$found = [];
+		$later = [];
 		foreach (LinkLensRepository::batches($this->scope, $this->stats, false) as $batch) {
 			$entries = $this->repo->entries($batch, 'none');
 			$this->repo->resolveNeighbors($entries, LinkLensRepository::chassisIndex($this->stats), $this->scope);
@@ -72,6 +83,7 @@ final class Discovery {
 						if (!self::isCandidate($nbr)) {
 							continue;
 						}
+						$later[$nbr['mgmt_ip']] ??= self::listedLater($nbr);
 						$row = &$found[$nbr['mgmt_ip']];
 						$row ??= ['ip' => $nbr['mgmt_ip'], 'name' => (string) ($nbr['sysname'] ?? ''),
 							'chassis_id' => (string) ($nbr['chassis_id'] ?? ''), 'caps' => array_values($nbr['caps']),
@@ -85,7 +97,9 @@ final class Discovery {
 				}
 			}
 		}
-		uksort($found, static fn(string $a, string $b): int => sprintf('%u', ip2long($a)) <=> sprintf('%u', ip2long($b)));
+		uksort($found, static fn(string $a, string $b): int => [$later[$a], (int) sprintf('%u', ip2long($a))]
+			<=> [$later[$b], (int) sprintf('%u', ip2long($b))]
+		);
 
 		return ['rows' => array_slice(array_values($found), 0, self::LIST_MAX),
 			'truncated' => count($found) > self::LIST_MAX

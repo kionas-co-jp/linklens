@@ -171,8 +171,8 @@ async def face_group_labels(pg):
 async def face_hub_ports(pg):
     """Front panel (template 7.0-13): the built-in switching hubs of a Yamaha RTX3510 (LAN1 and LAN2, 4 ports each, one
     interface each) are drawn as their ports LAN1.1 .. LAN2.4 with the link state of each; LAN3 and LAN4 as they are.
-    The neighbor of a hub on its one port that is up; a port of a hub selects the interface; the header counts the
-    ports drawn."""
+    The neighbor of a hub on its one port that is up; a port of a hub selects the interface; the header and the summary
+    count the ports drawn."""
     res = await pg.evaluate("""(() => {
         const h = JSON.parse(JSON.stringify(LinkLens._test.S.model.hosts.find((x) => x.ports.some((p) => p.show && p.nbrs.length))));
         const port = h.ports.find((p) => p.show && p.nbrs.length);
@@ -194,6 +194,16 @@ async def face_hub_ports(pg):
         ports[2].dispatchEvent(new MouseEvent('click', {bubbles: true}));
         out.picked = picked;
         card.remove();
+        // the connection list of the page (no widget options): the same ports, one by one
+        const page = LinkLens.face.card(h, 900);
+        document.body.appendChild(page);
+        out.conn = page.querySelector('.pm-conn summary').textContent;
+        out.rows = [...page.querySelectorAll('.pm-conn tbody tr')].map((r) => [...r.cells].map((c) => c.textContent));
+        page.remove();
+        // the summary of the demo page (as LinkLensViews::summary()): the ports of the hubs one by one too
+        const T = LinkLens._test, keep = T.S.model;
+        T.S.model = Object.assign({}, keep, {hosts: [h]});
+        try { out.sum = T.demo().summary(); } finally { T.S.model = keep; }
         return out; })()""")
     assert res['n'] == 10, res
     assert res['idx'] == [1, 1, 1, 1, 2, 2, 2, 2, 3, 4], res
@@ -204,6 +214,18 @@ async def face_hub_ports(pg):
     assert res['labels'] == ['LAN1', 'LAN2', 'LAN'], res
     assert res['picked'] == 1, res
     assert res['badge'] == '4/10 up', res   # the ports of the hubs counted one by one
+    assert (res['sum']['ports'], res['sum']['up'], res['sum']['down']) == (10, 4, 5), res['sum']   # one unknown
+    # connection list: the ports as drawn; LAN2 (two ports up) keeps its interface row for its neighbor, before its ports
+    rows = res['rows']
+    named = [r[0] for r in rows if r[0]]
+    assert named == ['LAN1.1', 'LAN1.2', 'LAN1.3', 'LAN1.4', 'LAN2', 'LAN2.1', 'LAN2.2', 'LAN2.3', 'LAN2.4', 'LAN3',
+                     'LAN4'], rows
+    assert res['conn'] == '接続一覧(11)', res
+    nbr = {r[0]: r[7] for r in rows if r[0]}
+    assert nbr['LAN1.1'] != '-' and nbr['LAN2'] == nbr['LAN1.1'], rows
+    assert all(nbr[n] == '-' for n in named if n not in ('LAN1.1', 'LAN2')), rows
+    first = next(r for r in rows if r[0] == 'LAN1.1')
+    assert '(LAN1)' in first[11] or first[11] == '-', first   # the traffic of the hub
 
 
 async def free_pro_tabs(pg):
@@ -260,7 +282,7 @@ async def free_find(pg):
     await disc.locator('button').first.click()
     await pg.wait_for_timeout(300)
     ips = await pg.evaluate("[...document.querySelectorAll('.pm-find-discover tbody tr')].map(r => r.cells[0].textContent.trim())")
-    assert ips == ['10.0.2.21', '10.0.2.22', '10.0.2.23', '203.0.113.2'], ips
+    assert ips == ['203.0.113.2', '10.0.2.21', '10.0.2.22', '10.0.2.23'], ips   # the router first
 
 
 async def free_port_list(pg):

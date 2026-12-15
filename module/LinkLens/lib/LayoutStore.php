@@ -33,6 +33,9 @@ class LayoutStore {
 	public const MAX_LAYOUTS = 500;
 	/** Layouts one user can own (Super admins: no limit of their own), so one user cannot take all MAX_LAYOUTS. */
 	public const MAX_LAYOUTS_PER_USER = 100;
+	/** Objects and arrays, and values (commas) of a layout text: far more than the entries sanitize() keeps. */
+	private const MAX_JSON_NODES = 100000;
+	private const MAX_JSON_VALUES = 500000;
 
 	private const GUARD = "<?php http_response_code(404); exit; ?>\n";
 	/** Longest metadata line read (name and user names: at most 100 characters each). */
@@ -98,7 +101,7 @@ class LayoutStore {
 		$manifest = json_decode((string) @file_get_contents(__DIR__.'/../manifest.json'), true);
 		$dir = is_array($manifest) ? trim((string) ($manifest['config']['layout_dir'] ?? '')) : '';
 
-		return $dir !== '' ? $dir : realpath(__DIR__.'/..').'/data';
+		return $dir !== '' ? $dir : dirname(__DIR__).'/data';
 	}
 
 	/**
@@ -343,10 +346,13 @@ class LayoutStore {
 	 * @throws UserError  when it is too large or no JSON object
 	 */
 	public static function parse(string $json): array {
-		if (strlen($json) > self::MAX_BYTES) {
+		// the size, and the number of objects, arrays and values: PHP holds each of them in memory (a text of 6 MB in
+		// tiny objects takes hundreds of MB), before sanitize() keeps the entries it allows
+		if (strlen($json) > self::MAX_BYTES || substr_count($json, '{') + substr_count($json, '[') > self::MAX_JSON_NODES
+				|| substr_count($json, ',') > self::MAX_JSON_VALUES) {
 			throw new UserError(I18n::t('Layout is too large.'));
 		}
-		$layout = json_decode($json, true);
+		$layout = json_decode($json, true, 32);
 		if (!is_array($layout)) {
 			throw new UserError(I18n::t('Layout is not valid JSON.'));
 		}
@@ -395,7 +401,7 @@ class LayoutStore {
 
 		try {
 			$current = $this->get($name);
-			$this->assertCanSave($current, $user, $base_updated, $force);
+			$this->assertCanSave($name, $current, $user, $base_updated, $force);
 			// saved by someone else since the read above, with entries that were not checked then: checked now (API
 			// reads under the lock, rare); else the entries hidden from this user would count as seen and be lost
 			if ($readable !== null && $current !== null) {
@@ -439,27 +445,43 @@ class LayoutStore {
 	 *
 	 * @throws UserError  code 409 on conflict, 403 if not the owner
 	 */
-	private function assertCanSave(?array $current, array $user, int $base_updated, bool $force): void {
+	private function assertCanSave(string $name, ?array $current, array $user, int $base_updated, bool $force): void {
 		if ($current === null && $this->tooManyLayouts($user)) {
 			throw new UserError(I18n::t('Too many layouts.'));
 		}
-		if (!self::canChange($current, $user)) {
-			throw self::forbidden($current);
+		if (!$this->mayChange($name, $current, $user)) {
+			throw self::forbidden($current ?? []);
 		}
 		if ($current !== null && !$force && $base_updated > 0 && (int) ($current['updated'] ?? 0) !== $base_updated) {
 			throw new UserError((string) ($current['updated_by'] ?? ''), 409);
 		}
 	}
 
-	/** A new layout would exceed MAX_LAYOUTS, or MAX_LAYOUTS_PER_USER of $user (Super admins: no limit of their own). */
+	/**
+	 * A new layout would exceed MAX_LAYOUTS, or MAX_LAYOUTS_PER_USER of $user. Super admins have neither limit: other
+	 * users who filled the storage cannot keep them from saving.
+	 */
 	private function tooManyLayouts(array $user): bool {
-		if (count($this->files()) >= self::MAX_LAYOUTS) {
-			return true;
+		if (!empty($user['super'])) {
+			return false;
 		}
 
-		return empty($user['super'])
-			&& count(array_filter($this->metas(), static fn(array $m): bool => self::canChange($m, $user)))
+		return count($this->files()) >= self::MAX_LAYOUTS
+			|| count(array_filter($this->metas(), static fn(array $m): bool => self::canChange($m, $user)))
 				>= self::MAX_LAYOUTS_PER_USER;
+	}
+
+	/**
+	 * Whether $user may change the layout $name as it is stored ($current: get()). A file that cannot be read (cut
+	 * short, edited by hand) has no known owner: only a Super admin.
+	 */
+	private function mayChange(string $name, ?array $current, array $user): bool {
+		if ($current === null && empty($user['super'])
+				&& (is_file($this->path($name)) || is_file($this->legacyPath($name)))) {
+			return false;
+		}
+
+		return self::canChange($current, $user);
 	}
 
 	/**
@@ -482,8 +504,8 @@ class LayoutStore {
 		$lock = $this->lock();
 		try {
 			$current = $this->get($name);
-			if (!self::canChange($current, $user)) {
-				throw self::forbidden($current);
+			if (!$this->mayChange($name, $current, $user)) {
+				throw self::forbidden($current ?? []);
 			}
 			$ok = true;
 			foreach ([$this->path($name), $this->legacyPath($name)] as $file) {
@@ -537,7 +559,7 @@ class LayoutStore {
 	 * entries.
 	 */
 	private static function netRef(string $id): ?string {
-		return preg_match('/^(?:net:|l3:(?:.*?\|)?)(\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2})(?:\|(?:h:\d+|x:[0-9a-f]+))?$/D',
+		return preg_match('/^(?:net:|l3:(?:.*?\|)?)(\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2})(?:\|(?:h:\d+|x:[0-9a-f]+|m:[0-9a-f]{12}|g:\d+:\d+))?$/D',
 			$id, $m
 		) ? $m[1] : null;
 	}
@@ -835,10 +857,17 @@ class LayoutStore {
 	/** List of entries (devices, lines, areas, notes): at most 2,000 with the $required fields, ids added. */
 	private static function sanitizeList($src, array $spec, array $required, string $prefix): array {
 		$list = [];
+		$seen = [];
 		foreach (array_slice(is_array($src) ? array_values($src) : [], 0, 2000) as $item) {
 			$item = self::pick($item, $spec);
 			if (count(array_intersect_key(array_flip($required), $item)) === count($required)) {
-				$list[] = $item + ['id' => $prefix.bin2hex(random_bytes(4))];
+				// an id of another kind (a device of the map: "h:...") or of an entry before gets a new one
+				$id = (string) ($item['id'] ?? '');
+				if (strncmp($id, $prefix, strlen($prefix)) !== 0 || array_key_exists($id, $seen)) {
+					$item['id'] = $prefix.bin2hex(random_bytes(4));
+				}
+				$seen[(string) $item['id']] = true;
+				$list[] = $item;
 			}
 		}
 

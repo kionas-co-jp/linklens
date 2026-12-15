@@ -44,6 +44,21 @@ window.LinkLensDemoServer = (function () {
 	// the port has a neighbor other than the device with the address itself (EndpointFinder::throughNeighbor())
 	const throughNeighbor = (p, mac) => (p.nbrs || []).some((n) => macHex(n.chassis_id) !== mac && macHex(n.port_id) !== mac);
 
+	// an LLDP / CDP neighbor matches a search: management address (or its start), chassis ID / port ID as a MAC address
+	// (or a part of one), a part of its system name (case ignored) or the address of a Zabbix host with that name
+	// (EndpointFinder::neighborMatches())
+	function neighborMatches(n, kind, value, nameIps) {
+		const ip = String(n.mgmt_ip || '');
+		if (kind === 'ip' || kind === 'ipprefix') return ip !== '' && (kind === 'ip' ? ip === value : ip.startsWith(value));
+		if (kind === 'mac') {
+			return [n.chassis_id, n.port_id].some((id) => {
+				const hx = macHex(id);
+				return hx !== '' && (value.length === 12 ? hx === value : macHasPart(hx, value));
+			});
+		}
+		return String(n.sysname || '').toLowerCase().includes(value.toLowerCase()) || (ip !== '' && nameIps.has(ip));
+	}
+
 	// where the demo page keeps the front panel definitions: {"host\n<hostid>" | "model\n<model>": definition}
 	const PANELS_KEY = 'linklens.panels.demo';
 	// the hosts the user of the demo page has no write permission to (?readonly=<hostid>,...): the others are "editable"
@@ -158,10 +173,13 @@ window.LinkLensDemoServer = (function () {
 					if (h.error) { s.no_data++; return; }
 					h.ports.forEach((p) => {
 						if (!p.show) return;
-						s.ports++;
-						const st = portState(p);
-						if (st === 'up') s.up++;
-						else if (st === 'down') s.down++;
+						// the ports of a switching hub one by one (PortDetails::hubCounts())
+						(Array.isArray(p.hub) && p.hub.length >= 2 ? p.hub : [null]).forEach((hs) => {
+							s.ports++;
+							const st = hs === null || p.admin === 2 ? portState(p) : hs;
+							if (st === 'up') s.up++;
+							else if (st === 'down') s.down++;
+						});
 						if (p.nbrs.length) s.nbr_ports++;
 						if (p.problem) s.problems++;
 					});
@@ -289,17 +307,22 @@ window.LinkLensDemoServer = (function () {
 				const D = model().demo || {}, arp = D.arp || {};
 				const [kind, value] = classifyQuery(q);
 				const out = {kind: kind === 'ipprefix' ? 'ip' : kind, results: [], truncated: false, tables: 0,
-					arp: Object.keys(arp).length};
+					arp: Object.keys(arp).length, neighbors: [], nbr_truncated: false, nbrs: 0};
 				if (value === '') return out;
+				const zbxHost = (ip) => {
+					const zh = ip && (D.zbx_hosts || []).find((h) => h.ips.includes(ip));
+					return zh ? {hostid: String(zh.hostid), name: zh.name} : null;
+				};
 				let wanted = null;
+				const nameIps = new Set();
 				if (kind === 'ip' || kind === 'ipprefix') {
 					wanted = new Set(Object.keys(arp).filter((m) => (kind === 'ip' ? arp[m] === value : arp[m].startsWith(value))));
 				}
 				else if (kind === 'name') {
-					const v = value.toLowerCase(), ips = new Set();
+					const v = value.toLowerCase();
 					(D.zbx_hosts || []).filter((h) => h.name.toLowerCase().includes(v) || h.host.toLowerCase().includes(v))
-						.forEach((h) => h.ips.forEach((ip) => ips.add(ip)));
-					wanted = new Set(Object.keys(arp).filter((m) => ips.has(arp[m])));
+						.forEach((h) => h.ips.forEach((ip) => { if (ip) nameIps.add(ip); }));
+					wanted = new Set(Object.keys(arp).filter((m) => nameIps.has(arp[m])));
 				}
 				else if (value.length === 12) wanted = new Set([value]);
 				const tables = model().hosts.filter((h) => h.ports.some((p) => p.fdb)).sort((a, b) => a.hostid - b.hostid);
@@ -318,13 +341,24 @@ window.LinkLensDemoServer = (function () {
 				}
 				hits.forEach((rows, mac) => {
 					rows.sort((a, b) => (a.uplink - b.uplink) || (a.count - b.count) || (a.hostid - b.hostid) || (a.ifindex - b.ifindex));
-					const ip = arp[mac] || '', zh = ip && (D.zbx_hosts || []).find((h) => h.ips.includes(ip));
+					const ip = arp[mac] || '';
 					const others = rows.slice(1).map(({alias, pvid, ...o}) => o);
-					out.results.push(Object.assign({mac: mac.match(/../g).join(':'), ip, host: zh ? {hostid: String(zh.hostid), name: zh.name} : null},
+					out.results.push(Object.assign({mac: mac.match(/../g).join(':'), ip, host: zbxHost(ip)},
 						rows[0], {others: others.slice(0, 5), others_more: Math.max(0, others.length - 5)}));
 				});
 				out.results.sort((a, b) => ((a.ip === '') - (b.ip === '')) || ((ipNum(a.ip) || 0) - (ipNum(b.ip) || 0)) ||
 					(a.mac < b.mac ? -1 : a.mac > b.mac ? 1 : 0));
+				// the ports with a matching LLDP / CDP neighbor, in hostid and ifIndex order (EndpointFinder::neighborRows())
+				model().hosts.slice().sort((a, b) => a.hostid - b.hostid).forEach((h) => h.ports.filter((p) => (p.nbrs || []).length)
+					.sort((a, b) => a.ifindex - b.ifindex).forEach((p) => p.nbrs.forEach((n) => {
+						out.nbrs++;
+						if (!neighborMatches(n, kind, value, nameIps)) return;
+						if (out.neighbors.length >= 100) { out.nbr_truncated = true; return; }
+						const ip = n.mgmt_ip || '';
+						out.neighbors.push({hostid: String(h.hostid), switch: h.name, ifindex: p.ifindex, port: String(p.name),
+							alias: p.alias || '', name: n.sysname || '', chassis_id: n.chassis_id || '', port_id: n.port_id || '',
+							port_desc: n.port_desc || '', ip, proto: n.proto || 'lldp', host: ip ? zbxHost(ip) : null});
+					})));
 				return out;
 			},
 
@@ -345,22 +379,25 @@ window.LinkLensDemoServer = (function () {
 			},
 
 			// devices found by LLDP / CDP that are not in Zabbix, have an IPv4 management address and announce a bridge or
-			// a router, but no phone or station (as Discovery::isCandidate)
+			// a router, but no phone or station (as Discovery::isCandidate); switches and routers first, then access points
+			// and hosts that announce a MAC address as port ID (as Discovery::listedLater), each by address
 			discover() {
-				const found = new Map();
+				const found = new Map(), later = new Map();
 				model().hosts.forEach((h) => h.ports.forEach((p) => p.nbrs.forEach((n) => {
 					const caps = n.caps || [];
 					if (n.hostid != null || ipNum(n.mgmt_ip) === null || !caps.some((c) => c === 'bridge' || c === 'router')
 						|| caps.some((c) => c === 'phone' || c === 'station')) return;
 					if (!found.has(n.mgmt_ip)) {
+						later.set(n.mgmt_ip, caps.includes('wlan') || n.port_subtype === 3 ? 1 : 0);
 						found.set(n.mgmt_ip, {ip: n.mgmt_ip, name: n.sysname || '', chassis_id: n.chassis_id || '', caps: n.caps,
 							descr: n.sys_desc || '', proto: n.proto || 'lldp', from_hostid: String(h.hostid), from: h.name,
 							from_port: String(p.name), seen: 0});
 					}
 					found.get(n.mgmt_ip).seen++;
 				})));
-				return {rows: Array.from(found.values()).sort((a, b) => ipNum(a.ip) - ipNum(b.ip)), truncated: false,
-					generated: model().generated};
+				const rows = Array.from(found.values())
+					.sort((a, b) => (later.get(a.ip) - later.get(b.ip)) || (ipNum(a.ip) - ipNum(b.ip)));
+				return {rows, truncated: false, generated: model().generated};
 			},
 
 			ports({hostid}) {

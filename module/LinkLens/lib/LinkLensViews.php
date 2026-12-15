@@ -60,8 +60,9 @@ class LinkLensViews {
 		$sum = ['devices' => count($this->scope), 'ports' => 0, 'up' => 0, 'down' => 0, 'nbr_ports' => 0,
 			'no_data' => 0, 'problems' => 0
 		];
+		$stats = $this->repo->hubStats($this->stats());	// the ports of a switching hub one by one (Yamaha RTX)
 		foreach ($this->scope as $hostid => $host) {
-			$s = $this->stats()[$hostid] ?? null;
+			$s = $stats[$hostid] ?? null;
 			if ($s === null) {
 				$sum['no_data']++;
 				continue;

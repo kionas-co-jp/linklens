@@ -518,7 +518,8 @@ window.LinkLens = (function () {
 	// scrolled area, a copy of it is fixed at the top of that area, scrolled sideways with the table, and a click on one of
 	// its cells clicks the cell of the table (sorting). CSS sticky cannot do it: wrap scrolls sideways (wide tables),
 	// which makes it the box the header would stick in, and the page scrolls instead (Zabbix: div.wrapper). Ends when
-	// wrap leaves the page (another tab, or the view drawn again) and is seen at the next scroll, resize or redraw.
+	// wrap leaves the page (another tab, or the view drawn again) and is seen at the next scroll, resize or redraw, or
+	// when another one starts (a refresh draws the tables again without scrolling: their listeners are dropped then).
 	// the box that scrolls the page around node (Zabbix: div.wrapper, below the page title), null: the window
 	function pageScroller(node) {
 		for (let e = node.parentElement; e && e !== document.body; e = e.parentElement) {
@@ -527,7 +528,9 @@ window.LinkLens = (function () {
 		return null;
 	}
 
+	const stickyHeads = new Set();	// the end() of each header that follows the scrolling
 	function stickyHead(wrap) {
+		for (const end of [...stickyHeads]) end();	// each ends only when its table left the page
 		const box = el('div', {class: 'pm-sticky-head'});
 		wrap.after(box);
 		let src = null, srcWidth = 0, frame = 0, scroller;
@@ -554,15 +557,19 @@ window.LinkLens = (function () {
 			srcWidth = table.offsetWidth;
 		}
 
+		function end() {
+			if (wrap.isConnected) return;
+			document.removeEventListener('scroll', schedule, true);
+			window.removeEventListener('resize', rebuild);
+			redrawn.disconnect();
+			if (frame) cancelAnimationFrame(frame);
+			box.remove();
+			stickyHeads.delete(end);
+		}
+
 		function update() {
 			frame = 0;
-			if (!wrap.isConnected) {
-				document.removeEventListener('scroll', schedule, true);
-				window.removeEventListener('resize', rebuild);
-				redrawn.disconnect();
-				box.remove();
-				return;
-			}
+			if (!wrap.isConnected) { end(); return; }
 			const table = wrap.querySelector(':scope > table'), head = table && table.tHead;
 			const r = wrap.getBoundingClientRect(), hr = head ? head.getBoundingClientRect() : null, top = viewTop();
 			if (!head || hr.top >= top || r.bottom <= top + hr.height) {
@@ -584,6 +591,7 @@ window.LinkLens = (function () {
 		window.addEventListener('resize', rebuild);
 		const redrawn = new MutationObserver(rebuild);	// another page, sorted: a new table
 		redrawn.observe(wrap, {childList: true});
+		stickyHeads.add(end);
 	}
 
 	// A box that scrolls sideways (a wide table, a long front panel) has its scroll bar at its end, which can be far
@@ -946,7 +954,7 @@ window.LinkLens = (function () {
 		if (!opts && S.cfg.can_edit_panels && h.editable && panelEditor) head.appendChild(panelEditEntry(h, ports));
 		card.appendChild(frontPanel(h, plan, maxW, opts));
 		card.appendChild(el('div', {class: 'pm-detail'}));
-		if (!opts) card.appendChild(connectionTable(h, ports));
+		if (!opts) card.appendChild(connectionTable(h, connectionPorts(ports)));
 		return card;
 	}
 
@@ -1044,6 +1052,19 @@ window.LinkLens = (function () {
 				oper: st === 'up' ? 1 : (st === 'down' ? 2 : 4),
 				nbrs: st === 'up' && up === 1 ? p.nbrs : []
 			})));
+		});
+		return out;
+	}
+
+	// the ports of the connection list: those of a built-in switching hub one by one, as the front panel draws them (in
+	// the order of their names); a hub whose neighbors are on none of its ports (several of them up: which one is not
+	// known) keeps the row of its interface for them, before its ports
+	function connectionPorts(ports) {
+		const out = [];
+		ports.forEach((p) => {
+			const hub = panelPorts([p]);
+			if (hub.length > 1 && p.nbrs.length && !hub.some((q) => q.nbrs.length)) out.push(p);
+			hub.forEach((q) => out.push(q));
 		});
 		return out;
 	}
@@ -1297,7 +1318,9 @@ window.LinkLens = (function () {
 		const port = [esc(p.name), orDash(p.alias), orDash(fmtSpeed(p.speed)),
 			`<span class="pm-st pm-st-${portState(p)}">${portState(p)}</span>`, orDash(p.pvid),
 			orDash(p.tagged_vlans, esc(vlanList(p.tagged_vlans))), detailBadges(p) || DASH];
-		const metric = [orDash(p.in_bps, fmtBps(p.in_bps)), orDash(p.out_bps, fmtBps(p.out_bps)), orDash(u, utilBar(u) + ' ' + fmtPct(u))];
+		const of = p.hubOf ? ` <span class="pm-dim">(${esc(p.hubOf)})</span>` : '';	// a port of a hub: the traffic of the hub
+		const metric = [orDash(p.in_bps, fmtBps(p.in_bps) + of), orDash(p.out_bps, fmtBps(p.out_bps) + of),
+			orDash(u, utilBar(u) + ' ' + fmtPct(u) + of)];
 		return (p.nbrs.length ? p.nbrs : [null]).map((n, i) => {
 			const cells = (i ? port.map(() => '') : port).concat(neighborCells(n), i ? metric.map(() => '') : metric);
 			return `<tr${p.problem ? ' class="pm-row-prob"' : ''}>` + cells.map((c, k) =>
@@ -1759,15 +1782,41 @@ window.LinkLens = (function () {
 		return sec;
 	}
 
-	// results of EndpointFinder::find(): one row per address, at the port with the fewest addresses
+	// results of EndpointFinder::find(): from the MAC address tables one row per address, at the port with the fewest
+	// addresses; then the ports where a matching device is an LLDP / CDP neighbor
 	function findResultHtml(d) {
-		if (!d.results.length) {
-			return findMsg(tr('Not found. Searched {tables} MAC address tables and {arp} ARP entries.', {tables: d.tables, arp: d.arp}));
+		if (!d.results.length && !d.neighbors.length) {
+			return findMsg(tr('Not found. Searched {tables} MAC address tables, {arp} ARP entries and {nbrs} LLDP / CDP neighbors.',
+				{tables: d.tables, arp: d.arp, nbrs: d.nbrs}));
 		}
-		const head = ['MAC', tr('IP address'), tr('Zabbix host'), tr('Switch'), tr('Port'), tr('Description'), 'PVID',
-			tr('Addresses on the port'), tr('Other ports'), ''];
-		return (d.truncated ? findMsg(tr('Only the first {n} are shown.', {n: d.results.length}), true) : '') +
-			findTable(head, d.results.map(findRowHtml));
+		const sub = (text) => `<h4 class="pm-find-sub">${esc(text)}</h4>`;
+		let html = '';
+		if (d.results.length) {
+			const head = ['MAC', tr('IP address'), tr('Zabbix host'), tr('Switch'), tr('Port'), tr('Description'), 'PVID',
+				tr('Addresses on the port'), tr('Other ports'), ''];
+			html += sub(tr('MAC address table')) +
+				(d.truncated ? findMsg(tr('Only the first {n} are shown.', {n: d.results.length}), true) : '') +
+				findTable(head, d.results.map(findRowHtml));
+		}
+		if (d.neighbors.length) {
+			const head = [tr('Neighbor'), tr('Neighbor port'), tr('IP address'), tr('Zabbix host'), tr('Switch'), tr('Port'),
+				tr('Description'), tr('Protocol')];
+			html += sub(tr('LLDP / CDP neighbors')) +
+				(d.nbr_truncated ? findMsg(tr('Only the first {n} are shown.', {n: d.neighbors.length}), true) : '') +
+				findTable(head, d.neighbors.map(findNeighborRowHtml));
+		}
+		return html;
+	}
+
+	// a port where the device is an LLDP / CDP neighbor: its name (chassis ID below), its port (description below)
+	function findNeighborRowHtml(n) {
+		const name = n.name ? esc(n.name) + (n.chassis_id ? `<br><span class="pm-dim">${esc(n.chassis_id)}</span>` : '') : orDash(n.chassis_id);
+		const port = !n.port_id ? orDash(n.port_desc) : esc(n.port_id) + (n.port_desc && n.port_desc !== n.port_id
+			? `<br><span class="pm-dim">${esc(n.port_desc)}</span>` : '');
+		return `<tr><td class="pm-wrap">${name}</td><td class="pm-wrap">${port}</td><td>${orDash(n.ip)}</td>` +
+			`<td>${n.host ? `<a href="${latestUrl(n.host.hostid)}">${esc(n.host.name)}</a>` : DASH}</td>` +
+			`<td>${portLink(n.hostid, n.ifindex, n.switch)}</td><td class="pm-wrap">${esc(n.port)}</td>` +
+			`<td class="pm-wrap">${orDash(n.alias)}</td><td>${esc(String(n.proto).toUpperCase())}</td></tr>`;
 	}
 
 	function findRowHtml(r) {
