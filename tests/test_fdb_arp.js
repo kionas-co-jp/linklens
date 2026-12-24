@@ -168,6 +168,17 @@ assert.ok(bigOut.length <= 60000 && r.trunc > 0, 'truncated: ' + bigOut.length);
 assert.strictEqual(Object.keys(r.ports).length, 3000, 'every port still counted');
 assert.strictEqual(r.ports['3'].length, 12, 'one address: kept');
 assert.strictEqual(r.ports['2'], 3, 'three addresses: only the count');
+// of the ports with as many addresses the lower ifIndex first: the same ports at every poll, whatever order the
+// sort of the engine leaves equal elements in (here: handed the keys in reverse) and whatever the order of the rows
+const cutOfTwo = Object.keys(r.ports).filter((p) => p % 3 === 1 && typeof r.ports[p] === 'number').map(Number);
+assert.deepStrictEqual([cutOfTwo.length, Math.max(...cutOfTwo)], [381, 1141], 'two addresses: the first 381 ports');
+const engineSort = Array.prototype.sort;
+let reversedOut;
+Array.prototype.sort = function (compare) { return engineSort.call(this.reverse(), compare); };
+try { reversedOut = new Function('value', fdbSrc)(bigText); }
+finally { Array.prototype.sort = engineSort; }
+assert.strictEqual(reversedOut, bigOut, 'equal elements in another order: the same value');
+assert.strictEqual(new Function('value', fdbSrc)(big.slice().reverse().join('\n')), bigOut, 'rows in another order');
 
 // ---- ARP: ipNetToPhysicalTable (IPv4 only) and ipNetToMediaTable, invalid entries and broadcast left out,
 // the address as Hex-STRING or with the MIB loaded ("0:50:56:..."), split into 4 parts by address

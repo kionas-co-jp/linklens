@@ -25,6 +25,10 @@ class PortMetrics {
 	 * its own query).
 	 */
 	private const TRAFFIC = ['in.bps', 'out.bps', 'util.in', 'util.out'];
+	/** Items read by one history.get. */
+	private const HISTORY_CHUNK = 2000;
+	/** Items read by one item.get by item ID. */
+	private const ITEM_CHUNK = 5000;
 
 	/**
 	 * Metric items of the hosts for LinkLensRepository::entries() ($metrics: the mode, see there): hostid => ifindex =>
@@ -213,7 +217,7 @@ class PortMetrics {
 
 		$last = [];
 		foreach ($groups as $sec => $itemids) {
-			foreach (array_chunk($itemids, 2000) as $chunk) {
+			foreach (array_chunk($itemids, self::HISTORY_CHUNK) as $chunk) {
 				$last = self::latestRows(API::History()->get([
 					'output' => ['itemid', 'clock', 'ns', 'value'],
 					'history' => ITEM_VALUE_TYPE_FLOAT,
@@ -251,7 +255,7 @@ class PortMetrics {
 	/** lastvalue / lastclock of items read with item.get: itemid => item. */
 	private static function itemLastValues(array $itemids): array {
 		$out = [];
-		foreach (array_chunk($itemids, 5000) as $chunk) {
+		foreach (array_chunk($itemids, self::ITEM_CHUNK) as $chunk) {
 			foreach (API::Item()->get([
 				'output' => ['itemid', 'lastvalue', 'lastclock'],
 				'itemids' => $chunk

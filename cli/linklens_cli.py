@@ -6,11 +6,10 @@
 LinkLens for Zabbix - CLI (cron / batch)
 
   find      the switch port where a MAC address / IP address / Zabbix host is connected
-  path      the path between two IPv4 addresses through the routers / L3 switches
   discover  network devices not in Zabbix (LLDP / CDP neighbors); --register adds them as disabled hosts
 
-The commands maps, csv, snapshot, diff, history, unused, work and netbox, and find --history, are LinkLens Pro: they
-and their options are in linklens_pro.py next to this file (Pro edition only). The free edition knows their names:
+The commands maps, csv, snapshot, diff, history, unused, work, netbox and newmac, and find --history, are LinkLens Pro:
+they and their options are in linklens_pro.py next to this file (Pro edition only). The free edition knows their names:
 whatever their arguments are, they end with the Pro notice and the exit code 2 (pro_notice(): a cron line made for
 the Pro edition is no usage error).
 
@@ -27,12 +26,16 @@ Requires: Python 3.8+, requests
 import argparse
 import csv
 import datetime as dt
+import errno
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
+import stat
 import sys
+import tempfile
 import time
 
 PORTS_KEY = 'linklens.ports'
@@ -56,22 +59,31 @@ DETAIL_KEYS = ('linklens.portx', 'linklens.hub', 'linklens.dom', 'linklens.cisco
 DEVICE_KEY = 'linklens.device'                # model, serial number, software version of the device
 SERIAL_KEY = 'linklens.device.serial'         # the serial number (template 7.0-13: its walk may fail on its own)
 L3_KEY = 'linklens.l3'                        # routing neighbors (OSPF / BGP)
-ROUTES_KEY_PREFIX = 'linklens.routes['        # routing table
 DUPLEX = {2: 'half', 3: 'full'}
 STP = {2: 'blocking', 3: 'listening', 4: 'learning', 5: 'forwarding', 6: 'broken'}
 POE = {1: 'disabled', 2: 'searching', 3: 'delivering', 4: 'fault', 5: 'test', 6: 'fault'}
 HUB = {0: 'unknown', 1: 'up', 2: 'down'}
+PSE = {0: 'unknown', 1: 'on', 2: 'off', 3: 'faulty'}   # PoE power source status (template 7.0-19)
+PSE_MAX = 64                # PoE power sources of a device at most (as PortDetails::PSE_MAX)
+MTU_MIN, MTU_MAX = 64, 65535                # ifMtu taken (as PortDetails::MTU_MIN / MTU_MAX)
+MTU_TYPES = (6, 62, 69, 117, 161)           # ifType of the ports the MTU of the device is of (Ethernet, LAG)
 HUB_MAX = 64    # ports of a built-in switching hub (template/src/portx.js)
 TAG_MAX = 16384             # characters of the tagged VLANs of a port detail (as PortDetails::TAG_MAX)
+# characters at most of the name of a link aggregation, of a transceiver and of a VLAN; of the texts of the device
+# (model and software version; product name; serial number and description); chassis of a stack counted at most;
+# watts of a PoE power source at most: the same as the constants of PortDetails
+LAG_MAX, XCVR_MAX, VLAN_NAME_MAX = 64, 40, 32
+MODEL_MAX, PRODUCT_MAX, DESCR_MAX = 64, 80, 200
+MEMBERS_MAX = 999
+PSE_WATTS_MAX = 1000000
 NAME_BATCH = 100            # neighbor names per host.get (as LinkLensRepository::NAME_BATCH)
 OSPF_STATES = {1: 'down', 2: 'attempt', 3: 'init', 4: 'two-way', 5: 'exchange start', 6: 'exchange', 7: 'loading',
                8: 'full'}
 BGP_STATES = {1: 'idle', 2: 'connect', 3: 'active', 4: 'open sent', 5: 'open confirm', 6: 'established'}
 PEERS_MAX = 20                               # routing neighbors not in Zabbix listed per device in the L3 view
-ROUTE_PROTOCOLS = {2: 'connected', 3: 'static', 8: 'RIP', 9: 'IS-IS', 13: 'OSPF', 14: 'BGP', 16: 'EIGRP'}
-PATH_HOPS_MAX = 32
 FIND_RESULT_MAX = 100                        # addresses listed by find at most
 FIND_OTHERS_MAX = 5                          # other ports listed per address
+PHP_INT_MAX = 2 ** 63 - 1                    # integers of the PHP module (a larger number is a float there)
 
 
 # --------------------------------------------------------------------------------------------
@@ -101,9 +113,26 @@ class I18n:
     @classmethod
     def _load_dir(cls, d):
         for f in sorted(f for f in os.listdir(d) if f.endswith('.json')):
-            with open(os.path.join(d, f), encoding='utf-8') as fp:
+            data = cls._read_catalog(os.path.join(d, f))
+            if data is not None:
+                cls.catalogs.setdefault(data.get('lang', f[:-5]), data)
+
+    @staticmethod
+    def _read_catalog(path):
+        """The catalog in the file path; None, with a warning, for a file that is not one (edited by hand, cut short):
+        the texts of that language are then the English ones."""
+        try:
+            with open(path, encoding='utf-8') as fp:
                 data = json.load(fp)
-            cls.catalogs.setdefault(data.get('lang', f[:-5]), data)
+        except (OSError, ValueError, RecursionError) as e:  # ValueError: also a text that is not UTF-8
+            data, why = None, e
+        else:
+            why = 'not a catalog of LinkLens'
+            if isinstance(data, dict) and all(isinstance(data.get(k, {}), dict) for k in ('messages', 'one')) \
+                    and isinstance(data.get('lang', ''), str):
+                return data
+        print('WARNING: %s skipped: %s' % (path, why), file=sys.stderr)
+        return None
 
     @classmethod
     def normalize(cls, code):
@@ -148,6 +177,9 @@ def tr(msgid, **params):
 # Zabbix API
 # --------------------------------------------------------------------------------------------
 class ZabbixAPI:
+    # Zabbix 7.0 rejects these methods with an authorization header
+    NO_AUTH_METHODS = ('apiinfo.version', 'user.checkAuthentication')
+
     def __init__(self, url, token, verify=True, timeout=60):
         try:
             import requests  # imported lazily so diff works without requests
@@ -155,7 +187,9 @@ class ZabbixAPI:
             raise SystemExit('the Python module "requests" is required: install python3-requests (dnf / apt) or '
                              'run pip3 install requests')
         self._s = requests.Session()
-        self._s.verify = verify
+        # given with every request as well: requests does not look at Session.verify when REQUESTS_CA_BUNDLE or
+        # CURL_CA_BUNDLE is set (--insecure would then be ignored)
+        self._s.verify = self.verify = verify
         self.url = url.rstrip('/') + ('' if url.endswith('api_jsonrpc.php') else '/api_jsonrpc.php')
         self.token = token
         self.timeout = timeout
@@ -164,10 +198,15 @@ class ZabbixAPI:
     def call(self, method, params):
         self._id += 1
         headers = {'Content-Type': 'application/json-rpc'}
-        if method != 'apiinfo.version':  # Zabbix 7.0 rejects apiinfo.version with an authorization header
+        if method not in self.NO_AUTH_METHODS:
             headers['Authorization'] = 'Bearer ' + self.token
+        # a redirect is not followed: it would carry the API token to the address it names, and turn the call into
+        # a GET that the API does not answer
         r = self._s.post(self.url, json={'jsonrpc': '2.0', 'method': method, 'params': params, 'id': self._id},
-                         headers=headers, timeout=self.timeout)
+                         headers=headers, timeout=self.timeout, allow_redirects=False, verify=self.verify)
+        if 300 <= r.status_code < 400:
+            raise RuntimeError('%s: %s redirects to %s: give that URL as ZABBIX_URL (--url)'
+                               % (method, self.url, r.headers.get('Location', '?')))
         r.raise_for_status()
         try:
             body = r.json()
@@ -188,11 +227,18 @@ def norm(s):
     return re.sub(r'\s+', '', str(s or '')).lower()
 
 
+SURROGATE_RE = re.compile(r'\\u[dD][89a-fA-F]|[\ud800-\udfff]')
+
+
 def _load_json(text):
-    """The JSON object of an item value (the template stores objects), None for anything else."""
+    """The JSON object of an item value (the template stores objects), None for anything else: no JSON, nested too
+    deep to read, or with a lone surrogate ("\\ud800": no UTF-8 text, refused by json_decode of PHP as well)."""
+    text = text or ''
     try:
-        js = json.loads(text or '')
-    except ValueError:
+        js = json.loads(text)
+        if SURROGATE_RE.search(text):  # a pair is a character, a lone one cannot be encoded
+            json.dumps(js, ensure_ascii=False).encode('utf-8')
+    except (ValueError, RecursionError):  # ValueError: also UnicodeEncodeError
         return None
     return js if isinstance(js, dict) else None
 
@@ -202,32 +248,74 @@ def _load_json(text):
 # item, history.push, an older template). As LinkLensRepository::cleanTable().
 # --------------------------------------------------------------------------------------------
 PORT_TEXT = ('name', 'descr', 'alias', 'mac', 'tagged_vlans', 'nbr_label')
-NBR_TEXT = ('sysname', 'chassis_id', 'port_id', 'port_desc', 'sys_desc', 'mgmt_ip', 'proto')
+PORT_TEXT_MAX = 255     # characters of a text of a port or a neighbor (not of tagged_vlans: a list of VLANs)
+# fields of a port that are numbers: an integer, None for anything else
+PORT_NUMBERS = ('speed', 'oper', 'admin', 'type', 'pvid', 'show', 'mtu', 'port_subtype')
+# what the loader adds to a port (its metric items, link-down trigger, MAC address table and details; "triggerid":
+# LinkLens Pro): never taken from the item value
+PORT_LOADED = ('itemids', 'problem', 'fdb', 'triggerid', 'in_bps', 'out_bps', 'util_in', 'util_out', 'in_err',
+               'out_err', 'lag', 'duplex', 'stp', 'poe', 'rx_dbm', 'tx_dbm', 'xcvr', 'hub')
+NBR_TEXT = ('sysname', 'chassis_id', 'port_id', 'port_desc', 'sys_desc', 'mgmt_ip')
+# what resolving a neighbor adds to it (_resolve_neighbors): never taken from the item value
+NBR_RESOLVED = ('hostid', 'host_name', 'host_tech', 'node', 'in_scope', 'self')
+CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 
 def _text(v):
-    return '' if v is None or isinstance(v, (dict, list)) else (str(int(v)) if isinstance(v, bool) else str(v))
+    """A scalar as text, without control characters: a CSV line with a NUL cannot be read back by Python before
+    3.11, a port name with a tab or a line break cannot be stored in a front panel definition."""
+    if v is None or isinstance(v, (dict, list)):
+        return ''
+    return CONTROL_CHARS_RE.sub('', ('1' if v else '') if isinstance(v, bool) else str(v))
+
+
+def _port_text(v):
+    """A text of a port or a neighbor: PORT_TEXT_MAX characters at most."""
+    return _text(v)[:PORT_TEXT_MAX]
+
+
+# a number in text as PHP reads it: blanks, a sign, digits with a fraction and an exponent
+PHP_BLANKS = ' \t\n\r\v\f'
+PHP_NUMBER_RE = re.compile(r'[ \t\n\r\v\f]*(?P<sign>[+-]?)(?:(?P<int>[0-9]+)(?P<frac>\.[0-9]*)?|\.[0-9]+)'
+                           r'(?P<exp>[eE][+-]?[0-9]+)?')
+PHP_INT_DIGITS = 19     # digits of PHP_INT_MAX: more of them are not read (Python refuses to read very long numbers)
+
+
+def _php_number(s, whole):
+    """The number at the start of a text as PHP reads it: an integer, or a float (a fraction, an exponent, or too
+    large for an integer of PHP); None without one. whole: only when the text is nothing but the number and blanks
+    (is_numeric() of PHP)."""
+    m = PHP_NUMBER_RE.match(s)
+    if not m or (whole and s[m.end():].strip(PHP_BLANKS) != ''):
+        return None
+    if m.group('int') is not None and m.group('frac') is None and m.group('exp') is None:
+        digits = m.group('int').lstrip('0') or '0'
+        n = int(m.group('sign') + digits) if len(digits) <= PHP_INT_DIGITS else None
+        if n is not None and -PHP_INT_MAX - 1 <= n <= PHP_INT_MAX:
+            return n
+    return float(s[m.start('sign'):m.end()])
 
 
 def _int_or_none(v):
+    """An integer, a float or a number in text as an integer of the PHP module (within PHP_INT_MAX), else None."""
     if isinstance(v, bool):
         return int(v)
     if isinstance(v, int):
-        return v
-    try:
-        f = float(v) if isinstance(v, (float, str)) else None
-    except ValueError:
+        return v if -PHP_INT_MAX - 1 <= v <= PHP_INT_MAX else None
+    if isinstance(v, str):
+        v = _php_number(v, whole=True)
+    if not isinstance(v, (int, float)) or not math.isfinite(v) or abs(float(v)) >= PHP_INT_MAX:
         return None
-    return int(f) if f is not None and math.isfinite(f) else None
+    return int(v)
 
 
 def _plain(v):
-    """A value of a field that is neither a text nor a list: a number (numbers in text as numbers), else None."""
+    """A value of a field of a port that is neither one of its texts nor a list: a number (a number in text as an
+    integer), another text as _port_text(), else None."""
     if v is None or isinstance(v, (bool, int, float)):
         return int(v) if isinstance(v, bool) else v
     if isinstance(v, str):
-        n = _int_or_none(v)
-        return n if n is not None else v
+        return _int_or_none(v) if _php_number(v, whole=True) is not None else _port_text(v)
     return None
 
 
@@ -250,10 +338,14 @@ def clean_port(port):
         return None
     out = {}
     for k, v in port.items():
-        if k == 'nbrs':
+        if k == 'nbrs' or k in PORT_LOADED:
             continue
-        if k in PORT_TEXT:
-            out[k] = None if v is None and k == 'tagged_vlans' else _text(v)
+        if k == 'tagged_vlans':
+            out[k] = None if v is None else _text(v)
+        elif k in PORT_TEXT:
+            out[k] = _port_text(v)
+        elif k in PORT_NUMBERS:
+            out[k] = _int_or_none(v)
         elif not isinstance(v, (dict, list)):
             out[k] = _plain(v)
     out.update(ifindex=ifindex, name=out.get('name', ''))
@@ -265,13 +357,19 @@ def clean_port(port):
 def clean_neighbor(nbr):
     out = {}
     for k, v in nbr.items():
+        if k in NBR_RESOLVED:
+            continue
         if k in NBR_TEXT:
             if v is not None:
-                out[k] = _text(v)
+                out[k] = _port_text(v)
+        elif k == 'proto':  # the protocol the neighbor was found by: the template names it for CDP only
+            out[k] = 'cdp' if v == 'cdp' else 'lldp'
         elif k == 'caps':
-            out['caps'] = [c for c in (v if isinstance(v, list) else []) if isinstance(c, str)]
-        elif not isinstance(v, (dict, list)):
-            out[k] = _plain(v)
+            out['caps'] = [_port_text(c) for c in (v if isinstance(v, list) else []) if isinstance(c, str)]
+        elif v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)):
+            out[k] = v
+        elif isinstance(v, str) and _php_number(v, whole=True) is not None:
+            out[k] = _int_or_none(v)
     out.setdefault('caps', [])
     return out
 
@@ -292,11 +390,14 @@ def fnum(v):
 
 # --------------------------------------------------------------------------------------------
 # last values of many items: item.get reads the last value of each item with an SQL query of its own (seconds for
-# thousands of ports); history.get reads them in chunks. As trafficLastValues() of LinkLensRepository.php.
+# thousands of ports); history.get reads them in chunks. As PortMetrics::withLastValues() of the module.
 # --------------------------------------------------------------------------------------------
-TIME_UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}
+DAY = 86400                     # seconds
+TIME_UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': DAY, 'w': 7 * DAY}
 USER_MACRO_RE = re.compile(r'^\{\$[A-Z0-9_.]+\}$')
-HISTORY_CHUNK = 2000            # items per history.get
+HISTORY_CHUNK = 2000            # items per history.get (same as PortMetrics::HISTORY_CHUNK)
+ITEM_CHUNK = 5000               # items per item.get by item ID (same as PortMetrics::ITEM_CHUNK)
+HISTORY_PERIOD = DAY            # seconds of history item.get takes a last value from (the default of Zabbix)
 
 
 def time_unit_seconds(s):
@@ -362,7 +463,7 @@ def user_macro_values(api, wanted):
 
 def host_intervals(api, items):
     """Update interval (s) of the hosts of the items: the delay of an item that is not dependent (delay 0), user
-    macros resolved. Hosts with flexible or scheduling intervals are left out. As updateIntervals() of the module."""
+    macros resolved. Hosts with flexible or scheduling intervals are left out. As PortMetrics::updateIntervals()."""
     delays = {}
     for it in items:
         if str(it.get('delay', '0')) != '0':
@@ -391,15 +492,15 @@ def metric_last_values(api, items, now=None):
         for k in range(0, len(ids), HISTORY_CHUNK):
             for r in api.call('history.get', {'output': ['itemid', 'clock', 'ns', 'value'], 'history': 0,
                                               'itemids': ids[k:k + HISTORY_CHUNK],
-                                              'time_from': max(now - 2 * sec, now - 86400 + 1)}):
+                                              'time_from': max(now - 2 * sec, now - HISTORY_PERIOD + 1)}):
                 cur = last.get(r['itemid'])
                 if cur is None or (int(r['clock']), int(r['ns'])) > (int(cur['clock']), int(cur['ns'])):
                     last[r['itemid']] = r
     missing = [it['itemid'] for it in items if it['itemid'] not in last]
     fallback = {}
-    for k in range(0, len(missing), 5000):
+    for k in range(0, len(missing), ITEM_CHUNK):
         for it in api.call('item.get', {'output': ['itemid', 'lastvalue', 'lastclock'],
-                                        'itemids': missing[k:k + 5000]}):
+                                        'itemids': missing[k:k + ITEM_CHUNK]}):
             fallback[it['itemid']] = it
     out = []
     for it in items:
@@ -413,11 +514,22 @@ def metric_last_values(api, items, now=None):
 # --------------------------------------------------------------------------------------------
 # Repository: Zabbix -> normalized model (hosts / nodes / links)
 # --------------------------------------------------------------------------------------------
+GRAPH_LIMIT = 1000      # hosts loaded at most, the default of --limit (same as LinkLensViews::GRAPH_LIMIT)
+
+
 class LinkLensRepository:
     def __init__(self, api):
         self.api = api
 
-    def load(self, groupids=None, hostids=None, limit=1000):
+    def load(self, groupids=None, hostids=None, limit=GRAPH_LIMIT, metrics=True, neighbors=True, graph=True):
+        """The model of the hosts with a port table, at most limit of them: {'generated', 'hosts': [entry], 'nodes',
+        'links', 'l3', 'truncated': more hosts than limit, 'limit'}. What a caller does not read can be left out, with
+        the API requests for it:
+        metrics=False: no traffic and error items, no link-down triggers (those fields of a port are None, 'problem'
+        False);
+        neighbors=False: the neighbors are not looked up among the Zabbix hosts (no 'hostid' in them);
+        graph=False: no map (no 'nodes', 'links', 'l3'; no 'fdb' in the ports). The map needs the neighbors looked
+        up."""
         groupids = [str(x) for x in (groupids or [])]
         hostids = [str(x) for x in (hostids or [])]
         opt = {'output': ['itemid', 'hostid', 'lastclock'], 'filter': {'key_': PORTS_KEY},
@@ -431,15 +543,32 @@ class LinkLensRepository:
         truncated = len(port_items) > limit
         port_items = port_items[:limit]
         hids = sorted({i['hostid'] for i in port_items}, key=int)
+        model = {'generated': int(dt.datetime.now().timestamp()), 'hosts': []}
         if not hids:
-            return {'generated': int(dt.datetime.now().timestamp()), 'hosts': [], 'nodes': [], 'links': []}
+            return dict(model, nodes=[], links=[]) if graph else model
 
+        out_hosts = self._host_entries(port_items, hids, metrics)
+        if graph:
+            self._attach_fdb(out_hosts)
+        for h in out_hosts.values():
+            h['vlans'] = host_vlans(h['ports'])
+        if neighbors or graph:
+            self._resolve_neighbors(out_hosts)
+        model['hosts'] = list(out_hosts.values())
+        if graph:
+            model.update(self._map(out_hosts, hids))
+        model.update({'truncated': truncated, 'limit': limit})
+        return model
+
+    def _host_entries(self, port_items, hids, metrics):
+        """{hostid: entry} of the hosts of the port table items, by host name: the ports with their details and, with
+        metrics, their traffic, errors and link-down problem."""
         tables = self._port_tables(hids)
         hosts = {h['hostid']: h for h in self.api.call('host.get', {
             'output': ['hostid', 'host', 'name', 'maintenance_status'], 'hostids': hids,
             'selectInterfaces': ['ip', 'dns', 'useip', 'main', 'type']})}
-        mindex = self._metric_index(hids)
-        tindex = self._link_down_triggers(hids)
+        mindex = self._metric_index(hids) if metrics else {}
+        tindex = self._link_down_triggers(hids) if metrics else {}
         details = port_details(self.api, sorted(tables, key=int))
 
         out_hosts = {}
@@ -448,18 +577,16 @@ class LinkLensRepository:
             if h:
                 out_hosts[h['hostid']] = self._host_entry(h, tables.get(h['hostid']), mindex.get(h['hostid'], {}),
                                                           tindex.get(h['hostid'], {}), details.get(h['hostid']))
+        return out_hosts
 
-        self._attach_fdb(out_hosts)
-        for h in out_hosts.values():
-            h['vlans'] = host_vlans(h['ports'])
-        self._resolve_neighbors(out_hosts)
+    def _map(self, out_hosts, hids):
+        """The map of the hosts: {'nodes', 'links', 'l3'}: the LLDP / CDP links, the devices of the MAC address
+        tables, the L3 view."""
         nodes, links = self._build_graph(out_hosts)
         self._mac_devices(out_hosts, nodes, links, self._arp_table(hids))
-        return {'generated': int(dt.datetime.now().timestamp()), 'hosts': list(out_hosts.values()),
-                'nodes': list(nodes.values()), 'links': list(links.values()),
+        return {'nodes': list(nodes.values()), 'links': list(links.values()),
                 'l3': l3_graph(out_hosts, nodes, links.values(), self._ip_addresses(hids),
-                               routing_neighbors(self.api, hids)),
-                'truncated': truncated, 'limit': limit}
+                               routing_neighbors(self.api, hids))}
 
     def _metric_index(self, hids):
         """Traffic, utilization and error items of the hosts with their last values (metric_last_values()), by host
@@ -484,7 +611,7 @@ class LinkLensRepository:
                 'selectTags': ['tag', 'value'], 'selectHosts': ['hostid']}):
             idx = next((tg['value'] for tg in t.get('tags', []) if tg['tag'] == 'ifindex'), None)
             if idx is not None and t.get('hosts'):
-                index.setdefault(t['hosts'][0]['hostid'], {})[int(idx)] = t
+                index.setdefault(t['hosts'][0]['hostid'], {})[_php_int(idx)] = t
         return index
 
     @classmethod
@@ -498,19 +625,28 @@ class LinkLensRepository:
                  'ip': main_if.get('ip') if str(main_if.get('useip', '1')) == '1' else main_if.get('dns'),
                  'maintenance': str(h.get('maintenance_status')) == '1',
                  'lastclock': (table or {}).get('lastclock', 0), 'local': {}, 'lldp_unmapped': 0,
-                 'device': None, 'ports': [], 'error': None}
+                 'device': None, 'poe': None, 'ports': [], 'error': None}
         if table is None:
             entry['error'] = 'no data'
             return entry
         entry['local'] = table.get('local') or {}
         entry['lldp_unmapped'] = table.get('lldp_unmapped', 0)
         entry['device'] = (details or {}).get('device')
+        entry['poe'] = (details or {}).get('poe')
         if details and details['vlans'] and isinstance(entry['local'], dict) and not entry['local'].get('vlans'):
             entry['local'] = dict(entry['local'], vlans=details['vlans'])
         dports = (details or {}).get('ports', {})
-        entry['ports'] = [cls._entry_port(apply_details(p, dports[int(p['ifindex'])]) if int(p['ifindex']) in dports
-                                          else p, metrics.get(int(p['ifindex']), {}), triggers.get(int(p['ifindex'])))
-                          for p in table['ports']]
+        mtu = (details or {}).get('mtu')
+
+        def with_details(p):
+            p = apply_details(p, dports[int(p['ifindex'])]) if int(p['ifindex']) in dports else p
+            # the MTU of the device for its Ethernet ports and link aggregations without one of their own
+            if mtu is not None and p.get('mtu') is None and p.get('type') in MTU_TYPES:
+                p = dict(p, mtu=mtu)
+            return p
+
+        entry['ports'] = [cls._entry_port(with_details(p), metrics.get(int(p['ifindex']), {}),
+                                          triggers.get(int(p['ifindex']))) for p in table['ports']]
         return entry
 
     @staticmethod
@@ -522,7 +658,7 @@ class LinkLensRepository:
 
         port = dict(p)
         port.update({
-            'speed': (p.get('speed') or 0) * 1000000,
+            'speed': (_int_or_none(p.get('speed')) or 0) * 1000000,
             'in_bps': mv('in.bps'), 'out_bps': mv('out.bps'),
             'util_in': mv('util.in'), 'util_out': mv('util.out'),
             'in_err': mv('in.errors'), 'out_err': mv('out.errors'),
@@ -551,7 +687,8 @@ class LinkLensRepository:
             js = _load_json(it.get('lastvalue')) if ARP_KEY_RE.match(it['key_']) else None
             table = js.get('m') if js is not None else None
             for mac, ip in (table.items() if isinstance(table, dict) else ()):
-                if isinstance(mac, str) and isinstance(ip, str):
+                # an IPv4 address in its usual form: no other text (an empty one) is an address to find a host by
+                if isinstance(mac, str) and ip_num(ip) is not None:
                     out.setdefault(mac.lower(), ip)
         return out
 
@@ -583,7 +720,7 @@ class LinkLensRepository:
                 names[f['hostid']] = f
         for h in out_hosts.values():
             names[h['hostid']] = h
-        add_mac_devices(places, nodes, links, arp, by_ip, names)
+        add_mac_devices(places, nodes, links, mac_owners(places, arp, by_ip, names))
 
     # ---- neighbor -> Zabbix host ----
     def _port_tables(self, hids):
@@ -603,8 +740,8 @@ class LinkLensRepository:
                 parts.setdefault(it['hostid'], {})[int(m.group(1))] = dict(js, lastclock=int(it.get('lastclock') or 0))
         tables = {}
         for hid, hp in parts.items():
-            count = int((hp.get(0) or {}).get('parts') or 0)
-            if count < 1 or any(k not in hp or int(hp[k].get('parts') or 0) != count for k in range(count)):
+            count = _php_int((hp.get(0) or {}).get('parts')) or 0
+            if count < 1 or any(k not in hp or (_php_int(hp[k].get('parts')) or 0) != count for k in range(count)):
                 continue  # a part not collected yet, or from a different split: incomplete
             tables[hid] = {'local': hp[0].get('local') or {}, 'lldp_unmapped': hp[0].get('lldp_unmapped', 0),
                            'ports': [p for k in range(count) for p in hp[k]['ports']],
@@ -620,7 +757,8 @@ class LinkLensRepository:
 
     def _resolve_neighbors(self, out_hosts):
         """Neighbor -> Zabbix host: chassis ID of the hosts loaded, then host name / visible name, then management IP
-        (LinkLensRepository::resolveNeighbors()). Sets hostid / host_name / host_tech / node of each neighbor."""
+        (LinkLensRepository::resolveNeighbors()). Sets hostid / host_name / host_tech / node of each neighbor; "self"
+        of a neighbor that is the host of the port itself (it stays a device not in Zabbix on the map)."""
         chassis = {h['local']['chassis_id'].lower(): h['hostid'] for h in out_hosts.values()
                    if (h.get('local') or {}).get('chassis_id')}
         names = {short_name(n['sysname']) for _, _, n in _neighbors(out_hosts) if n.get('sysname')}
@@ -634,6 +772,8 @@ class LinkLensRepository:
                 extra_hosts[f['hostid']] = f
         for h, _, n in _neighbors(out_hosts):
             hid = _match_neighbor(n, chassis, by_name, by_ip)
+            if hid and hid == h['hostid']:
+                n['self'] = True  # the switch hears its own frames (a loop): not a device missing in Zabbix
             if hid and hid != h['hostid']:
                 src = out_hosts.get(hid) or extra_hosts.get(hid) or {}
                 n['hostid'] = hid
@@ -675,27 +815,27 @@ class LinkLensRepository:
         return by_ip
 
     @staticmethod
-    def _find_remote_port(out_hosts, local_host, local_port, n):
+    def _find_remote_port(out_hosts, local_host, local_port, n, indexes):
+        """The port of the neighbor's host (one of out_hosts) at the other end of the link that local_port of
+        local_host has with the neighbor n, None when it is not found. indexes: the port indexes of the hosts looked
+        at so far (_port_index()), kept by the caller for the next neighbor."""
         rh = out_hosts.get(n.get('hostid'))
         if not rh:
             return None
-        keys = {norm(n.get('port_id')), norm(n.get('port_desc'))} - {''}
-        for rp in rh['ports']:
-            if keys & {norm(rp.get('name')), norm(rp.get('descr')), norm(rp.get('mac'))}:
-                return rp
-        # reverse: the remote port that sees us on local_port
-        lk = {norm(local_port.get('name')), norm(local_port.get('descr')), norm(local_port.get('mac'))} - {''}
-        for rp in rh['ports']:
-            for rn in rp.get('nbrs', []):
-                if rn.get('hostid') == local_host['hostid'] and \
-                        lk & {norm(rn.get('port_id')), norm(rn.get('port_desc'))}:
-                    return rp
+        index = indexes.get(rh['hostid'])
+        if index is None:
+            index = indexes[rh['hostid']] = _port_index(rh)
+        # the port the neighbor names
+        rp = _first_port(index, index['named'], (norm(n.get('port_id')), norm(n.get('port_desc'))))
+        if rp is None:  # reverse: the remote port that sees us on local_port
+            rp = _first_port(index, index['seen'].get(local_host['hostid'], {}), (
+                norm(local_port.get('name')), norm(local_port.get('descr')), norm(local_port.get('mac'))))
+        if rp is not None:
+            return rp
         # last resort: a locally assigned port ID that is the remote ifIndex (Junos sends "515" by default)
         pid = str(n.get('port_id') or '')
         if n.get('port_subtype') == 7 and re.fullmatch(r'[0-9]+', pid):
-            for rp in rh['ports']:
-                if str(rp.get('ifindex')) == pid:
-                    return rp
+            return _first_port(index, index['ifindex'], (pid,))
         return None
 
     def _build_graph(self, out_hosts):
@@ -703,12 +843,12 @@ class LinkLensRepository:
         nodes = {'h:' + h['hostid']: {'id': 'h:' + h['hostid'], 'kind': 'host', 'hostid': h['hostid'],
                                       'host': h['host'], 'label': h['name'], 'ip': h.get('ip'), 'in_scope': True}
                  for h in out_hosts.values()}
-        links, seen_caps = {}, {}
+        links, seen_caps, indexes = {}, {}, {}
         for h, p, n in _neighbors(out_hosts):
             if n['node'] not in nodes:
                 nodes[n['node']] = _neighbor_node(n)
             seen_caps.setdefault(n['node'], set()).update(n.get('caps') or [])
-            rp = self._find_remote_port(out_hosts, h, p, n)
+            rp = self._find_remote_port(out_hosts, h, p, n, indexes)
             key = _link_key(h, p, n, rp)
             if key not in links:
                 links[key] = _link(key, h, p, n, rp)
@@ -717,6 +857,29 @@ class LinkLensRepository:
             if node['kind'] == 'host' and seen_caps.get(nid):
                 node['caps'] = sorted(seen_caps[nid])
         return nodes, links
+
+
+def _port_index(host):
+    """What finds a port of host from what a neighbor says, read once per host instead of a search through its ports
+    for every neighbor: 'ports' (the ports in order), and the place in them of the first port by key: 'named' (its
+    name, description or MAC address, normalized), 'seen' (hostid of a neighbor it sees: the port ID or port
+    description of that neighbor, normalized), 'ifindex'. As LinkLensRepository::portIndex()."""
+    index = {'ports': host['ports'], 'named': {}, 'seen': {}, 'ifindex': {}}
+    for at, rp in enumerate(host['ports']):
+        for text in (rp.get('name'), rp.get('descr'), rp.get('mac')):
+            index['named'].setdefault(norm(text), at)
+        for rn in rp.get('nbrs', []):
+            seen = index['seen'].setdefault(rn.get('hostid'), {})
+            seen.setdefault(norm(rn.get('port_id')), at)
+            seen.setdefault(norm(rn.get('port_desc')), at)
+        index['ifindex'].setdefault(str(rp.get('ifindex')), at)
+    return index
+
+
+def _first_port(index, places, keys):
+    """The first port in order that one of keys names in places (key: place in index['ports']), None: none."""
+    found = [places[k] for k in keys if k and k in places]
+    return index['ports'][min(found)] if found else None
 
 
 def _neighbors(hosts):
@@ -758,7 +921,7 @@ def _neighbor_node(n):
                 'label': n.get('host_name') or n.get('sysname'), 'ip': n.get('mgmt_ip'), 'in_scope': False}
     return {'id': n['node'], 'kind': 'ext', 'label': n.get('sysname') or n.get('chassis_id'), 'ip': n.get('mgmt_ip'),
             'desc': n.get('sys_desc'), 'caps': n.get('caps', []), 'chassis_id': n.get('chassis_id'),
-            'proto': n.get('proto') or 'lldp'}
+            'vendor': Oui.label(n.get('chassis_id') or ''), 'proto': n.get('proto') or 'lldp'}
 
 
 def _link_key(h, p, n, rp):
@@ -788,8 +951,10 @@ def _link(key, h, p, n, rp):
 
 def _link_details(p, rp):
     """Link aggregation and spanning tree state of the ends of a link (template 7.0-11), only what is known: "lag"
-    ("Po1", or "Po1 / ae0" when the ends name it differently) and "stp" ('blocking' when an end does not forward).
-    As LinkLensRepository::linkDetails()."""
+    ("Po1", or "Po1 / ae0" when the ends name it differently) and "stp" ('blocking' when an end does not forward);
+    "mismatch" (mismatch(), template 7.0-19) when the ends differ; "mtu" (template 7.0-19): [a, b], the MTU of both
+    ends when both are known, for reference only (devices report the largest frame or packet they take, by vendor
+    1500 to 10000 by default: a difference is no fault). As LinkLensRepository::linkDetails()."""
     out = {}
     lags = []
     for x in (p.get('lag'), (rp or {}).get('lag')):
@@ -801,6 +966,27 @@ def _link_details(p, rp):
         if stp is not None and stp != 'forwarding':
             out['stp'] = stp
             break
+    differ = mismatch(p, rp) if rp else {}
+    if differ:
+        out['mismatch'] = differ
+    mtus = [p.get('mtu'), (rp or {}).get('mtu')]
+    if rp and all(_is_int(m) and m >= MTU_MIN for m in mtus):
+        out['mtu'] = mtus
+    return out
+
+
+def mismatch(a, b):
+    """What differs at the two ends of a link that is up at both: {'speed': [a, b] (bps), 'duplex': [a, b]}, only
+    those that differ. As LinkLensRepository::mismatch()."""
+    if a.get('oper') != 1 or b.get('oper') != 1:
+        return {}
+    out = {}
+    sa, sb = a.get('speed'), b.get('speed')
+    if _is_num(sa) and _is_num(sb) and sa > 0 and sb > 0 and float(sa) != float(sb):
+        out['speed'] = [sa, sb]
+    da, db = a.get('duplex'), b.get('duplex')
+    if isinstance(da, str) and isinstance(db, str) and da != db:
+        out['duplex'] = [da, db]
     return out
 
 
@@ -815,89 +1001,152 @@ def _is_digits(s):
     return re.fullmatch(r'[0-9]+', str(s)) is not None
 
 
+PHP_TRIM = ' \t\n\r\0\x0b'     # what trim() of PHP takes away
+
+
 def detail_fields(raw):
     """A port of one of the detail items as port fields (only those it has): lag, duplex ('half' / 'full'), stp,
     poe ({'status', 'class', 'watts'}), rx_dbm / tx_dbm, xcvr (the transceiver, template 7.0-12), hub (the link
-    states of the ports of a built-in switching hub: Yamaha RTX, template 7.0-13) and pvid / tagged_vlans (Cisco).
-    As PortDetails::fields()."""
+    states of the ports of a built-in switching hub: Yamaha RTX, template 7.0-13), mtu (template 7.0-19) and pvid /
+    tagged_vlans (Cisco). As PortDetails::fields()."""
     out = {}
-    if isinstance(raw.get('lag'), str) and raw['lag'] != '':
-        out['lag'] = raw['lag'][:64]
+    lag = _text(raw['lag'])[:LAG_MAX] if isinstance(raw.get('lag'), str) else ''
+    if lag:
+        out['lag'] = lag
     if _is_int(raw.get('dx')) and raw['dx'] in DUPLEX:
         out['duplex'] = DUPLEX[raw['dx']]
     if _is_int(raw.get('stp')) and raw['stp'] in STP:
         out['stp'] = STP[raw['stp']]
-    poe = raw.get('poe')
-    if isinstance(poe, list) and poe and _is_int(poe[0]) and poe[0] in POE:
-        cls = poe[1] if len(poe) > 1 else None
-        watts = poe[2] if len(poe) > 2 else None
-        out['poe'] = {'status': POE[poe[0]], 'class': cls if _is_int(cls) and 0 <= cls <= 8 else None,
-                      'watts': round(watts, 1) if _is_num(watts) and 0 < watts < 1000 else None}
+    poe = _port_poe(raw.get('poe'))
+    if poe:
+        out['poe'] = poe
     for src, dst in (('rx', 'rx_dbm'), ('tx', 'tx_dbm')):
         v = raw.get(src)
         if _is_num(v) and -60 <= v <= 30:
             out[dst] = round(v, 1)
     if isinstance(raw.get('x'), str):
-        x = re.sub(r'[\x00-\x1f\x7f]+', ' ', raw['x'])[:40].strip()
+        x = re.sub(r'[\x00-\x1f\x7f]+', ' ', raw['x'])[:XCVR_MAX].strip(PHP_TRIM)
         if x:
             out['xcvr'] = x
     hub = raw.get('hub')
     if isinstance(hub, list) and 2 <= len(hub) <= HUB_MAX:
         out['hub'] = [HUB[h] if _is_int(h) and h in HUB else 'unknown' for h in hub]
+    if _is_int(raw.get('mtu')) and (raw['mtu'] == 0 or MTU_MIN <= raw['mtu'] <= MTU_MAX):
+        out['mtu'] = raw['mtu']  # 0: the device reports junk there
     if _is_int(raw.get('pvid')) and 1 <= raw['pvid'] <= VLAN_MAX:
         out['pvid'] = raw['pvid']
-    if isinstance(raw.get('tag'), str) and len(raw['tag']) <= TAG_MAX and re.fullmatch(r'[\d,\- ]*', raw['tag']):
+    if isinstance(raw.get('tag'), str) and len(raw['tag']) <= TAG_MAX and re.fullmatch(r'[0-9,\- ]*', raw['tag']):
         out['tagged_vlans'] = raw['tag']
     return out
+
+
+def _port_poe(poe):
+    """The PoE state of a port ("poe" of a port of linklens.portx: [status, class, watts]), None without a status.
+    As PortDetails::portPoe()."""
+    if not isinstance(poe, list) or not poe or not _is_int(poe[0]) or poe[0] not in POE:
+        return None
+    cls = poe[1] if len(poe) > 1 else None
+    watts = poe[2] if len(poe) > 2 else None
+    return {'status': POE[poe[0]], 'class': cls if _is_int(cls) and 0 <= cls <= 8 else None,
+            'watts': round(watts, 1) if _is_num(watts) and 0 < watts < 1000 else None}
+
+
+def _detail_text(raw, key, limit):
+    """The text raw[key] without control characters and blanks around it, at most limit characters; '' without
+    one. As PortDetails::text()."""
+    return _text(raw[key]).strip(PHP_TRIM)[:limit] if isinstance(raw.get(key), str) else ''
 
 
 def device_fields(raw):
     """The device of linklens.device (template/src/device.js), None when it says nothing: model, name, members,
     serial, version, descr. As PortDetails::device()."""
-    def text(k, n):
-        return raw[k].strip()[:n] if isinstance(raw.get(k), str) else ''
-    out = {'model': text('model', 64), 'name': text('name', 80),
-           'members': min(raw['members'], 999) if _is_int(raw.get('members')) and raw['members'] > 1 else 1,
-           'serial': text('serial', 200), 'version': text('version', 64), 'descr': text('descr', 200)}
+    out = {'model': _detail_text(raw, 'model', MODEL_MAX), 'name': _detail_text(raw, 'name', PRODUCT_MAX),
+           'members': min(raw['members'], MEMBERS_MAX) if _is_int(raw.get('members')) and raw['members'] > 1 else 1,
+           'serial': _detail_text(raw, 'serial', DESCR_MAX), 'version': _detail_text(raw, 'version', MODEL_MAX),
+           'descr': _detail_text(raw, 'descr', DESCR_MAX)}
     return None if out['model'] == '' and out['descr'] == '' else out
 
 
 def port_details(api, hids):
     """The details of the hosts' ports: {hostid: {'ports': {ifIndex: fields}, 'vlans': {VLAN ID: name}}}, and
     'device' (device_fields()) when the host has it. As PortDetails::tables()."""
-    out = {}
     if not hids:
-        return out
+        return {}
     items = api.call('item.get', {'output': ['hostid', 'key_', 'lastvalue', 'lastclock'], 'hostids': hids,
                                   'filter': {'key_': list(DETAIL_KEYS) + [DEVICE_KEY, SERIAL_KEY]}, 'monitored': True})
-    serials = {}
+    out = _devices(items)
+    for it in sorted((i for i in items if i['key_'] in DETAIL_KEYS), key=lambda i: DETAIL_KEYS.index(i['key_'])):
+        js = _load_json(it.get('lastvalue'))
+        if js is not None and isinstance(js.get('ports'), dict) and int(it.get('lastclock') or 0) > 0:
+            _add_details(out.setdefault(it['hostid'], {'ports': {}, 'vlans': {}}), it['key_'], js)
+    return out
+
+
+def _devices(items):
+    """The devices of the hosts from the items DEVICE_KEY and SERIAL_KEY: {hostid: {'ports': {}, 'vlans': {},
+    'device': device_fields()}}. The serial number of its own item, else the one of linklens.device (a template
+    before 7.0-13). As PortDetails::devices()."""
+    out, serials = {}, {}
     for it in items:
         if it['key_'] not in (DEVICE_KEY, SERIAL_KEY) or int(it.get('lastclock') or 0) <= 0:
             continue
         js = _load_json(it.get('lastvalue'))
-        if it['key_'] == SERIAL_KEY:
-            if isinstance(js, dict) and isinstance(js.get('serial'), str) and js['serial'].strip():
-                serials[it['hostid']] = js['serial'].strip()[:200]
+        if js is None:
             continue
-        device = device_fields(js) if isinstance(js, dict) else None
+        if it['key_'] == SERIAL_KEY:
+            serial = _detail_text(js, 'serial', DESCR_MAX)
+            if serial:
+                serials[it['hostid']] = serial
+            continue
+        device = device_fields(js)
         if device:
             out.setdefault(it['hostid'], {'ports': {}, 'vlans': {}})['device'] = device
-    # the serial number of its own item, else the one of linklens.device (a template before 7.0-13)
     for hostid, serial in serials.items():
         if out.get(hostid, {}).get('device'):
             out[hostid]['device']['serial'] = serial
-    for it in sorted((i for i in items if i['key_'] in DETAIL_KEYS), key=lambda i: DETAIL_KEYS.index(i['key_'])):
-        js = _load_json(it.get('lastvalue'))
-        if js is None or not isinstance(js.get('ports'), dict) or int(it.get('lastclock') or 0) <= 0:
-            continue
-        host = out.setdefault(it['hostid'], {'ports': {}, 'vlans': {}})
-        for ifindex, raw in js['ports'].items():
-            if isinstance(raw, dict) and _is_digits(ifindex):
-                host['ports'][int(ifindex)] = dict(host['ports'].get(int(ifindex), {}), **detail_fields(raw))
-        for vid, name in (js.get('vlans') if isinstance(js.get('vlans'), dict) else {}).items():
-            if _is_digits(vid) and isinstance(name, str) and name != '':
-                host['vlans'][str(vid)] = name[:32]
     return out
+
+
+def _add_details(host, key, js):
+    """The details of one item (key, its value js) into those of its host ('ports', 'vlans', ...): the fields of the
+    item win over those the host has, field by field; the MTU of the device and its PoE power sources from
+    linklens.portx. As PortDetails::withItem()."""
+    if key == 'linklens.portx':
+        if _is_int(js.get('mtu')) and MTU_MIN <= js['mtu'] <= MTU_MAX:
+            host['mtu'] = js['mtu']
+        poe = poe_fields(js)
+        if poe:
+            host['poe'] = poe
+    for ifindex, raw in js['ports'].items():
+        if isinstance(raw, dict) and _is_digits(ifindex):
+            idx = _php_int(ifindex)
+            host['ports'][idx] = dict(host['ports'].get(idx, {}), **detail_fields(raw))
+    for vid, name in (js.get('vlans') if isinstance(js.get('vlans'), dict) else {}).items():
+        name = _text(name)[:VLAN_NAME_MAX] if _is_digits(vid) and isinstance(name, str) else ''
+        if name:
+            host['vlans'][str(vid)] = name
+
+
+def poe_fields(js):
+    """The PoE power sources of linklens.portx (template 7.0-19), None without one: {'sources': [{'group', 'power',
+    'used', 'status', 'pct'}, ...], 'power', 'used', 'pct'}. As PortDetails::poe()."""
+    sources = []
+    for row in (js.get('pse') if isinstance(js.get('pse'), list) else [])[:PSE_MAX]:
+        if not isinstance(row, list) or len(row) < 3 or not all(_is_int(v) for v in row[:3]) \
+                or not 0 < row[1] <= PSE_WATTS_MAX or not 0 <= row[2] <= PSE_WATTS_MAX:
+            continue
+        status = row[3] if len(row) > 3 and _is_int(row[3]) and row[3] in PSE else 0
+        sources.append({'group': row[0], 'power': row[1], 'used': row[2], 'status': PSE[status],
+                        'pct': _php_round1(row[2] * 100 / row[1])})
+    if not sources:
+        return None
+    return {'sources': sources, 'power': sum(x['power'] for x in sources), 'used': sum(x['used'] for x in sources),
+            'pct': max(x['pct'] for x in sources)}
+
+
+def _php_round1(v):
+    """round(v, 1) of PHP (half away from zero), not the banker's rounding of Python."""
+    return math.floor(abs(v) * 10 + 0.5) / 10 * (1 if v >= 0 else -1)
 
 
 def apply_details(port, fields):
@@ -939,7 +1188,7 @@ def fdb_tables(api, hids):
     return tables
 
 
-# ---- routing neighbors, routing tables, the path between two addresses (template 7.0-11)
+# ---- routing neighbors (template 7.0-11)
 def routing_neighbors(api, hids):
     """Routing neighbors of the hosts (linklens.l3): {hostid: {'rid', 'as', 'ospf': [[address, router ID, state]],
     'bgp': [[address, AS, state, identifier]]}}. As L3Topology::routingNeighbors()."""
@@ -966,40 +1215,19 @@ def routing_neighbors(api, hids):
 def routing_links(routing, addrs, nodes, out_nodes, out_links):
     """Adds the routing neighbors to the L3 view: links "rt|<protocol>|<a>|<b>" between two devices of the map, the
     neighbors not on the map in "peers" of the device. As L3Topology::routingLinks()."""
-    owner = {}
-    for hid in addrs:
-        for _, ip, _ in addrs[hid]:
-            owner.setdefault(ip, 'h:' + hid)
-    for nid, n in nodes.items():
-        if (n.get('ip') or '') != '' and not n.get('inferred'):
-            owner.setdefault(n['ip'], nid)
+    owner = _address_owners(addrs, nodes)
     adj = {}
     for hid in sorted(routing, key=int):
         r, a = routing[hid], 'h:' + hid
         if a not in nodes:
             continue
         peers = []
-        for proto, states in (('ospf', OSPF_STATES), ('bgp', BGP_STATES)):
-            for row in r[proto]:
-                state = states.get(row[2], 'unknown')
-                up = row[2] in (4, 8) if proto == 'ospf' else row[2] == 6
-                b = owner.get(row[0])
-                if b is None or b == a or b not in nodes:
-                    peer = {'proto': proto, 'ip': row[0], 'state': state, 'up': up}
-                    peer['as' if proto == 'bgp' else 'rid'] = row[1]
-                    peers.append(peer)
-                    continue
-                pair = sorted([a, b])
-                key = 'rt|%s|%s' % (proto, '|'.join(pair))
-                link = adj.get(key)
-                if link is None:
-                    link = adj[key] = {
-                        'id': key, 'a': pair[0], 'b': pair[1], 'cidr': '', 'proto': proto, 'state': state, 'up': up,
-                        'a_ip': '', 'b_ip': '', 'a_port': '', 'b_port': '', 'a_ifindex': None, 'b_ifindex': None,
-                        'a_hostid': nodes[pair[0]].get('hostid'), 'b_hostid': nodes[pair[1]].get('hostid')}
-                elif not up and link['up']:
-                    link['up'], link['state'] = False, state
-                link['a_ip' if b == pair[0] else 'b_ip'] = row[0]  # the address of the neighbor: one of the other end
+        for row in _routing_rows(r):
+            b = owner.get(row['ip'])
+            if b is None or b == a or b not in nodes:
+                peers.append(row)
+                continue
+            _add_adjacency(adj, a, b, row, nodes)
         node = out_nodes.setdefault(a, dict(nodes[a], routes=True))
         for k in ('rid', 'as'):
             if r[k] is not None:
@@ -1013,154 +1241,53 @@ def routing_links(routing, addrs, nodes, out_nodes, out_links):
         out_links.append(link)
 
 
-def route_tables(api, hids):
-    """Routing tables of the hosts (linklens.routes[*]): {hostid: {'r': [[next hop, ifIndex, protocol, type,
-    [prefix, ...]], ...], 'trunc': routes left out}}. As L3Topology::routeTables()."""
-    out = {}
-    if not hids:
-        return out
-    for it in api.call('item.get', {'output': ['hostid', 'key_', 'lastvalue', 'lastclock'], 'hostids': hids,
-                                    'search': {'key_': ROUTES_KEY_PREFIX}, 'startSearch': True, 'monitored': True}):
-        js = _load_json(it.get('lastvalue'))
-        if js is None or not isinstance(js.get('r'), list) or int(it.get('lastclock') or 0) <= 0:
-            continue
-        groups = [[g[0], g[1], g[2], g[3], [x for x in g[4] if isinstance(x, str)]] for g in js['r']
-                  if isinstance(g, list) and len(g) == 5 and isinstance(g[0], str) and _is_int(g[1])
-                  and _is_int(g[2]) and _is_int(g[3]) and isinstance(g[4], list)]
-        out[it['hostid']] = {'r': groups, 'trunc': js['trunc'] if _is_int(js.get('trunc')) else 0}
-    return out
+def _address_owners(addrs, nodes):
+    """Which device of the map has an address: {address: node id}, by the interface addresses of the hosts (addrs),
+    then by the addresses of the nodes (not of those inferred from the MAC address tables). As
+    L3Topology::addressOwners()."""
+    owner = {}
+    for hid in addrs:
+        for _, ip, _ in addrs[hid]:
+            owner.setdefault(ip, 'h:' + hid)
+    for nid, n in nodes.items():
+        if (n.get('ip') or '') != '' and not n.get('inferred'):
+            owner.setdefault(n['ip'], nid)
+    return owner
+
+
+def _routing_rows(r):
+    """The routing neighbors of a device (r of routing_neighbors()), OSPF first: [{'proto': 'ospf' | 'bgp', 'ip',
+    'state' (its name), 'up' (full or two-way / established), 'rid' (OSPF) or 'as' (BGP)}]. As
+    L3Topology::routingRows()."""
+    rows = []
+    for proto, states in (('ospf', OSPF_STATES), ('bgp', BGP_STATES)):
+        for row in r[proto]:
+            rows.append({'proto': proto, 'ip': row[0], 'state': states.get(row[2], 'unknown'),
+                         'up': row[2] in (4, 8) if proto == 'ospf' else row[2] == 6,
+                         'as' if proto == 'bgp' else 'rid': row[1]})
+    return rows
+
+
+def _add_adjacency(adj, a, b, row, nodes):
+    """The neighbor row (_routing_rows()) that the device a sees at the device b, in the routing links (adj: {id:
+    link}): one link per protocol and pair of devices, not up as soon as one side says so. As
+    L3Topology::addAdjacency()."""
+    pair = sorted([a, b])
+    key = 'rt|%s|%s' % (row['proto'], '|'.join(pair))
+    link = adj.get(key)
+    if link is None:
+        link = adj[key] = {
+            'id': key, 'a': pair[0], 'b': pair[1], 'cidr': '', 'proto': row['proto'], 'state': row['state'],
+            'up': row['up'], 'a_ip': '', 'b_ip': '', 'a_port': '', 'b_port': '', 'a_ifindex': None,
+            'b_ifindex': None, 'a_hostid': nodes[pair[0]].get('hostid'), 'b_hostid': nodes[pair[1]].get('hostid')}
+    elif not row['up'] and link['up']:
+        link['up'], link['state'] = False, row['state']
+    link['a_ip' if b == pair[0] else 'b_ip'] = row['ip']  # the address of the neighbor: one of the other end
 
 
 def _network(ip, plen):
     """The network of an address (a number, ip_num()) with the prefix length plen."""
     return 0 if plen == 0 else ip & ((0xffffffff << (32 - plen)) & 0xffffffff)
-
-
-class PathTrace:
-    """The path between two IPv4 addresses through the routers / L3 switches: from the device with an interface in
-    the network of the source, device by device along the longest matching route; the path stops at a device without
-    a routing table in Zabbix (status "no_table"). As PathTrace of the module (lib/PathTrace.php), where the fields
-    are described. addrs: {hostid: [[ifIndex, address, prefix length]]}, routes: route_tables()."""
-
-    def __init__(self, addrs, routes):
-        self.routes = routes
-        self.owner = {}    # address: (hostid, ifIndex), of the lowest hostid
-        self.subnets = {}  # hostid: [(network, prefix length, ifIndex, address)] (/1 to /31)
-        self.sorted = {}   # hostid: routes, longest first: [(network, prefix length, group index)]
-        for hid in sorted(addrs, key=int):
-            for ifindex, ip, plen in addrs[hid]:
-                self.owner.setdefault(ip, (hid, ifindex))
-                if 1 <= plen <= 31:
-                    self.subnets.setdefault(hid, []).append((_network(ip_num(ip), plen), plen, ifindex, ip))
-
-    def connected(self, hid, ip):
-        """The interface of a host in whose subnet ip is: (network, prefix length, ifIndex, address), the longest."""
-        best = None
-        for s in self.subnets.get(hid, []):
-            if _network(ip, s[1]) == s[0] and (best is None or s[1] > best[1]):
-                best = s
-        return best
-
-    def route(self, hid, ip):
-        """The longest matching route of a host to ip: (next hop, ifIndex, protocol, type, prefix, routes as long)."""
-        if hid not in self.sorted:
-            lst = []
-            for g, group in enumerate(self.routes[hid]['r']):
-                for prefix in group[4]:
-                    net, _, plen = prefix.partition('/')
-                    if ip_num(net) is not None and _is_digits(plen) and int(plen) <= 32:
-                        lst.append((ip_num(net), int(plen), g))
-            self.sorted[hid] = sorted(lst, key=lambda x: (-x[1], x[2]))
-        found, same = None, 0
-        for net, plen, g in self.sorted[hid]:
-            if found is not None and plen < found[1]:
-                break
-            if _network(ip, plen) == net:
-                found = found or (net, plen, g)
-                same += 1
-        if found is None:
-            return None
-        group = self.routes[hid]['r'][found[2]]
-        return group[0], group[1], group[2], group[3], '%s/%d' % (num_ip(found[0]), found[1]), same
-
-    def trace(self, src, dst):
-        """{'status': 'ok' | 'no_source' | 'no_route' | 'no_table' | 'unmonitored' | 'blackhole' | 'loop',
-        'hops': [...], 'gateways', 'next'} of the path from src to dst."""
-        out = {'status': 'ok', 'hops': [], 'gateways': 1, 'next': ''}
-        start = self.owner.get(src)
-        if start is None:
-            start, out['gateways'] = self.gateway(ip_num(src))
-        if start is None:
-            out['status'] = 'no_source'
-            return out
-        hostid, in_if = start
-        in_ip, seen = '', set()
-        while True:
-            if hostid in seen or len(out['hops']) >= PATH_HOPS_MAX:
-                out['status'] = 'loop'
-                break
-            seen.add(hostid)
-            hop, status, nxt = self.forward(hostid, in_if, in_ip, dst)
-            out['hops'].append(hop)
-            if nxt is None:
-                out['status'], out['next'] = status, hop['next'] if status == 'unmonitored' else ''
-                break
-            hostid, in_if = nxt
-            in_ip = hop['next']
-        return out
-
-    def gateway(self, ip):
-        """(hostid, ifIndex) of the device a path from ip starts at when no device has that address: of those with an
-        interface in its network, the one in the longest network, then one with a routing table, then the one with the
-        lowest address; None when there is none. With how many devices are in that network."""
-        cands = []
-        for hid in self.subnets:
-            c = self.connected(hid, ip)
-            if c is not None:
-                cands.append((-c[1], hid not in self.routes, ip_num(c[3]), hid, c[2]))
-        if not cands:
-            return None, 1
-        cands.sort()
-        return (cands[0][3], cands[0][4]), len([c for c in cands if c[0] == cands[0][0]])
-
-    def forward(self, hostid, in_if, in_ip, dst):
-        """One device of the path to dst, reached on in_if from in_ip ('' on the first): (its hop, status of the path
-        when it ends there, the next device (hostid, ifIndex) or None when the path ends there)."""
-        d = ip_num(dst)
-        hop = {'hostid': hostid, 'in_ifindex': in_if, 'in_ip': in_ip, 'out_ifindex': None, 'next': '', 'prefix': '',
-               'proto': '', 'via': 'local', 'ecmp': 1, 'partial': False}
-        if self.owner.get(dst, (None,))[0] == hostid:
-            return hop, 'ok', None
-        c = self.connected(hostid, d)
-        if c is not None:
-            hop.update({'out_ifindex': c[2], 'prefix': '%s/%d' % (num_ip(c[0]), c[1]), 'proto': 'connected',
-                        'via': 'connected'})
-            return hop, 'ok', None
-        if hostid not in self.routes:
-            return hop, 'no_table', None
-        hop['partial'] = self.routes[hostid]['trunc'] > 0
-        r = self.route(hostid, d)
-        if r is None:
-            return hop, 'no_route', None
-        hop.update({'out_ifindex': r[1] or None, 'next': r[0], 'prefix': r[4],
-                    'proto': ROUTE_PROTOCOLS.get(r[2], str(r[2])), 'via': 'connected' if r[0] == '' else 'route',
-                    'ecmp': r[5]})
-        if r[3] in (2, 5):  # route type reject / blackhole
-            return hop, 'blackhole', None
-        if r[0] == '':  # the destination is in a network of the interface of the route
-            return hop, 'ok', None
-        nxt = self.owner.get(r[0])
-        if nxt is None:
-            return hop, 'unmonitored', None
-        if hop['out_ifindex'] is None:  # a recursive route (ifIndex 0): the interface towards the next hop
-            via = self.connected(hostid, ip_num(r[0]))
-            hop['out_ifindex'] = via[2] if via else None
-        return hop, 'ok', nxt
-
-
-def trace_path(addrs, routes, src, dst):
-    """The path from src to dst (IPv4 addresses): PathTrace(addrs, routes).trace(src, dst)."""
-    return PathTrace(addrs, routes).trace(src, dst)
 
 
 # ---- where a device is connected (as lib/EndpointFinder.php)
@@ -1228,7 +1355,7 @@ def find_endpoints(api, hosts, q):
     hits = _listing_ports(api, hids, _wanted_addresses(kind, value, arp, name_ips), value, out)
     if hits:
         _address_rows(api, hosts, hits, arp, out)
-    _neighbor_rows(api, hosts, hids, kind, value, name_ips, out)
+    _neighbor_rows(api, hosts, (kind, value, name_ips), out)
     return out
 
 
@@ -1240,34 +1367,43 @@ def _address_rows(api, hosts, hits, arp, out):
     ip_hosts = _hosts_of_addresses(api, sorted({arp[m] for m in hits if arp.get(m)}))
     for mac, places in hits.items():
         ip = arp.get(mac, '')
-        row = {'mac': fmt_mac(mac), 'ip': ip, 'host': ip_hosts.get(ip)}
+        row = {'mac': fmt_mac(mac), 'vendor': Oui.label(mac), 'ip': ip, 'host': ip_hosts.get(ip)}
         row.update(_places_row(mac, places, ports, hosts))
         out['results'].append(row)
     out['results'].sort(key=lambda r: (r['ip'] == '', ip_num(r['ip']) or 0, r['mac']))
 
 
-def _neighbor_rows(api, hosts, hids, kind, value, name_ips, out):
-    """The ports with an LLDP / CDP neighbor that matches the search in out['neighbors'] (at most FIND_RESULT_MAX,
-    out['nbr_truncated'] when more), the neighbors gone through in out['nbrs'] (EndpointFinder::neighborRows())."""
+def _neighbor_rows(api, hosts, search, out):
+    """The ports with an LLDP / CDP neighbor that matches the search (kind, value, name_ips: the arguments of
+    neighbor_matches()) in out['neighbors'] (at most FIND_RESULT_MAX, out['nbr_truncated'] when more), the neighbors
+    gone through in out['nbrs'] (EndpointFinder::neighborRows())."""
     rows = []
-    for hid in hids:
-        for p in sorted((p for p in hosts[hid].get('ports', []) if p.get('nbrs')), key=lambda p: int(p['ifindex'])):
-            for n in p['nbrs']:
-                out['nbrs'] += 1
-                if not neighbor_matches(n, kind, value, name_ips):
-                    continue
-                if len(rows) >= FIND_RESULT_MAX:
-                    out['nbr_truncated'] = True
-                    continue
-                rows.append({'hostid': str(hid), 'switch': hosts[hid]['name'], 'ifindex': int(p['ifindex']),
-                             'port': str(p.get('name', '')), 'alias': p.get('alias') or '',
-                             'name': n.get('sysname') or '', 'chassis_id': n.get('chassis_id') or '',
-                             'port_id': n.get('port_id') or '', 'port_desc': n.get('port_desc') or '',
-                             'ip': n.get('mgmt_ip') or '', 'proto': n.get('proto') or 'lldp'})
+    for hid, p, n in _neighbors_by_place(hosts):
+        out['nbrs'] += 1
+        if not neighbor_matches(n, *search):
+            continue
+        if len(rows) >= FIND_RESULT_MAX:
+            out['nbr_truncated'] = True
+            continue
+        rows.append({'hostid': str(hid), 'switch': hosts[hid]['name'], 'ifindex': int(p['ifindex']),
+                     'port': str(p.get('name', '')), 'alias': p.get('alias') or '',
+                     'name': n.get('sysname') or '', 'chassis_id': n.get('chassis_id') or '',
+                     'vendor': Oui.label(n.get('chassis_id') or ''),
+                     'port_id': n.get('port_id') or '', 'port_desc': n.get('port_desc') or '',
+                     'ip': n.get('mgmt_ip') or '', 'proto': n.get('proto') or 'lldp'})
     ip_hosts = _hosts_of_addresses(api, sorted({r['ip'] for r in rows if r['ip']}))
     for r in rows:
         r['host'] = ip_hosts.get(r['ip'])
     out['neighbors'] = rows
+
+
+def _neighbors_by_place(hosts):
+    """The LLDP / CDP neighbors the hosts see, one after another, in hostid and ifIndex order: (hostid, port,
+    neighbor). As EndpointFinder::neighbors()."""
+    for hid in sorted(hosts, key=int):
+        for p in sorted((p for p in hosts[hid].get('ports', []) if p.get('nbrs')), key=lambda p: int(p['ifindex'])):
+            for n in p['nbrs']:
+                yield hid, p, n
 
 
 def _host_addresses(api, name):
@@ -1296,17 +1432,24 @@ def _listing_ports(api, hids, wanted, part, out):
     hits = {}
     if wanted is not None and not wanted:
         return hits
+    for hid, ifindex, mac, n in _listed_addresses(tables):
+        if (mac not in wanted) if wanted is not None else not mac_has_part(mac, part):
+            continue
+        if mac not in hits and len(hits) >= FIND_RESULT_MAX:
+            out['truncated'] = True
+            continue
+        hits.setdefault(mac, []).append((hid, _php_int(ifindex), n))
+    return hits
+
+
+def _listed_addresses(tables):
+    """The addresses the MAC address tables (fdb_tables()) list, one after another, in hostid order: (hostid,
+    ifIndex, address, addresses on the port). As EndpointFinder::listedAddresses()."""
     for hid in sorted(tables, key=int):
         for ifindex, entry in tables[hid].items():
             f = fdb_entry(entry)
             for mac in (f or {}).get('macs', []):
-                if (mac not in wanted) if wanted is not None else not mac_has_part(mac, part):
-                    continue
-                if mac not in hits and len(hits) >= FIND_RESULT_MAX:
-                    out['truncated'] = True
-                    continue
-                hits.setdefault(mac, []).append((hid, _php_int(ifindex), f['n']))
-    return hits
+                yield hid, ifindex, mac, f['n']
 
 
 def _hosts_of_addresses(api, ips):
@@ -1337,6 +1480,11 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _is_php_int(v):
+    """An integer of the PHP module too: json_decode() reads a larger number as a float (is_int() is false)."""
+    return _is_int(v) and -PHP_INT_MAX - 1 <= v <= PHP_INT_MAX
+
+
 VLAN_MAX = 4094  # highest VLAN ID; also the ranges read of a list of VLANs (a port cannot list more)
 
 
@@ -1359,8 +1507,8 @@ def vlan_spans(ranges):
     for r in str(ranges or '').split(',', VLAN_MAX)[:VLAN_MAX]:
         m = re.fullmatch(r'\s*([0-9]+)\s*(?:-\s*([0-9]+)\s*)?', r)
         if m:
-            lo = max(1, int(m.group(1)))
-            hi = min(int(m.group(2) or m.group(1)), VLAN_MAX)
+            lo = max(1, _php_int(m.group(1)))
+            hi = min(_php_int(m.group(2) or m.group(1)), VLAN_MAX)
             if lo <= hi:
                 spans.append([lo, hi])
     return _merge_spans(spans)
@@ -1389,20 +1537,22 @@ def host_vlans(ports):
 
 
 def _php_int(v):
-    """A scalar as PHP's (int) reads it (leading digits of a text, else 0); None when it is not a scalar."""
+    """A scalar as PHP's (int) reads it (the number at the start of a text, "1e3" is 1000, else 0; a number too
+    large for an integer of PHP is the largest one, as PHP has it for a text); None when it is not a scalar."""
     if isinstance(v, bool):
         return int(v)
-    if isinstance(v, (int, float)):
-        return int(v) if v == v and abs(v) != float('inf') else 0
     if isinstance(v, str):
-        m = re.match(r'\s*([+-]?[0-9]+)', v)
-        return int(m.group(1)) if m else 0
-    return None
+        v = _php_number(v, whole=False) or 0
+    elif not isinstance(v, (int, float)):
+        return None
+    n = int(v) if math.isfinite(v) else 0
+    return max(-PHP_INT_MAX - 1, min(PHP_INT_MAX, n))
 
 
 def ip_num(s):
-    """An IPv4 address as a number, None when it is not one."""
-    m = re.fullmatch(r'(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})', str(s or ''))
+    """An IPv4 address in its usual form (four numbers, no leading zeros: as ip2long() of PHP) as a number, None
+    when it is not one."""
+    m = re.fullmatch(r'(0|[1-9][0-9]{0,2})' + r'\.(0|[1-9][0-9]{0,2})' * 3, s if isinstance(s, str) else '')
     if not m or any(int(x) > 255 for x in m.groups()):
         return None
     a, b, c, d = (int(x) for x in m.groups())
@@ -1416,7 +1566,7 @@ def num_ip(n):
 def interface_vlan(name):
     """VLAN ID in the name of a VLAN interface (Vlan10, Vl10, Vlanif10, Vlan-interface10, irb.10, ve 10, BVI10)."""
     m = re.fullmatch(r'(?:vlan(?:if|-interface)?|vl|irb|ve|bvi)[\s.\-]*(\d{1,4})', str(name or '').strip(), re.I)
-    return int(m.group(1)) if m and 1 <= int(m.group(1)) <= 4094 else None
+    return int(m.group(1)) if m and 1 <= int(m.group(1)) <= VLAN_MAX else None
 
 
 def l3_islands(links):
@@ -1487,7 +1637,8 @@ def l3_graph(hosts, nodes, links, addrs, routing=None):
                 if i not in out_nodes:
                     out_nodes[i] = dict(nodes[i], routes=count.get(i, 0) >= 2)
             # the subnet of one place: with "|<device>" when it is used in several places
-            _l3_add_subnet(cidr + place, cidr, e['len'], members, len(groups) > 1, nodes, out_nodes, out_links)
+            _l3_add_subnet({'key': cidr + place, 'cidr': cidr, 'len': e['len'], 'members': members,
+                            'reused': len(groups) > 1}, nodes, out_nodes, out_links)
     if routing:
         routing_links(routing, addrs, nodes, out_nodes, out_links)
     return {'nodes': list(out_nodes.values()), 'links': out_links}
@@ -1526,12 +1677,13 @@ def _l3_add_by_address(nets, nodes):
                 break
 
 
-def _l3_add_subnet(key, cidr, plen, members, reused, nodes, out_nodes, out_links):
-    """The subnet key (cidr of one place) with its members: a line between the two devices of a /30 or /31, else a
-    subnet node ("net:<key>", with the VLAN most of its VLAN interfaces are in) and a line from each member to it
-    (L3Topology::addSubnet())."""
+def _l3_add_subnet(subnet, nodes, out_nodes, out_links):
+    """The subnet of one place (subnet: 'key', its 'cidr', 'len', 'members', 'reused': it is used in several places):
+    a line between the two devices of a /30 or /31, else a subnet node ("net:<key>", with the VLAN most of its VLAN
+    interfaces are in; "reused") and a line from each member to it (L3Topology::addSubnet())."""
     def end(i, m):
         return {'hostid': nodes[i].get('hostid'), 'ifindex': m['ifindex'], 'port': m['port'], 'ip': ', '.join(m['ips'])}
+    key, cidr, plen, members, reused = (subnet[k] for k in ('key', 'cidr', 'len', 'members', 'reused'))
     ids = list(members)
     if plen >= 30 and len(members) == 2:
         a, b = end(ids[0], members[ids[0]]), end(ids[1], members[ids[1]])
@@ -1570,8 +1722,8 @@ def fdb_entry(e):
         return {'n': 1, 'macs': [mac_hex(e)]}
     if isinstance(e, list) and len(e) == 2 and isinstance(e[1], list):
         macs = [mac_hex(m) for m in e[1] if isinstance(m, str) and mac_hex(m)]
-        return {'n': max(len(macs), int(e[0]) if isinstance(e[0], int) else 0), 'macs': macs}
-    if isinstance(e, int) and not isinstance(e, bool) and e > 0:
+        return {'n': max(len(macs), e[0] if _is_php_int(e[0]) else 0), 'macs': macs}
+    if _is_php_int(e) and e > 0:
         return {'n': e, 'macs': []}
     return None
 
@@ -1617,66 +1769,170 @@ def fmt_mac(m):
     return ':'.join(m[i:i + 2] for i in range(0, 12, 2))
 
 
-def add_mac_devices(places, nodes, links, arp, by_ip, names):
-    """Nodes / links of the devices placed by mac_candidates(): one address on a port: the device (a Zabbix host
-    when its ARP address is one, else node "m:<address>"); more: a group "g:<hostid>:<ifindex>" of n devices, with
-    the Zabbix hosts among them behind it."""
-    def device(m):
-        ip = arp.get(m, '')
-        hid = by_ip.get(ip) if ip else None
-        if hid and hid in names:
-            nid = 'h:' + hid
-            if nid not in nodes:
-                nodes[nid] = {'id': nid, 'kind': 'host', 'hostid': hid, 'host': names[hid]['host'],
-                              'label': names[hid]['name'], 'ip': ip, 'in_scope': False, 'inferred': True}
-            return nid, hid
-        nid = 'm:' + m
-        if nid not in nodes:
-            nodes[nid] = {'id': nid, 'kind': 'mac', 'label': ip or fmt_mac(m), 'ip': ip, 'mac': fmt_mac(m),
-                          'inferred': True}
-        return nid, None
+# --------------------------------------------------------------------------------------------
+# vendors of MAC addresses (oui.txt of tools/build_oui.py; as lib/Oui.php of the module)
+# --------------------------------------------------------------------------------------------
+class Oui:
+    """The vendor of a MAC address by a binary search in oui.txt ("<prefix>\\t<vendor>" lines sorted by the prefix of
+    6, 7 or 9 hex digits), the longest prefix first. The file is next to this script (/opt/linklens/oui.txt), in the
+    module of this source tree or in the installed module."""
+    PREFIXES = (9, 7, 6)
+    _data = None
+    _cache = {}
 
-    def link(a, a_end, b, b_end, h, p, b_hostid):
-        """Link between nodes a and b; its id: the two ends ("<node>/<end>"), sorted, as the LLDP links."""
-        key = '|'.join(sorted(['%s/%s' % (a, a_end), '%s/%s' % (b, b_end)]))
-        if key in links:
-            return
-        p = p or {}
-        utils = [u for u in (p.get('util_in'), p.get('util_out')) if u is not None]
-        links[key] = {
-            'id': key, 'a': a, 'a_hostid': h['hostid'] if h else None, 'a_ifindex': p.get('ifindex'),
-            'a_port': p.get('name', ''), 'b': b, 'b_hostid': b_hostid,
-            'b_ifindex': None, 'b_port': '', 'in_bps': p.get('in_bps'), 'out_bps': p.get('out_bps'),
-            'util': max(utils) if utils else None, 'speed': p.get('speed'), 'oper': p.get('oper'),
-            'problem': p.get('problem'), 'proto': 'mac', 'inferred': True,
-            'a_pvid': p.get('pvid'), 'a_tagged': p.get('tagged_vlans'), 'b_pvid': None, 'b_tagged': None,
-        }
+    @classmethod
+    def paths(cls):
+        here = os.path.dirname(os.path.abspath(__file__))
+        return [p for p in (os.environ.get('LINKLENS_OUI'), os.path.join(here, 'oui.txt'),
+                            os.path.join(here, '..', 'module', 'LinkLens', 'oui', 'oui.txt'),
+                            '/usr/share/zabbix/modules/LinkLens/oui/oui.txt',
+                            '/usr/share/zabbix/ui/modules/LinkLens/oui/oui.txt') if p]
 
-    for h, p, macs, n in places:
-        sw = 'h:' + h['hostid']
-        port_end = 'i%s' % p['ifindex']
-        if n == 1 and len(macs) == 1:
-            nid, hid = device(macs[0])
-            if hid != h['hostid']:
-                link(sw, port_end, nid, 'm' + macs[0], h, p, hid)
-            continue
-        gid = 'g:%s:%s' % (h['hostid'], p['ifindex'])
-        members = []
+    @classmethod
+    def _open(cls):
+        """(file, size, start of the data) of the first file found; None without one."""
+        if cls._data is None:
+            cls._data = False
+            for path in cls.paths():
+                try:
+                    fh = open(path, 'rb')
+                except OSError:
+                    continue
+                start = 0
+                for line in iter(fh.readline, b''):
+                    if not line.startswith(b'#'):
+                        break
+                    start = fh.tell()
+                cls._data = (fh, os.fstat(fh.fileno()).st_size, start)
+                break
+        return cls._data or None
+
+    @classmethod
+    def _find(cls, key):
+        data = cls._open()
+        if data is None:
+            return None
+        fh, size, start = data
+        key = key.encode('ascii')
+        lo, hi = start, size
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            fh.seek(mid - 1 if mid > start else mid)
+            if mid > start:
+                fh.readline()
+            pos = fh.tell()
+            line = fh.readline() if pos < hi else b''
+            if not line:
+                hi = mid
+                continue
+            prefix, _, name = line.rstrip(b'\r\n').partition(b'\t')
+            if prefix == key:
+                return name.decode('utf-8', 'replace')
+            if prefix < key:
+                lo = pos + len(line)
+            else:
+                hi = mid
+        return None
+
+    @staticmethod
+    def is_local(h):
+        """A locally administered address (12 hex digits), as phones and laptops use for privacy (Oui::isLocal())."""
+        return len(h) == 12 and bool(int(h[:2], 16) & 0x02)
+
+    @classmethod
+    def vendor(cls, mac):
+        """The vendor of a MAC address in any notation: '' when not listed, locally administered, a group address or not
+        an address (Oui::vendor())."""
+        h = mac_hex(mac).upper()
+        if not h or int(h[:2], 16) & 0x03:
+            return ''
+        if h[:9] not in cls._cache:
+            cls._cache[h[:9]] = next((v for v in (cls._find(h[:n]) for n in cls.PREFIXES) if v is not None), '')
+        return cls._cache[h[:9]]
+
+    @classmethod
+    def label(cls, mac):
+        """The vendor, or "Locally administered" for such an address (Oui::label())."""
+        h = mac_hex(mac)
+        if h and cls.is_local(h) and not int(h[:2], 16) & 0x01:
+            return tr('Locally administered')
+        return cls.vendor(h) if h else ''
+
+
+def mac_owners(places, arp, by_ip, names):
+    """Who has the addresses of the places (mac_candidates()): {address: {'ip': its ARP address ('' when not known),
+    'host': the Zabbix host with an interface at that address (hostid, host, name) or None}}. An address without an
+    ARP address is nobody's: the interfaces with a DNS name alone have the address '' too. As MacTables::owners()."""
+    owners = {}
+    for _, _, macs, _ in places:
         for m in macs:
             ip = arp.get(m, '')
-            hid = by_ip.get(ip) if ip else None
-            members.append({'mac': fmt_mac(m), 'ip': ip, 'host': names[hid]['name'] if hid in names else ''})
-        nodes[gid] = {'id': gid, 'kind': 'macgroup', 'label': '', 'count': n, 'members': members, 'inferred': True}
-        link(sw, port_end, gid, 'g', h, p, None)
-        for m in macs:  # the Zabbix hosts of the group, behind it
-            if by_ip.get(arp.get(m, '')) in names:
-                nid, hid = device(m)
-                if hid != h['hostid']:
-                    link(gid, 'g', nid, 'm' + m, None, None, hid)
+            owners[m] = {'ip': ip, 'host': names.get(by_ip.get(ip)) if ip else None}
+    return owners
+
+
+def add_mac_devices(places, nodes, links, owners):
+    """Nodes / links of the devices placed by mac_candidates(): one address on a port: the device (a Zabbix host
+    when its ARP address is one, else node "m:<address>"); more: a group "g:<hostid>:<ifindex>" of n devices, with
+    the Zabbix hosts among them behind it. owners: mac_owners()."""
+    for h, p, macs, n in places:
+        # where the lines of the port start (_add_mac_link())
+        at_port = {'node': 'h:' + h['hostid'], 'end': 'i%s' % p['ifindex'], 'switch': h['hostid'], 'port': p}
+        if n == 1 and len(macs) == 1:
+            _add_mac_device(nodes, links, at_port, macs[0], owners[macs[0]])
+            continue
+        gid = 'g:%s:%s' % (h['hostid'], p['ifindex'])
+        nodes[gid] = {'id': gid, 'kind': 'macgroup', 'label': '', 'count': n, 'members': [
+            {'mac': fmt_mac(m), 'vendor': Oui.label(m), 'ip': owners[m]['ip'],
+             'host': owners[m]['host']['name'] if owners[m]['host'] else ''} for m in macs], 'inferred': True}
+        _add_mac_link(links, at_port, gid, 'g', None)
+        # the Zabbix hosts of the group, behind it: lines of no port
+        at_group = {'node': gid, 'end': 'g', 'switch': h['hostid'], 'port': None}
+        for m in macs:
+            if owners[m]['host']:
+                _add_mac_device(nodes, links, at_group, m, owners[m])
+
+
+def _add_mac_device(nodes, links, start, m, owner):
+    """The node of the device with the address m (owner of mac_owners()) and its line from start (_add_mac_link());
+    no line for the switch itself (its own address on one of its ports)."""
+    device = _mac_device_node(m, owner)
+    nodes.setdefault(device['id'], device)
+    if device.get('hostid') != start['switch']:
+        _add_mac_link(links, start, device['id'], 'm' + m, device.get('hostid'))
+
+
+def _mac_device_node(m, owner):
+    """The node of the device with the address m: the Zabbix host that has its ARP address, else "m:<address>"."""
+    host, ip = owner['host'], owner['ip']
+    if host:
+        return {'id': 'h:' + host['hostid'], 'kind': 'host', 'hostid': host['hostid'], 'host': host['host'],
+                'label': host['name'], 'ip': ip, 'in_scope': False, 'inferred': True}
+    return {'id': 'm:' + m, 'kind': 'mac', 'label': ip or fmt_mac(m), 'ip': ip, 'mac': fmt_mac(m),
+            'vendor': Oui.label(m), 'inferred': True}
+
+
+def _add_mac_link(links, start, b, b_end, b_hostid):
+    """A line once (by its two ends, "<node>/<end>" sorted, as the LLDP links) from start ({'node', 'end', 'switch':
+    the hostid of the switch, 'port': the port of the switch the line is of, None behind a group}) to the node b:
+    the metrics of the port, marked "inferred"."""
+    key = '|'.join(sorted(['%s/%s' % (start['node'], start['end']), '%s/%s' % (b, b_end)]))
+    if key in links:
+        return
+    p = start['port'] or {}
+    utils = [u for u in (p.get('util_in'), p.get('util_out')) if u is not None]
+    links[key] = {
+        'id': key, 'a': start['node'], 'a_hostid': start['switch'] if start['port'] is not None else None,
+        'a_ifindex': p.get('ifindex'), 'a_port': p.get('name', ''), 'b': b, 'b_hostid': b_hostid,
+        'b_ifindex': None, 'b_port': '', 'in_bps': p.get('in_bps'), 'out_bps': p.get('out_bps'),
+        'util': max(utils) if utils else None, 'speed': p.get('speed'), 'oper': p.get('oper'),
+        'problem': p.get('problem'), 'proto': 'mac', 'inferred': True,
+        'a_pvid': p.get('pvid'), 'a_tagged': p.get('tagged_vlans'), 'b_pvid': None, 'b_tagged': None,
+    }
 
 
 # --------------------------------------------------------------------------------------------
-# CSV cells (the -o CSV of find / path / discover; the port list CSV of LinkLens Pro: linklens_pro.py)
+# CSV cells (the -o CSV of find / discover; the port list CSV of LinkLens Pro: linklens_pro.py)
 # --------------------------------------------------------------------------------------------
 # Cell values come from SNMP/LLDP (e.g. a neighbor's sysName): a leading = + - @ (also after spaces, and the full-width
 # ＝ ＋ － ＠ that Japanese Excel takes as these) or tab / CR would be run as a formula by Excel / LibreOffice, so such
@@ -1685,8 +1941,9 @@ def add_mac_devices(places, nodes, links, arp, by_ip, names):
 # Numbers joined by - / or : alone (a VLAN range like "10-13", a port name like "1/1", "1/1/1" or "1:1") would become
 # a date or a time in Excel: guarded the same way.
 CSV_FORMULA_RE = re.compile(r"^(?:[ \u3000]*[=+\-@\uff1d\uff0b\uff0d\uff20]|[\t\r'])")
-CSV_NUMBER_RE = re.compile(r'^[+-]?\d+(\.\d+)?$')
-CSV_DATELIKE_RE = re.compile(r'^\d{1,4}([-/:])\d{1,4}(?:\1\d{1,4})?$')
+# (the digits 0-9 only and up to the very end of the cell, as the module: Csv::escape())
+CSV_NUMBER_RE = re.compile(r'^[+-]?\d+(\.\d+)?\Z', re.ASCII)
+CSV_DATELIKE_RE = re.compile(r'^\d{1,4}([-/:])\d{1,4}(?:\1\d{1,4})?\Z', re.ASCII)
 
 
 def csv_needs_guard(s):
@@ -1694,7 +1951,9 @@ def csv_needs_guard(s):
 
 
 def csv_guard(v):
-    s = '' if v is None else str(v)
+    """The text of a CSV cell: guarded (csv_needs_guard()), without NUL characters (a CSV line with one cannot be read
+    back by Python before 3.11)."""
+    s = '' if v is None else str(v).replace('\x00', '')
     return "'" + s if csv_needs_guard(s) else s
 
 
@@ -1720,7 +1979,8 @@ def resolve_scope(api, groups, hosts):
 
 def make_api(args):
     url = args.url or os.environ.get('ZABBIX_URL')
-    token = args.token or os.environ.get('ZABBIX_TOKEN')
+    # stripped: a line break after the token (a file read into the variable) is no part of it
+    token = (args.token or os.environ.get('ZABBIX_TOKEN') or '').strip()
     if not url or not token:
         raise SystemExit('ZABBIX_URL / ZABBIX_TOKEN (or --url / --token) are required')
     return ZabbixAPI(url, token, verify=not args.insecure)
@@ -1733,7 +1993,7 @@ def warn_truncated(model):
 
 
 # The commands of LinkLens Pro (linklens_pro.py: their options and code).
-PRO_COMMANDS = ('maps', 'csv', 'snapshot', 'diff', 'history', 'unused', 'work', 'netbox')
+PRO_COMMANDS = ('maps', 'csv', 'snapshot', 'diff', 'history', 'unused', 'work', 'netbox', 'newmac')
 
 
 def load_pro():
@@ -1753,22 +2013,144 @@ def pro_notice(args=None, api=None):
     return 2
 
 
-def write_output(args, rows, write):
-    """write(fp) to -o (UTF-8 with BOM for Excel) or stdout; rows: the rows written (for the message)."""
-    if args.output in (None, '-'):
-        write(sys.stdout)
-    else:
-        with open(args.output, 'w', encoding='utf-8-sig', newline='') as f:
+# What the system has for the files a process has open (links, on Linux)
+OPEN_FILE_RE = re.compile(r'/{1,2}(?:dev/(?:(?P<std>stdout|stderr)|fd/(?P<fd>[0-9]+))|proc/self/fd/(?P<proc>[0-9]+))\Z')
+
+
+def _is_open_file(path):
+    """/dev/stdout, /dev/fd/N and the like, however the path is spelled (/dev//stdout)."""
+    return OPEN_FILE_RE.match(os.path.abspath(path)) is not None
+
+
+def _open_file_number(path):
+    """The file descriptor an open-file path (_is_open_file()) names, None for another path."""
+    m = OPEN_FILE_RE.match(os.path.abspath(path))
+    if not m:
+        return None
+    return {'stdout': 1, 'stderr': 2}[m.group('std')] if m.group('std') else int(m.group('fd') or m.group('proc'))
+
+
+def _is_device(path):
+    """A device or a pipe (/dev/stdout, /dev/null, a FIFO): written as it is, there is no file to replace. Not
+    any path under /dev: /dev/shm is a directory for everyone, where a file is replaced as elsewhere."""
+    if _is_open_file(path):
+        return True
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return False
+    return stat.S_ISCHR(mode) or stat.S_ISFIFO(mode)
+
+
+# A new file of the CLI is for its owner and group, not for everyone: the lists name devices, addresses and neighbors.
+OUTPUT_MODE = 0o640
+
+
+def _open_in_place(path, mode='w', **text):
+    """The file path opened for writing where it is (truncated), never through a symbolic link (a pipe or a device
+    seen at path a moment ago may be a link now). An open file of the process (/dev/stdout, /dev/fd/N) is written
+    through a copy of its descriptor, not opened again: what the shell opened it for stays (-o /dev/stdout >> log
+    appends, it does not empty the log)."""
+    fd = _open_file_number(path)
+    if fd is not None:
+        return os.fdopen(os.dup(fd), mode, **text)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)  # Windows: no CR added below Python
+    return os.fdopen(os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0), OUTPUT_MODE), mode, **text)
+
+
+def _as_file_there(fd, path):
+    """Gives the new file (fd) that takes the place of path the mode and the group of the file there, and its owner
+    where the system lets this user (what an administrator gave the file stays: root:www-data 0640 for the readers
+    of a list a job of root writes). A new file, and one in place of a symbolic link: OUTPUT_MODE less the umask."""
+    try:
+        there = os.lstat(path)
+    except OSError:
+        there = None
+    if there is None or not stat.S_ISREG(there.st_mode):
+        umask = os.umask(0)
+        os.umask(umask)
+        _try(os.fchmod, fd, OUTPUT_MODE & ~umask)
+        return
+    # the owner is not this user's to give, as a rule: then the file is this user's, in the group if it is one of
+    # this user's
+    if hasattr(os, 'fchown') and not _try(os.fchown, fd, there.st_uid, there.st_gid):
+        _try(os.fchown, fd, -1, there.st_gid)
+    _try(os.fchmod, fd, there.st_mode & 0o777)
+
+
+def _try(call, *args):
+    """call(*args): False when the system refuses it (a file system without modes or owners: the file stays as
+    mkstemp() made it, for its owner only)."""
+    try:
+        call(*args)
+    except OSError:
+        return False
+    return True
+
+
+def write_text_file(path, write, encoding='utf-8-sig'):
+    """write(fp) into the file path. The text goes to a temporary file in the same directory that then takes the
+    place of path: a reader never sees a half-written file, a failure leaves the file as it was, and a symbolic link
+    at path is replaced, not followed (a job of root must not write where a link of another user points). Its mode
+    and group: _as_file_there(). A character that cannot be encoded is written as \\uXXXX. A device or a pipe, a
+    file in a directory that takes no new files and a file that cannot be replaced (mounted alone into a container)
+    are written in place."""
+    text = {'encoding': encoding, 'errors': 'backslashreplace', 'newline': ''}
+    directory, name = os.path.split(os.path.abspath(path))
+    try:
+        fd, tmp = (None, None) if _is_device(path) else tempfile.mkstemp(prefix='.' + name[:64] + '.', dir=directory)
+    except PermissionError:
+        fd, tmp = None, None
+    if tmp is None:
+        with _open_in_place(path, **text) as f:
             write(f)
+        return
+    try:
+        with os.fdopen(fd, 'w', **text) as f:
+            write(f)
+            # mkstemp() makes it for the owner only. Not on Windows (Python 3.13 has os.fchmod() there): the mode
+            # of a read-only file there would make the new file read-only, which then can be neither moved over the
+            # file nor deleted
+            if hasattr(os, 'fchmod') and os.name != 'nt':
+                _as_file_there(f.fileno(), path)
+        try:
+            os.replace(tmp, path)
+        except OSError as e:
+            if e.errno != errno.EBUSY:
+                raise
+            with open(tmp, 'rb') as written, _open_in_place(path, 'wb') as f:
+                shutil.copyfileobj(written, f)
+            os.unlink(tmp)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def csv_stdout():
+    """sys.stdout for a CSV: in the encoding of the locale (as the terminal or the next command of a pipe reads it),
+    a character it does not have as \\uXXXX, and the line ends as they are written (no CR CR LF on Windows)."""
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='backslashreplace', newline='')
+    return sys.stdout
+
+
+def write_output(args, rows, write):
+    """write(fp) to -o (UTF-8 with BOM for Excel, write_text_file()) or stdout; rows: the rows written (for the
+    message)."""
+    if args.output in (None, '-'):
+        write(csv_stdout())
+    else:
+        write_text_file(args.output, write)
         print(tr('wrote {n} rows to {file}', n=len(rows), file=args.output), file=sys.stderr)
     return 0
 
 
-FIND_COLUMNS = [('mac', 'MAC'), ('ip', 'IP address'), ('host', 'Zabbix host'), ('switch', 'Switch'), ('port', 'Port'),
-                ('alias', 'Description (ifAlias)'), ('pvid', 'PVID'), ('count', 'Addresses on the port'),
-                ('others', 'Other ports'), ('nbr', 'Neighbor')]
-PATH_COLUMNS = [('n', '#'), ('name', 'Host'), ('in', 'In'), ('out', 'Out'), ('next', 'Next hop'), ('prefix', 'Route'),
-                ('proto', 'Protocol')]
+FIND_COLUMNS = [('mac', 'MAC'), ('vendor', 'Vendor'), ('ip', 'IP address'), ('host', 'Zabbix host'),
+                ('switch', 'Switch'), ('port', 'Port'), ('alias', 'Description (ifAlias)'), ('pvid', 'PVID'),
+                ('count', 'Addresses on the port'), ('others', 'Other ports'), ('nbr', 'Neighbor')]
 
 
 def write_table_csv(rows, fp, columns):
@@ -1781,12 +2163,14 @@ def write_table_csv(rows, fp, columns):
 def find_rows(res):
     """The results of find_endpoints() as CSV rows (FIND_COLUMNS): the addresses of the MAC address tables, then the
     ports with a matching LLDP / CDP neighbor (column "Neighbor": its name and port, the MAC address its chassis ID)."""
-    return [{'mac': r['mac'], 'ip': r['ip'], 'host': (r['host'] or {}).get('name', ''), 'switch': r['switch'],
+    return [{'mac': r['mac'], 'vendor': r['vendor'], 'ip': r['ip'], 'host': (r['host'] or {}).get('name', ''),
+             'switch': r['switch'],
              'port': r['port'], 'alias': r['alias'], 'pvid': '' if r['pvid'] is None else r['pvid'],
              'count': r['count'],
              'others': '; '.join('%s %s (%d)' % (o['switch'], o['port'], o['count']) for o in r['others'])
              + (' ...' if r['others_more'] else '')} for r in res['results']] + \
-        [{'mac': fmt_mac(mac_hex(n['chassis_id'])) if mac_hex(n['chassis_id']) else '', 'ip': n['ip'],
+        [{'mac': fmt_mac(mac_hex(n['chassis_id'])) if mac_hex(n['chassis_id']) else '',
+          'vendor': n['vendor'], 'ip': n['ip'],
           'host': (n['host'] or {}).get('name', ''), 'switch': n['switch'], 'port': n['port'], 'alias': n['alias'],
           'nbr': '%s (%s)' % (n['name'] or n['chassis_id'], n['port_id'] or n['port_desc'])
           if n['port_id'] or n['port_desc'] else n['name'] or n['chassis_id']} for n in res['neighbors']]
@@ -1800,7 +2184,8 @@ def cmd_find(args, api=None):
         return pro_notice()
     api = api or make_api(args)
     gids, hids = resolve_scope(api, args.group, args.host)
-    model = LinkLensRepository(api).load(gids, hids, limit=args.limit)
+    # the ports and their neighbors as the port tables give them: no metric, no map
+    model = LinkLensRepository(api).load(gids, hids, limit=args.limit, metrics=False, neighbors=False, graph=False)
     warn_truncated(model)
     hosts = {h['hostid']: h for h in model['hosts']}
     if pro is not None:
@@ -1820,64 +2205,6 @@ def cmd_find(args, api=None):
     return 0 if rows else 3
 
 
-def path_rows(res, hosts):
-    """The hops of trace_path() as CSV rows (PATH_COLUMNS), with the names of the devices and interfaces."""
-    rows = []
-    for k, hop in enumerate(res['hops'], 1):
-        h = hosts.get(hop['hostid'], {})
-        names = {int(p['ifindex']): p['name'] for p in h.get('ports', [])}
-
-        def end(ifindex, ip):
-            name = '' if ifindex is None else str(names.get(ifindex, ''))
-            return ('%s (%s)' % (name, ip) if name and ip else name or ip)
-        rows.append({'n': k, 'name': h.get('name', hop['hostid']), 'in': end(hop['in_ifindex'], hop['in_ip']),
-                     'out': end(hop['out_ifindex'], ''), 'next': hop['next'], 'prefix': hop['prefix'],
-                     'proto': hop['proto']})
-    return rows
-
-
-def path_messages(res, hosts, src, dst):
-    """What the user is told about a path (the texts of the Find tab of the module): why it ends before the
-    destination."""
-    out = []
-    last = hosts.get(res['hops'][-1]['hostid'], {}).get('name', '') if res['hops'] else ''
-    status = res['status']
-    if status == 'no_source':
-        out.append(tr('No monitored device has an interface in the network of {ip}.', ip=src))
-    elif status == 'no_route':
-        out.append(tr('{host} has no route to {ip}.', host=last, ip=dst))
-    elif status == 'no_table':
-        out.append(tr('{host} has no routing table in Zabbix: the path cannot be followed past it.', host=last))
-    elif status == 'unmonitored':
-        out.append(tr('The next hop {ip} is not a monitored device.', ip=res['next']))
-    elif status == 'blackhole':
-        out.append(tr('{host} discards the traffic to {ip} (reject / blackhole route).', host=last, ip=dst))
-    elif status == 'loop':
-        out.append(tr('The path loops.'))
-    if res['gateways'] > 1:
-        out.append(tr('{n} devices have an interface in the network of the source: the path starts at the one with the lowest address.', n=res['gateways']))  # noqa: E501
-    return out
-
-
-def cmd_path(args, api=None):
-    """path: the path between two IPv4 addresses through the monitored routers / L3 switches."""
-    if ip_num(args.src) is None or ip_num(args.dst) is None:
-        raise SystemExit(tr('Enter two IPv4 addresses.'))
-    api = api or make_api(args)
-    gids, hids = resolve_scope(api, args.group, args.host)
-    repo = LinkLensRepository(api)
-    model = repo.load(gids, hids, limit=args.limit)
-    warn_truncated(model)
-    hosts = {h['hostid']: h for h in model['hosts']}
-    ids = sorted(hosts, key=int)
-    res = trace_path(repo._ip_addresses(ids) if ids else {}, route_tables(api, ids), args.src, args.dst)
-    rows = path_rows(res, hosts)
-    write_output(args, rows, lambda fp: write_table_csv(rows, fp, PATH_COLUMNS))
-    for message in path_messages(res, hosts, args.src, args.dst):
-        print(message, file=sys.stderr)
-    return 0 if res['status'] == 'ok' else 3
-
-
 # --------------------------------------------------------------------------------------------
 # Discovery along LLDP / CDP: the neighbors of the monitored switches that are switches or routers (capability bridge
 # / router), have an IPv4 management address and are not hosts in Zabbix; --register creates them as disabled hosts
@@ -1889,6 +2216,8 @@ def cmd_path(args, api=None):
 # host is disabled until an administrator has checked its SNMP settings and enabled it.
 # --------------------------------------------------------------------------------------------
 DISCOVER_TEMPLATE = 'LinkLens LLDP by SNMP'
+REGISTER_MAX = 100      # hosts registered by one run at most (as Discovery::REGISTER_MAX)
+HOST_NAME_MAX = 128     # characters of a technical host name at most (same as Discovery::HOST_NAME_MAX)
 # a bridge or a router, but no phone or station (an IP phone with a PC port announces a bridge too): as Discovery::CAPS
 DISCOVER_CAPS = ('bridge', 'router')
 DISCOVER_ENDPOINT_CAPS = ('phone', 'station')
@@ -1900,8 +2229,16 @@ DISCOVER_COLUMNS = [('ip', 'Management IP'), ('name', 'Name'), ('chassis_id', 'C
                     ('from_port', 'Port')]
 
 
+def host_address(s):
+    """An IPv4 address a device can be monitored at, in its usual form (no leading zeros): not 0.0.0.0/8, loopback,
+    link-local, multicast, reserved or broadcast (any device can announce any address in LLDP / CDP). As
+    Discovery::hostAddress()."""
+    n = ip_num(s)
+    return n is not None and (n >> 24) not in (0, 127) and (n >> 24) < 224 and (n >> 16) != 0xA9FE
+
+
 def is_candidate(n):
-    return n.get('hostid') is None and ip_num(n.get('mgmt_ip')) is not None \
+    return n.get('hostid') is None and not n.get('self') and host_address(n.get('mgmt_ip')) \
         and bool(set(DISCOVER_CAPS) & set(n.get('caps') or [])) \
         and not set(DISCOVER_ENDPOINT_CAPS) & set(n.get('caps') or [])
 
@@ -1933,10 +2270,10 @@ def discover(model):
 
 
 def discovered_host_name(sysname, ip):
-    """Technical host name of a discovered device: its system name with the characters Zabbix allows, at most 128;
-    no blank, dot or hyphen at its ends (also after the cut). "device-<address>" without a usable name. As
-    Discovery::hostName()."""
-    name = re.sub(r'[^0-9A-Za-z._\- ]+', '-', sysname or '').strip('-. ')[:128].rstrip('-. ')
+    """Technical host name of a discovered device: its system name with the characters Zabbix allows, at most
+    HOST_NAME_MAX; no blank, dot or hyphen at its ends (also after the cut). "device-<address>" without a usable
+    name. As Discovery::hostName()."""
+    name = re.sub(r'[^0-9A-Za-z._\- ]+', '-', sysname or '').strip('-. ')[:HOST_NAME_MAX].rstrip('-. ')
     return name or 'device-' + ip
 
 
@@ -1982,11 +2319,14 @@ def discovered_host(r, src, templateid):
 
 
 def register(api, rows, dry_run=False):
-    """Creates the candidates as disabled hosts without SNMP credentials; returns (created [{'hostid', 'name', 'ip',
-    'from'}], errors [text])."""
+    """Creates the candidates as disabled hosts without SNMP credentials, the first REGISTER_MAX of them (any device
+    on a port can announce any number of neighbors; the rest is an error: the next run takes them); returns (created
+    [{'hostid', 'name', 'ip', 'from'}], errors [text])."""
     created, errors = [], []
     if not rows:
         return created, errors
+    more = len(rows) - REGISTER_MAX
+    rows = rows[:REGISTER_MAX]
     template = api.call('template.get', {'output': ['templateid'], 'filter': {'host': [DISCOVER_TEMPLATE]}})
     if not template:
         raise SystemExit('template "%s" not found' % DISCOVER_TEMPLATE)
@@ -2006,13 +2346,17 @@ def register(api, rows, dry_run=False):
             errors.append('%s: %s' % (r['ip'], e))
             continue
         created.append({'hostid': str(res['hostids'][0]), 'name': host['host'], 'ip': r['ip'], 'from': r['from']})
+    if more > 0:
+        errors.append('%d more devices are not registered: at most %d in one run (run it again, or narrow them '
+                      'down with --match)' % (more, REGISTER_MAX))
     return created, errors
 
 
 def cmd_discover(args, api=None):
     api = api or make_api(args)
     gids, hids = resolve_scope(api, args.group, args.host)
-    model = LinkLensRepository(api).load(gids, hids, limit=args.limit)
+    # the neighbors looked up among the Zabbix hosts: no metric, no map
+    model = LinkLensRepository(api).load(gids, hids, limit=args.limit, metrics=False, graph=False)
     warn_truncated(model)
     rows = discover(model)
     if args.match:
@@ -2051,7 +2395,7 @@ def _int_from(s, least):
 
 
 def non_negative_int(s):
-    """argparse type: an integer >= 0 (a negative --keep would delete the oldest snapshots instead of keeping some)."""
+    """argparse type: an integer >= 0 (--days: a period)."""
     return _int_from(s, 0)
 
 
@@ -2064,7 +2408,7 @@ def build_parser():
     ap = argparse.ArgumentParser(description='LinkLens for Zabbix CLI')
     ap.add_argument('--url', help='Zabbix frontend URL (env ZABBIX_URL)')
     ap.add_argument('--token', help='API token (prefer env ZABBIX_TOKEN: command line arguments are visible in ps)')
-    ap.add_argument('--insecure', action='store_true', help='do not verify TLS certificate')
+    ap.add_argument('--insecure', action='store_true', help='do not verify the TLS certificate of Zabbix')
     ap.add_argument('--lang', help='language of CSV headers / messages: any bundled locale (en, ja, de, fr, '
                                    'es, pt_BR, ru, zh_CN, zh_TW, ... - same codes as the Zabbix frontend) '
                                    '(default: $LINKLENS_LANG, then $LANG)')
@@ -2072,7 +2416,6 @@ def build_parser():
     sub = ap.add_subparsers(dest='cmd', required=True)
     pro = load_pro()
     _find_parser(sub, '' if pro else ' (LinkLens Pro)')
-    _path_parser(sub)
     _discover_parser(sub)
     if pro:
         pro.add_parsers(sub)
@@ -2092,6 +2435,11 @@ def output_arg(p):
     p.add_argument('-o', '--output', help='file (default stdout)')
 
 
+def limit_arg(p):
+    p.add_argument('--limit', type=positive_int, default=GRAPH_LIMIT,
+                   help='max hosts to load (default %d)' % GRAPH_LIMIT)
+
+
 # ---- the commands (those of LinkLens Pro: add_parsers() of linklens_pro.py)
 def _find_parser(sub, pro):
     """pro: " (LinkLens Pro)" after the help of --history in the free edition."""
@@ -2105,20 +2453,9 @@ def _find_parser(sub, pro):
     p.add_argument('--history', action='store_true',
                    help='the ports the MAC address was on before, from the history of the MAC address tables' + pro)
     p.add_argument('--days', type=non_negative_int, default=7, help='period of --history in days (default 7)')
-    p.add_argument('--limit', type=positive_int, default=1000, help='max hosts to load (default 1000)')
+    limit_arg(p)
     output_arg(p)
     p.set_defaults(func=cmd_find)
-
-
-def _path_parser(sub):
-    p = sub.add_parser('path', help='path between two IPv4 addresses through the monitored routers / L3 switches '
-                                    '(routing tables of template 7.0-11)')
-    p.add_argument('src', help='source IPv4 address')
-    p.add_argument('dst', help='destination IPv4 address')
-    scope_args(p)
-    p.add_argument('--limit', type=positive_int, default=1000, help='max hosts to load (default 1000)')
-    output_arg(p)
-    p.set_defaults(func=cmd_path)
 
 
 def _discover_parser(sub):
@@ -2131,7 +2468,7 @@ def _discover_parser(sub):
                         'sees them')
     p.add_argument('--match', metavar='REGEX', type=regex, help='only neighbors whose name or address matches')
     p.add_argument('--dry-run', action='store_true', help='with --register: only say what would be created')
-    p.add_argument('--limit', type=positive_int, default=1000, help='max hosts to load (default 1000)')
+    limit_arg(p)
     output_arg(p)
     p.set_defaults(func=cmd_discover)
 

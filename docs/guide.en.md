@@ -123,7 +123,8 @@ In **Data collection > Templates**, click "Import" and choose `template/linklens
 If you gave `install.sh` the API token (step 4), it imports the template. If Zabbix has an older version, it updates it:
 
 - Nothing is deleted: items the new version no longer has stay on the template and the hosts, with their history.
-- The values set on the template's macros stay.
+- The macros of the template stay: the values you set, the macros you added, secret macros too. A macro that still
+  has the default value of an earlier version gets the new default, and the macros new in this version are added.
 - The template before the update is exported to `/var/tmp/linklens-template-<time>-*.yaml`; importing that file this
   way puts it back.
 - A template of the same or a newer version, and a renamed template, are not changed.
@@ -236,17 +237,17 @@ PHP, they can be read without logging in.
 | `{$LINKLENS.INTERVAL}` | `1m` | Polling interval. Increase it if the load on the devices is a concern |
 | `{$LINKLENS.HISTORY}` | `90d` | How long the port / neighbor history (the cabling change log) is kept |
 | `{$LINKLENS.IFTYPE.MATCHES}` | `^(6\|62\|69\|117)$` | ifType values treated as physical ports |
-| `{$LINKLENS.IFNAME.NOT_MATCHES}` | `^(Vl\|Vlan\|…)` | ifName values to exclude |
+| `{$LINKLENS.IFNAME.NOT_MATCHES}` | `^(Vl[0-9]\|Vlan\|…)` | ifName values to exclude |
 | `{$LINKLENS.LLDPV2.OID}` | `1.3.111.2.802.1.1.13.1.4` | The part of LLDP-V2-MIB walked (`1.3.6.1.2.1.1.5`: none) |
 | `{$LINKLENS.LLDP.LOCALPORT.MODE}` | `auto` | How LLDP port numbers are mapped to interfaces. If the "LLDP unmapped" badge appears, try `name` or `ifindex` |
 | `{$LINKLENS.LINKDOWN.ENABLED}` | `1` | Link down trigger (`{$LINKLENS.LINKDOWN.ENABLED:"Gi1/0/5"}=0` turns it off for one port) |
 | `{$LINKLENS.NBRCHANGE.ENABLED}` | `1` | Cabling change (LLDP neighbor changed) trigger |
 | `{$LINKLENS.UTIL.WARN}` | `80` | Utilization warning threshold (%) |
-| `{$LINKLENS.MAC.INTERVAL}` / `{$LINKLENS.MAC.HISTORY}` | `10m` / `7d` | Polling interval of the MAC address tables, ARP tables and IP addresses, and their retention (also of the port details and the routing data). The location history (Pro) goes back as far as this retention |
-| `{$LINKLENS.DETAIL.INTERVAL}` | `10m` | Polling interval of the port details (link aggregation, duplex, spanning tree, PoE), the optical levels, the Cisco VLANs, the OSPF / BGP neighbors and the routing table |
+| `{$LINKLENS.MAC.INTERVAL}` / `{$LINKLENS.MAC.HISTORY}` | `10m` / `7d` | Polling interval of the MAC address tables, ARP tables and IP addresses, and their retention (also of the port details and the OSPF / BGP neighbors). The location history (Pro) goes back as far as this retention |
+| `{$LINKLENS.DETAIL.INTERVAL}` | `10m` | Polling interval of the port details (link aggregation, duplex, spanning tree, PoE, MTU), the PoE power sources, the optical levels, the Cisco VLANs and the OSPF / BGP neighbors |
 | `{$LINKLENS.SNMP.TIMEOUT}` | `15s` | Timeout of the SNMP walks: the time for the whole walk of an item, not for each request. Raise it when items fail with `only partial data received ... timed out` (see [Walk timeout](#walk-timeout)) |
 | `{$LINKLENS.HALFDUPLEX.ENABLED}` | `1` | Trigger for ports that are up in half duplex |
-| `{$LINKLENS.ROUTE.MAX}` | `2000` | The routing table is read on devices with at most this many routes (not on a router with a full BGP table, for example). `0`: never read |
+| `{$LINKLENS.POE.ENABLED}` / `{$LINKLENS.POE.WARN}` | `1` / `90` | Trigger for a PoE power source that delivers much of its rated power, and its threshold (%). It resolves 5 points below the threshold |
 | `{$LINKLENS.CISCO.FDB}` | `0` | `1` reads the MAC address table of Cisco IOS / IOS XE VLAN by VLAN (see [MAC address table of Cisco IOS / IOS XE](#mac-address-table-of-cisco-ios--ios-xe)) |
 | `{$LINKLENS.CISCO.FDB.OPTIONS}` / `{$LINKLENS.CISCO.FDB.TIMEOUT}` | empty / `60s` | Net-SNMP options (SNMPv3, port number) and timeout for reading the Cisco MAC address table |
 
@@ -311,19 +312,46 @@ the template reads the VLANs one after the other with an external check, the scr
 
 3. Set the macro `{$LINKLENS.CISCO.FDB}` to `1` on the Cisco hosts. The community is taken from the host macro
    `{$SNMP_COMMUNITY}`. After about 10 minutes the item "LinkLens: MAC address table, per vlan (JSON)" is created and gets a value.
-4. With SNMPv3, put the Net-SNMP options into the macro `{$LINKLENS.CISCO.FDB.OPTIONS}` (for example
-   `-v3 -l authPriv -u zabbix -a SHA -A <authpass> -x AES -X <privpass>`; the values must not contain spaces). It holds
-   the passphrases, so make it a "Secret text" macro. Only the options of the SNMP version and the SNMPv3 security
-   (`-v` `-l` `-u` `-a` `-A` `-x` `-X` `-e` `-E`) and `port=` are accepted: users who can edit hosts can set this macro,
-   so options that write files, for example, are refused. Give the group access to the per-VLAN contexts on the device:
+4. With SNMPv3, give the credentials in one of the two ways below; each host can use either. In both cases, give the
+   group access to the per-VLAN contexts on the device:
 
    ```
    snmp-server group LINKLENS-G v3 priv context vlan- match prefix read LINKLENS
    ```
 
+   - **In a profile (a file on the Zabbix server)**: the passphrases are neither in a Zabbix macro nor on a command line
+     of the server (what `ps` shows). On the Zabbix server (or on the proxy that monitors the devices), create the
+     Net-SNMP configuration file `/etc/zabbix/linklens/snmp/<profile name>/snmp.conf` and set the macro
+     `{$LINKLENS.CISCO.FDB.OPTIONS}` to `profile=<profile name>` (`profile=core` in the example below). A profile name
+     consists of letters, digits and `_` `.` `-`.
+
+     ```bash
+     sudo mkdir -p /etc/zabbix/linklens/snmp/core
+     sudo tee /etc/zabbix/linklens/snmp/core/snmp.conf > /dev/null <<'EOF'
+     defSecurityName zabbix
+     defSecurityLevel authPriv
+     defAuthType SHA
+     defAuthPassphrase <authpass>
+     defPrivType AES
+     defPrivPassphrase <privpass>
+     EOF
+     sudo chown -R root:zabbix /etc/zabbix/linklens
+     sudo chmod -R u=rwX,g=rX,o= /etc/zabbix/linklens
+     ```
+
+     `profile=` can be combined with `port=` only. When the file cannot be read or has no `defSecurityName`, the item
+     becomes unsupported with a message "profile core: ...".
+   - **In the macro**: put the Net-SNMP options into the macro `{$LINKLENS.CISCO.FDB.OPTIONS}` (for example
+     `-v3 -l authPriv -u zabbix -a SHA -A <authpass> -x AES -X <privpass>`; the values must not contain spaces). It
+     holds the passphrases, so make it a "Secret text" macro. Only the options of the SNMP version and the SNMPv3
+     security (`-v` `-l` `-u` `-a` `-A` `-x` `-X` `-e` `-E`) and `port=` are accepted: users who can edit hosts can set
+     this macro, so options that write files, for example, are refused.
+
 - If SNMP does not use port 161, add `port=1161` (for example) to `{$LINKLENS.CISCO.FDB.OPTIONS}`.
 - The official Docker images (`zabbix/zabbix-server-*`) have no Net-SNMP tools. Build an image that adds them
-  (`apk add net-snmp-tools` on the Alpine images) and mount the script at `/usr/lib/zabbix/externalscripts`.
+  (`apk add net-snmp-tools` on the Alpine images) and mount the script at `/usr/lib/zabbix/externalscripts`. For
+  profiles, mount their directory read-only at `/etc/zabbix/linklens/snmp`, with the files readable by the zabbix user
+  of the container (UID 1997, GID 1995).
 - If reading times out on a device with many VLANs, increase `{$LINKLENS.CISCO.FDB.TIMEOUT}` (at most `600s`).
 - When the VLANs can be read but none of their MAC address tables (no access to `<community>@<VLAN>` or to the
   contexts `vlan-<VLAN>`), the item becomes unsupported with the message "nothing read from the VLANs": check the
@@ -331,7 +359,7 @@ the template reads the VLANs one after the other with an external check, the scr
 
 ### Adding network devices not in Zabbix
 
-"Network devices not in Zabbix" on the Find tab and the CLI command `discover --register` register a host at the
+"Network devices not in Zabbix" on the Changes & inventory tab and the CLI command `discover --register` register a host at the
 management address an LLDP / CDP neighbor announces, with the template, host groups and proxy of the switch that found
 it.
 
@@ -353,8 +381,8 @@ credentials) of the switch are not copied.
 
 ## CLI
 
-With the CLI, you can find devices, trace the path between two addresses, and list and add the network devices that are
-not in Zabbix, from the command line or cron.
+With the CLI, you can find devices, and list and add the network devices that are not in Zabbix, from the command line
+or cron.
 Saving the port list as CSV (`csv`, `snapshot`) is a LinkLens Pro feature.
 
 1. Install Python 3.8 or later and `requests`:
@@ -370,6 +398,7 @@ Saving the port list as CSV (`csv`, `snapshot`) is a LinkLens Pro feature.
    sudo mkdir -p /opt/linklens
    sudo cp cli/*.py /opt/linklens/
    sudo cp -r module/LinkLens/locale /opt/linklens/
+   sudo cp module/LinkLens/oui/oui.txt /opt/linklens/    # vendors of MAC addresses (not needed on the frontend server: the module's list is used)
    ```
 
 3. Create an API token (**User settings > API tokens** > "Create API token").
@@ -379,7 +408,6 @@ Saving the port list as CSV (`csv`, `snapshot`) is a LinkLens Pro feature.
    export ZABBIX_URL=https://zabbix.example.com/
    read -rs ZABBIX_TOKEN && export ZABBIX_TOKEN
    python3 /opt/linklens/linklens_cli.py find 00:aa:bb:00:01:02                        # the port a device is connected to (MAC, IP, host name)
-   python3 /opt/linklens/linklens_cli.py path 10.0.10.5 192.168.60.20                  # path between two IPv4 addresses
    python3 /opt/linklens/linklens_cli.py discover -g "Network/Core" -o new.csv         # network devices that are not in Zabbix
    python3 /opt/linklens/linklens_cli.py discover -g "Network/Core" --match "^sw-" --register --dry-run   # the hosts it would add (without --dry-run: adds them)
    ```
@@ -389,7 +417,7 @@ Saving the port list as CSV (`csv`, `snapshot`) is a LinkLens Pro feature.
 
    ```bash
    sudo cp cli/linklens.cron.example /etc/cron.d/linklens && sudo chmod 600 /etc/cron.d/linklens   # it holds the token
-   sudo install -d -o zabbix /var/lib/linklens /var/lib/linklens/snapshots
+   sudo install -d -o zabbix /var/lib/linklens
    sudo install -o zabbix -m 640 /dev/null /var/log/linklens.log
    ```
 
@@ -402,25 +430,30 @@ Saving the port list as CSV (`csv`, `snapshot`) is a LinkLens Pro feature.
   template, host groups and proxy of the switch that found it (`--dry-run` only shows the hosts it would register).
   The API token's user needs write permission on the host groups. A registered host is no candidate any more, even
   while disabled (see [Adding network devices not in Zabbix](#adding-network-devices-not-in-zabbix)).
-- `csv`, `snapshot`, `maps`, `diff`, `history`, `unused`, `work`, `netbox`, `find --history` and `--servers` are LinkLens Pro features.
+- `find`: also gives the vendor of each MAC address found (from the IEEE OUI listing).
+- `csv`, `snapshot`, `maps`, `diff`, `history`, `unused`, `work`, `netbox`, `newmac`, `find --history` and `--servers` are LinkLens Pro features.
 
 ## Using LinkLens
 
-Open **Monitoring > Port map** and choose host groups and hosts.
+Open **Monitoring > Port map** and choose host groups and hosts. The bar below the tabs has the host groups, the hosts and the search box. A host group or host chosen applies at once, and "×" removes it; what is chosen is kept for the next visit.
 
 - **Front panel**: port colors show utilization (green 0 % to red 100 %); gray means the port is down, a blue dot means it
   has an LLDP neighbor, and a red frame means a link down problem. A yellow dot marks a port that delivers PoE, a white
   bar a member of a link aggregation, a light blue diamond a port with a transceiver, and a dashed frame a port in half
   duplex or blocked by spanning tree. Hover over a port to see its link aggregation, duplex, spanning tree state, PoE,
   transceiver and optical levels.
+  A device with PoE power sources shows the power next to the host name ("PoE 703 / 740 W (95%)": the power drawn of
+  the rated power, and the share). It is yellow when a power source uses 90 % of its rated power or more, and when one
+  is off or faulty; hover over it to see each power source.
   The model of the device is shown next to the host name (with the number of members of a stack, e.g. "C9300-48P ×2").
   Hover over it to see the serial number (of every member of a stack), the software version and the system description (sysDescr). Click it to keep
   this open and select and copy its text (click elsewhere or press Escape to close it). On the map, the tooltip of a
   device shows its model.
-  The button next to the filter (an icon of two chevrons) opens or closes the connection list of every device on the
-  page at once: it closes them all while one is open, else opens them all (the state is kept for the next visit).
+  The button "Collapse all" (or "Expand all") at the right of the legend opens or closes the
+  connection list of every device on the page at once: it closes them all while one is open, else opens them all (the state is kept for the next visit).
 - **Front panel layout**: the pencil button at the top right of a device changes how its ports are arranged (users
-  whose role allows "Create and edit maps" and who have write permission to the host). The top of the editor shows the
+  whose role allows "Create and edit maps" and who have write permission to the host). The tooltip of the button
+  says which layout is used: "Layout of the model" or "Layout of this host" (nothing for the automatic one). The top of the editor shows the
   panel as it will be drawn; for a device without a layout it starts as the panel is drawn now.
   The ports are in groups of the same name prefix (`Gi1/0/`, `Te1/1/`, ...). They are rearranged in the panel itself:
   - **Drag a port**: the ports from it to the end of its group go to the left or right of another group, where they
@@ -432,7 +465,10 @@ Open **Monitoring > Port map** and choose host groups and hosts.
     those of all groups back).
 
   The settings below the panel apply to what "Applies to" shows: all groups, or the group selected.
-  - **Rows**: how the ports are placed: two rows alternating, two rows with the first half on top, or one row.
+  - **Rows**: how the ports are placed: two rows alternating, two rows with the first half on top, or one row. For the
+    group selected, "Place this group below the group before" makes the group before the top row and this group the
+    bottom row, one row each (devices whose rows are different groups, as LAN1 and LAN2 of a Yamaha RTX3510). It can
+    be set on any device, for a group that has a group before it on its chassis.
   - **Gap every N ports**: a gap after every so many ports.
   - **Chassis**: for all groups, a stack or a chassis with slots has one chassis, or one per stack member or slot (the
     first number of the port names, 2 in `Gi2/0/1`). With one per member the arrangement of one member is used for all
@@ -446,7 +482,7 @@ Open **Monitoring > Port map** and choose host groups and hosts.
   "Save for model ..." applies the layout to every device of that model, "Save for this host only" to this device (the
   layout of a host comes first). "Delete this layout" brings the automatic arrangement back.
   Ports the layout does not name (those of a module added later, for example) follow in the automatic arrangement.
-  A layout is used for every user's front panels and by the dashboard widget.
+  A layout is used for every user's front panels.
 - **Port list**: the "Details" column shows the link aggregation, half duplex (half), ports blocked by spanning tree,
   PoE (with the power on Cisco) and the receive level of the optical transceiver (dBm).
 - **Port list**: the CSV export and the comparison with an earlier CSV (menu of the "CSV" button) are LinkLens Pro features.
@@ -461,21 +497,37 @@ Open **Monitoring > Port map** and choose host groups and hosts.
     or off.
   - **VLAN view**: choose a VLAN to see only the devices and lines that carry it; lines whose two ends disagree are drawn
     as dashed orange lines.
+  - **Ends that differ**: a line whose two ports differ in speed or duplex says what differs in its label, as in
+    "⚠ Duplex" (hover over the line to see the values of both ends). A device between them that does not send LLDP or
+    auto-negotiation at one end only causes it. Lines found by LLDP / CDP with both ends up are compared. The number
+    is in the counts above the Map tab ("mismatched links").
+    Hovering over a line also shows the MTU of both ports. What devices report as the MTU (the largest frame or packet
+    they take) is 1500 to 10000 by default depending on the model, so different values get no "⚠"; use them to check
+    a path that carries jumbo frames.
   - **L3 view**: draws the subnets and how they connect, from the IP addresses of the routers and L3 switches. Dotted
     lines join OSPF / BGP neighbors, in red when the session is not up.
-- **Find**: enter a MAC address (or a part of one), an IP address or a host name to see the switch port the device is
-  connected to. LinkLens searches the MAC address tables and the ARP tables and shows the port with the fewest addresses
+- **Search box**: the search box at the top is one box for every tab. What you type narrows the tab shown: the host
+  names and IP addresses of the front panel, the hosts, ports, descriptions, neighbors and IP addresses of the port
+  list, the device names and IP addresses of the map (how many match is shown next to the box), and the lists of the
+  tab Changes & inventory. The box says what it narrows on each tab, and the text stays when you switch tabs.
+  While you type, "Where is a device connected?" appears below the box. A click on it, or Enter, looks up the MAC
+  address (or a part of one), IP address or host name typed: the switch port the device is connected to is shown below
+  the search box. On the tab Map, Enter goes to the next device that matches, and looks up when no device matches.
+  When nothing of the tab matches, the tab also shows "Where is a device connected?" (the address of a PC or phone
+  matches no switch's name).
+  A port link opens that port on the front panel, and "×" or Esc closes the results.
+  LinkLens searches the MAC address tables and the ARP tables and shows the port with the fewest addresses
   (the one closest to the device); the other ports where the MAC address was seen (ports between switches, ...) are in
-  the "Other ports" column. A device that sends LLDP / CDP is also shown on the ports that see it as a neighbor: it is
+  the "Other ports" column. MAC addresses show their vendor (from the IEEE OUI listing); the random addresses that
+  phones and PCs use for privacy show "Locally administered". A device that sends LLDP / CDP is also shown on the ports that see it as a neighbor: it is
   found by its system name (or a part of it), management address or chassis ID (MAC address), also when it is not a
   host in Zabbix.
-  - **Path between two addresses**: enter a source and a destination IPv4 address to see the devices on the path with
-    the next hop, route and protocol of each, following the routing tables. The trace stops at a device whose routing
-    table is not in Zabbix.
   - **Location history**: a LinkLens Pro feature.
-  - **Network devices not in Zabbix**: the devices found by LLDP / CDP that are not in Zabbix and work as a switch or router (only those with a management address).
+- **Changes & inventory**: lists over the whole network. Choose one with the tabs above the list (what the list shown has is at their right).
+  - **Change history**: a LinkLens Pro feature: what changed in the network lately (cabling changes, new devices).
+  - **Unused ports**: a LinkLens Pro feature.
+  - **Network devices not in Zabbix**: the devices found by LLDP / CDP that are not in Zabbix and work as a switch or router (only those with a management address). The search box at the top narrows them by name, IP address and so on; "Refresh" at the top right reads them again.
     Select some and click "Add to Zabbix" to register them as hosts with the status "Disabled", with the template, host groups and proxy of the switch that found them (users of type Admin or above with access to **Data collection > Hosts**; see [Adding network devices not in Zabbix](#adding-network-devices-not-in-zabbix)).
-- **Change history / Unused ports**: LinkLens Pro features.
 - The map loads up to 1,000 hosts and about 20,000 ports at once. If you have more, narrow them down by host group.
 
 ### Map editor
@@ -544,14 +596,12 @@ Zabbix server stops, so size it for the total number of monitored ports.
   own MIB (Juniper, TP-Link, Zyxel) or at the start of sysDescr or elsewhere in it is shown (Arista, Dell,
   Edgecore, MikroTik, NEC QX, Yamaha, APRESIA, Buffalo, ...); Allied Telesis (AlliedWare Plus): the name of its base or chassis in ENTITY-MIB (entPhysicalName). Devices with neither show no model. The model is read every hour: it can take up to an hour after linking the template until it
   is shown.
-- Find searches the MAC address tables and the LLDP / CDP neighbors of the switches and the ARP tables of the routers /
+- The search looks in the MAC address tables and the LLDP / CDP neighbors of the switches and the ARP tables of the routers /
   L3 switches monitored in Zabbix. Up to 64 MAC addresses are recorded per port. For a port with 65 or more (a port between switches, for
   example) only the number is recorded, so the addresses are not found on that port. On the map, up to 8 devices per
   port are shown one by one. On Huawei (VRP) devices that return the table neither in Q-BRIDGE-MIB nor in BRIDGE-MIB it is read from HUAWEI-L2MAM-MIB. The addresses Allied Telesis (AlliedWare Plus) learns on a link aggregation are recorded
   on the link aggregation when the device has one only.
-- The path and the OSPF / BGP neighbors are IPv4 only. Most devices do not return the routes of VRFs other than the
-  default one. The routing table of a device with more routes than `{$LINKLENS.ROUTE.MAX}` is not read: a path through
-  it stops at that device.
+- The OSPF / BGP neighbors are IPv4 only.
 - The list of network devices not in Zabbix has up to 500 rows.
 - Zabbix's `walk[]` item fails as a whole if the device returns an error for any one of its OIDs; in that case, check the
   error of the item "LinkLens: SNMP walk".
@@ -570,8 +620,8 @@ Report security vulnerabilities as described in [SECURITY.md](../SECURITY.md), n
 
 ### Getting the SNMP values
 
-`cli/linklens_snmpdump.sh` reads, in one run, every value LinkLens reads, the private MIB of the maker of the device and
-the routing table of RFC 1213 (ipRouteTable).
+`cli/linklens_snmpdump.sh` reads, in one run, every value LinkLens reads and the private MIB of the maker of the
+device.
 
 1. Copy `cli/linklens_snmpdump.sh` to where Zabbix monitors the device from (the Zabbix server, or the proxy if the
    device is monitored through one). It needs `snmpbulkwalk` of Net-SNMP (package `net-snmp-utils` on RHEL and
@@ -593,7 +643,8 @@ the routing table of RFC 1213 (ipRouteTable).
    linklens-walk.txt (60403 lines, 15 s)
    ```
 
-4. Attach `linklens-walk.txt`, written in the directory you ran it in.
+4. Attach `linklens-walk.txt`, written in the directory you ran it in. The file can hold passwords, SNMP communities
+   and keys (the private MIB of the maker is in it): read it first and remove the lines that hold them.
 
 If the device does not answer, it shows "no answer: check the address and the SNMP settings" and writes no file.
 

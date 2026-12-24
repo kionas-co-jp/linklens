@@ -3,6 +3,7 @@
 """Browser test of the map editor (demo page, layouts stored in localStorage)."""
 import asyncio
 import base64
+import json
 import os
 from playwright.async_api import async_playwright
 H = os.path.dirname(os.path.abspath(__file__))
@@ -254,6 +255,13 @@ async def main():
         # manually added ones kept; undo restores the style and the dragged position
         rt01 = f"(()=>{{const W={T}.world(); const n=Object.values(W.nodes).find(n=>n.label==='RT01'); return [n.x,n.y];}})()"
         dragged = await pg.evaluate(rt01)
+        # menus: the button of the open one closes it; the menu of another button opens at once and stays open
+        menus = []
+        for a in ('bg', 'bg', 'relayout', 'bg', 'bg'):
+            await pg.click(f'[data-a={a}]')
+            await pg.wait_for_timeout(50)
+            menus.append(await pg.evaluate("document.querySelectorAll('.pmx-menu').length"))
+        assert menus == [1, 0, 1, 1, 0], menus
         await pg.click('[data-a=relayout]')
         assert await pg.evaluate("[...document.querySelectorAll('.pmx-menu div')].map(e=>e.textContent.trim())") == \
             ['✓ 階層(上から下)', '階層(左から右)', '放射状(コアを中心に)', '格子状']
@@ -297,6 +305,13 @@ async def main():
         assert await pg.evaluate(f"{T}.st.layout.custom_nodes.length") == 2
         assert await pg.evaluate(f"{T}.st.layout.notes.length") == 1
         assert await pg.evaluate(f"{T}.st.layout.settings.arrange") == 'lr', 'arrange style saved with the layout'
+        # the page shows other hosts (the map is mounted with another scope): the layout shown last for those, here none
+        scope = await pg.evaluate(f"{T}.st.ctx.scopeKey")
+        for key, name in (('other', ''), (scope, '本社2F ネットワーク図')):
+            await pg.evaluate(f"key => {{ const t = {T}; "
+                              "LinkLensMap.mount(t.st.root.parentNode, Object.assign({}, t.st.ctx, {scopeKey: key})); }", key)
+            await pg.wait_for_timeout(300)
+            assert await pg.evaluate(f"[{T}.ed.current, document.querySelector('[data-a=pick]').value]") == [name, name]
         # traffic labels: bps (default) / % / none
         pills = "[...document.querySelectorAll('.pmx-pilltxt')].map(e=>e.textContent)"
         assert await pg.evaluate("document.querySelector('[data-a=label]').value") == 'traffic'
@@ -381,6 +396,8 @@ async def main():
         assert rt_id in await pg.evaluate(f"{area}.members"), 'older area: members from what is inside'
         assert await pg.evaluate(f"{T}.normalizeLayout({{areas:[{{x:0,y:0,w:50,h:50,members:['a','a',3,'b']}}]}}).areas[0].members") == ['a', 'b']
         await multi_select(pg, T, center, drag)
+        await editor_details(pg, T, center, errs)
+        await layout_saving(pg, T, '本社2F ネットワーク図')
         print('errors:', errs)
         assert not errs
         print('EDITOR TESTS PASSED')
@@ -523,6 +540,252 @@ async def multi_select(pg, T, center, drag):
     assert await pg.evaluate(f"!{T}.st.layout.nodes['{a}'].hidden && !{T}.st.layout.nodes['{b}'].hidden")
     await pg.keyboard.press('Escape')
     assert await pg.evaluate(sel) is None and await pg.evaluate(highlighted) == []
+
+
+async def editor_details(pg, T, center, errs):
+    """A click that changes nothing leaves the layout as saved; keys while dragging; what a step of the history
+    restores; Esc and the window size in full screen; the keys of the name dialog; the dot for unsaved changes; the
+    names of the "Hidden" menu; a background image whose file name does not say what it is; very large maps."""
+    st, ed = f"{T}.st", f"{T}.ed"
+    world_link = f"{T}.world().links.find((l) => l.auto && !l.skip && !{st}.layout.links[l.id])"
+    # --- an LLDP device / line selected and nothing changed: no entry of the layout is made for it
+    same = await pg.evaluate(f"""(() => {{ const L = {st}.layout, n = Object.values({T}.world().nodes).find((x) => x.auto && !x.hidden);
+        const had = L.nodes[n.id]; delete L.nodes[n.id];
+        const before = {T}.layoutJson(L);
+        {T}.select({{kind: 'node', id: n.id}}); {T}.select({{kind: 'link', id: {world_link}.id}});
+        const after = {T}.layoutJson(L);
+        if (had) L.nodes[n.id] = had;
+        return before === after; }})()""")
+    assert same, 'selecting a device / line found by LLDP changed the layout'
+    # --- arrow keys with a line selected: nothing moves, no step
+    steps = await pg.evaluate(f"{ed}.undo.length")
+    await pg.keyboard.press('ArrowRight')
+    assert await pg.evaluate(f"{ed}.undo.length") == steps, 'arrow key with a line selected: a step'
+    # --- Delete / Ctrl+Z while a note is dragged: not done (the drag goes on, nothing is thrown)
+    await pg.click('[data-add=note]')
+    await pg.wait_for_timeout(80)
+    nid = await pg.evaluate(f"{st}.sel.id")
+    note = f"{st}.layout.notes.find((n) => n.id === '{nid}')"
+    x0 = await pg.evaluate(f"{note}.x")
+    x, y = await center(f'.pmx-note[data-id="{nid}"] rect.paper')
+    await pg.mouse.move(x, y)
+    await pg.mouse.down()
+    await pg.mouse.move(x + 30, y + 10, steps=3)
+    await pg.keyboard.press('Delete')
+    await pg.mouse.move(x + 60, y + 20, steps=3)
+    await pg.keyboard.press('Control+z')
+    await pg.mouse.move(x + 90, y + 30, steps=3)
+    await pg.mouse.up()
+    await pg.wait_for_timeout(60)
+    assert not errs, errs
+    assert await pg.evaluate(f"!!{note} && {note}.x > {x0}"), 'the note dragged is still there, moved'
+    # --- typing in a field right after Undo is a step of its own (and nothing is left to redo)
+    await pg.fill('.pmx-panel [data-f=text]', 'a')
+    await pg.evaluate(f"{T}.undo()")
+    steps = await pg.evaluate(f"[{ed}.undo.length, {ed}.redo.length]")
+    await pg.fill('.pmx-panel [data-f=text]', 'b')
+    assert await pg.evaluate(f"[{ed}.undo.length, {ed}.redo.length]") == [steps[0] + 1, 0], 'typing after Undo'
+    # --- the display settings are no steps: Undo of the step before leaves them as they are
+    await pg.click('[data-a=view]')
+    await pg.click('label:has(input[data-s=ports])')
+    await pg.keyboard.press('Escape')
+    ports = await pg.evaluate(f"{st}.layout.settings.ports")
+    await pg.evaluate(f"{T}.undo()")
+    assert await pg.evaluate(f"{st}.layout.settings.ports") == ports, 'Undo changed a display setting'
+    await pg.click('[data-a=view]')
+    await pg.click('label:has(input[data-s=ports])')
+    await pg.keyboard.press('Escape')
+    # --- L3 view: a setting of the edit bar is a step there too, undone as in the physical view
+    await pg.click('[data-a=mode-l3]')
+    await pg.wait_for_timeout(500)
+    elbow = await pg.evaluate(f"{st}.layout.settings.elbow")
+    await pg.click('label:has(input[data-s=elbow])')
+    assert await pg.evaluate(f"{st}.layout.settings.elbow") is not elbow
+    await pg.evaluate(f"{T}.undo()")
+    assert await pg.evaluate(f"{st}.layout.settings.elbow") is elbow, 'L3 view: Undo of a setting of the edit bar'
+    await pg.click('[data-a=mode-l2]')
+    await pg.wait_for_timeout(300)
+    # --- full screen: Esc first ends the line tool / deselects, the next one leaves; the map is fitted to the window
+    await pg.click('.pmx-zoom [data-z=max]')
+    await pg.wait_for_timeout(100)
+    await pg.click('[data-a=tool-link]')
+    await pg.keyboard.press('Escape')
+    assert await pg.evaluate(f"[{st}.max, {ed}.tool]") == [True, 'select'], 'Esc with the line tool: full screen left'
+    await pg.evaluate(f"{T}.select({{kind: 'node', id: Object.keys({T}.world().nodes)[0]}})")
+    await pg.keyboard.press('Escape')
+    assert await pg.evaluate(f"[{st}.max, {st}.sel]") == [True, None], 'Esc with a selection: full screen left'
+    await pg.click('.pmx-zoom [data-z=fit]')
+    view = await pg.evaluate(f"{st}.view")
+    await pg.set_viewport_size({'width': 1000, 'height': 900})
+    await pg.wait_for_timeout(150)
+    assert await pg.evaluate(f"{st}.view") != view, 'full screen: the map is not fitted to the resized window'
+    await pg.keyboard.press('Escape')
+    await pg.wait_for_timeout(150)
+    assert await pg.evaluate(f"{st}.max") is False
+    high = await pg.evaluate("""(() => { const s = document.querySelector('.pmx-svg');
+        return [+s.getAttribute('height'), Math.max(520, Math.floor(innerHeight - s.getBoundingClientRect().top - 24))]; })()""")
+    assert high[0] == high[1], ('height of the map after full screen in a resized window', high)
+    await pg.set_viewport_size({'width': 1440, 'height': 940})
+    await pg.wait_for_timeout(150)
+    # --- name dialog: Esc closes it wherever the focus is; Enter on "Cancel" is Cancel
+    names = await pg.evaluate(f"{ed}.layouts.length")
+    for where, key in (('.pmx-modal h4', 'Escape'), ('.pmx-modal [data-r="0"]', 'Escape'), ('.pmx-modal [data-r="0"]', 'Enter')):
+        await pg.click('[data-a=savemenu]')
+        await pg.click('.pmx-menu div[data-i="0"]')
+        if where.endswith('h4'):
+            await pg.click(where)
+        else:
+            await pg.focus(where)
+        await pg.keyboard.press(key)
+        await pg.wait_for_timeout(200)
+        assert await pg.locator('.pmx-modal-bg').count() == 0, ('name dialog still open', where, key)
+    assert await pg.evaluate(f"{ed}.layouts.length") == names, 'Enter on "Cancel" saved'
+    # --- the dot for unsaved changes: on the corner of the layout box, also with the "back" button next to it
+    await pg.evaluate(f"{ed}.trail.push(''); {T}.setEdit(true)")
+    dot = await pg.evaluate("""(() => { const r = (s) => document.querySelector(s).getBoundingClientRect();
+        const d = r('.pmx-dirty'), s = r('[data-a=pick]'), b = r('[data-a=back]');
+        return {shown: d.width > 0 && b.width > 0, on: d.left < s.right && s.right < d.right && d.top < s.top && s.top < d.bottom}; })()""")
+    assert dot == {'shown': True, 'on': True}, dot
+    await pg.evaluate(f"{ed}.trail.pop(); {T}.setEdit(true)")
+    # --- "Hidden" menu: a device under the name the map shows (given in the editor; a group of MAC addresses)
+    hid = await pg.evaluate(f"""(() => {{ const L = {st}.layout, n = {st}.data.nodes.find((x) => !x.inferred && !(L.nodes[x.id] || {{}}).hidden);
+        L.nodes[n.id] = Object.assign({{}}, L.nodes[n.id], {{label: 'Renamed-1', hidden: true}});
+        {st}.data.nodes.push({{id: 'g:test', kind: 'macgroup', count: 3, inferred: true}});
+        L.nodes['g:test'] = {{hidden: true}};
+        {T}.setEdit(true); return n.id; }})()""")
+    await pg.click('[data-a=hidden]')
+    menu = await pg.evaluate("[...document.querySelectorAll('.pmx-menu div')].map((e) => e.textContent)")
+    group = await pg.evaluate("LinkLensI18n.tr('{n} devices', {n: 3})")
+    assert any(m.endswith(' Renamed-1') for m in menu) and any(m.endswith(' ' + group) for m in menu), menu
+    await pg.click('[data-a=hidden]')
+    await pg.evaluate(f"""(() => {{ const L = {st}.layout; delete L.nodes['{hid}'].label; delete L.nodes['{hid}'].hidden;
+        delete L.nodes['g:test']; {st}.data.nodes.pop(); {T}.setEdit(true); }})()""")
+    # --- background image: a file that is none of PNG / JPEG / GIF / WebP inside (a BMP named .png) is drawn again
+    src = await pg.evaluate(f"""(async () => {{
+        const b = new Uint8Array(70), v = new DataView(b.buffer);
+        b[0] = 0x42; b[1] = 0x4d; v.setUint32(2, 70, true); v.setUint32(10, 54, true); v.setUint32(14, 40, true);
+        v.setInt32(18, 2, true); v.setInt32(22, 2, true); v.setUint16(26, 1, true); v.setUint16(28, 24, true); v.setUint32(34, 16, true);
+        const url = 'data:image/png;base64,' + btoa(String.fromCharCode(...b));
+        const img = new Image(); img.src = url; await img.decode();
+        {T}.setBackground(url, img, 70);
+        const s = {st}.layout.background.src; {T}.undo(); {T}.select(null); return s.slice(0, 22); }})()""")
+    assert src.startswith('data:image/jpeg;'), src
+    # --- very large maps: no list of all devices is passed as arguments of one call
+    placed = await pg.evaluate(f"""(() => {{ const ids = Array.from({{length: 200000}}, (_, i) => 'x:' + i);
+        return ['grid', 'tb', 'radial'].map((s) => Object.keys({T}.arrangeLayout(s, ids, [], new Set(), () => 140)).length); }})()""")
+    assert placed == [200000] * 3, placed
+    # --- a map can be told to fit its content again (the dashboard widget, after the devices changed)
+    assert await pg.evaluate("typeof LinkLensMap.create({toolbar: false}).refit") == 'function'
+    # --- a gesture ends when the pointer is no longer followed, and none is left when the map is mounted again
+    held = f"{st}.drag = {{type: 'pan', pointer: 7, sx: 0, sy: 0, moved: false, vx: 0, vy: 0, click: null}}"
+    lost = f"{st}.svg.dispatchEvent(new PointerEvent('lostpointercapture', {{pointerId: 7}}))"
+    left = await pg.evaluate(f"(() => {{ {held}; {lost}; const a = {st}.drag; {held}; "
+                             f"LinkLensMap.mount({st}.root.parentNode, {st}.ctx); return [a, {st}.drag]; }})()")
+    assert left == [None, None], ('gesture left after lostpointercapture / after the map was mounted again', left)
+    await pg.wait_for_timeout(300)
+
+
+# the ids of the entries of a layout a page tells with a save of it ("seen"), as LayoutAccess::seen() reads them
+SEEN_IDS = """(L) => { const s = {areas: {}};
+    ['nodes', 'links', 'l3_nodes', 'l3_links'].forEach((k) => { s[k] = Object.keys(L[k] || {}); });
+    ['custom_nodes', 'custom_links'].forEach((k) => { s[k] = (L[k] || []).map((o) => o.id); });
+    (L.areas || []).forEach((a) => { s.areas[a.id] = a.members || []; });
+    return s; }"""
+
+
+async def layout_saving(pg, T, name):
+    """Saving the layout shown (demo page: layouts in localStorage, a save takes 400 ms here): the ids of the entries
+    the page was sent of it go with the save, none with a copy; it is saved for the hosts it was loaded for, and loaded
+    again for the hosts the page shows; a change made while the save runs stays unsaved; a layout with more entries
+    than it holds is not saved; layouts named like the properties of every object."""
+    st, ed = f"{T}.st", f"{T}.ed"
+    stored = f"JSON.parse(localStorage.getItem('linklens.layouts.demo'))[{json.dumps(name)}]"
+    dirty = f"({T}.layoutJson({st}.layout) !== {ed}.savedJson)"
+    saves = 'window.llSaves'
+    await pg.evaluate(f"{T}.openLayout({json.dumps(name)})")
+    await pg.wait_for_timeout(300)
+    assert await pg.evaluate(f"{ed}.current") == name
+    await pg.evaluate(f"""(() => {{ const api = {ed}.api, save = api.save, load = api.load;
+        window.llApi = {{save, load}}; window.llSaves = []; window.llLoads = [];
+        api.save = async (...a) => {{ window.llSaves.push(JSON.parse(JSON.stringify(a)));
+            await new Promise((r) => setTimeout(r, 400)); return save(...a); }};
+        api.load = async (...a) => {{ window.llLoads.push(JSON.parse(JSON.stringify(a))); return load(...a); }};
+        {T}.setEdit(true); }})()""")
+    # --- saved over the version shown: with the ids of its entries; an area added while it is saved stays unsaved
+    seen = await pg.evaluate(f"({SEEN_IDS})({stored})")
+    areas = await pg.evaluate(f"{st}.layout.areas.length")
+    await pg.evaluate(f"{T}.addItem('note', 120, 120)")
+    await pg.click('[data-a=save]')
+    await pg.wait_for_timeout(150)
+    await pg.evaluate(f"{T}.addItem('area', 400, 300)")
+    await pg.wait_for_timeout(700)
+    first = await pg.evaluate(f"{saves}[0]")
+    assert [first[0], first[3], first[4]] == [name, False, seen], ('first save: name, force, seen', first[:1] + first[2:])
+    assert await pg.evaluate(f"{stored}.areas.length") == areas, 'the area added while saving was saved'
+    assert await pg.evaluate(dirty), 'the area added while saving is shown as saved'
+    # the next save: the ids of what was saved
+    seen = await pg.evaluate(f"({SEEN_IDS})({stored})")
+    await pg.click('[data-a=save]')
+    await pg.wait_for_timeout(700)
+    second = await pg.evaluate(f"{saves}[1]")
+    assert second[4] == seen and second[1]['scope'] == first[1]['scope'], second[2:]
+    assert await pg.evaluate(f"[{stored}.areas.length, {dirty}]") == [areas + 1, False]
+    # --- the page shows other hosts, with the same layout remembered for them: loaded again for those (the ports
+    # of the hosts are asked for again); with unsaved changes it stays, saved for the hosts it was loaded for, and is
+    # then loaded again for the hosts shown
+    scope, other, third = ({'groupids': [g], 'hostids': []} for g in ('77', '78', '79'))
+    home = await pg.evaluate(f"[{st}.ctx.scopeKey, {st}.ctx.scope || null]")
+    mount = f"""([key, scope]) => {{ localStorage.setItem('linklens.layout.last.' + key, {json.dumps(name)});
+        LinkLensMap.mount({st}.root.parentNode, Object.assign({{}}, {st}.ctx, {{scopeKey: key, scope}})); }}"""
+    await pg.evaluate(f"{ed}.portsCache = {{'1': []}}")
+    await pg.evaluate(mount, ['t-77', scope])
+    await pg.wait_for_timeout(400)
+    assert await pg.evaluate("window.llLoads.slice(-1)[0]") == [name, scope], 'not loaded again for other hosts'
+    assert await pg.evaluate(f"[{ed}.current, {ed}.portsCache]") == [name, {}]
+    loads = await pg.evaluate("window.llLoads.length")
+    await pg.evaluate(f"{T}.setEdit(true); {T}.addItem('note', 160, 160)")
+    await pg.evaluate(mount, ['t-78', other])
+    await pg.wait_for_timeout(400)
+    assert await pg.evaluate(f"[window.llLoads.length, {dirty}]") == [loads, True], 'unsaved changes not kept'
+    await pg.click('[data-a=save]')
+    await pg.wait_for_timeout(800)
+    assert await pg.evaluate(f"{saves}.slice(-1)[0][1].scope") == scope, 'saved for other hosts than loaded for'
+    assert await pg.evaluate("window.llLoads.slice(-1)[0]") == [name, other], 'not loaded again for the hosts shown'
+    # --- "Save as": no ids, for the hosts of the page
+    await pg.evaluate(mount, ['t-79', third])
+    await pg.wait_for_timeout(400)
+    await pg.click('[data-a=savemenu]')
+    await pg.click('.pmx-menu div[data-i="0"]')
+    await pg.fill('.pmx-modal input', 'copy-test')
+    await pg.click('.pmx-modal [data-r="1"]')
+    await pg.wait_for_timeout(700)
+    copy = await pg.evaluate(f"{saves}.slice(-1)[0]")
+    assert [copy[0], copy[1]['scope'], copy[2], copy[3], copy[4]] == ['copy-test', third, 0, True, None], copy[2:]
+    # --- more entries than a layout holds: not saved
+    count = await pg.evaluate(f"{saves}.length")
+    await pg.evaluate(f"(() => {{ const n = {st}.layout.nodes; for (let i = 0; i < 5001; i++) n['x:big' + i] = {{x: i, y: 0}}; }})()")
+    await pg.click('[data-a=save]')
+    await pg.wait_for_timeout(200)
+    toasts = await pg.evaluate("[...document.querySelectorAll('.pmx-toast.err')].map((e) => e.textContent)")
+    assert await pg.evaluate("LinkLensI18n.tr('Layout is too large.')") in toasts, toasts
+    assert await pg.evaluate(f"{saves}.length") == count, 'a layout with 5,001 devices was saved'
+    await pg.evaluate(f"Object.keys({st}.layout.nodes).filter((k) => k.startsWith('x:big')).forEach((k) => delete {st}.layout.nodes[k])")
+    # --- layouts named like the properties of every object (demo page storage)
+    odd = await pg.evaluate(f"""(async () => {{ const api = window.llApi, names = ['__proto__', 'constructor'];
+        for (const n of names) await api.save(n, {T}.normalizeLayout({{}}), 0, true, null);
+        const listed = (await {ed}.api.list()).map((l) => l.name).filter((n) => names.includes(n)).sort();
+        const loaded = [];
+        for (const n of names) {{ const l = await api.load(n); loaded.push(l && typeof l === 'object' ? l.name : typeof l); }}
+        const other = (await api.load('toString')) === null;
+        for (const n of names.concat('copy-test')) await {ed}.api.remove(n);
+        return [listed, loaded, other]; }})()""")
+    assert odd == [['__proto__', 'constructor'], ['__proto__', 'constructor'], True], odd
+    await pg.evaluate(f"(() => {{ Object.assign({ed}.api, window.llApi); }})()")
+    await pg.evaluate(mount, home)
+    await pg.wait_for_timeout(400)
+    await pg.evaluate(f"(async () => {{ {ed}.layouts = await {ed}.api.list(); await {T}.openLayout({json.dumps(name)}); }})()")
+    await pg.wait_for_timeout(300)
+    assert await pg.evaluate(f"{ed}.current") == name
 
 
 asyncio.run(main())

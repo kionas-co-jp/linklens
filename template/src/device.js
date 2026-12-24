@@ -66,9 +66,19 @@ var VENDOR_SERIAL = ['1.3.6.1.4.1.2636.3.1.3.0', '1.3.6.1.4.1.14988.1.1.7.3.0', 
     '1.3.6.1.4.1.8691.602.1.1.2.2.3.0'];
 
 var vals = {}, types = {}, last = null;
+// a quoted text (walk[] of Zabbix escapes " and \ in it) is open until a line ends with an unescaped quote: its next
+// lines belong to it, also when they look like rows
+function quoteOpen(s) {
+    if (s.charAt(0) !== '"') { return false; }
+    if (s.length < 2 || s.charAt(s.length - 1) !== '"') { return true; }
+    var n = 0;
+    for (var q = s.length - 2; q > 0 && s.charAt(q) === '\\'; q--) { n++; }
+    return n % 2 === 1;
+}
 var lines = String(value).split(/\r?\n/);
 for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+    var m = last !== null && quoteOpen(vals[last]) ? null
+        : lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?([^\n]*)$/);
     if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; last = m[1]; }
     else if (last !== null) { vals[last] += '\n' + lines[i]; }
 }
@@ -91,12 +101,19 @@ function strVal(oid, lines) {
         }
         try { s = decodeURIComponent(enc); } catch (e) { s = unescape(enc); }
     }
-    else if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') { s = s.substring(1, s.length - 1); }
+    else if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+        s = s.substring(1, s.length - 1).replace(/\\(["\\])/g, '$1');     // (walk[] escapes " and \)
+    }
     s = s.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, lines ? '' : ' ');
     return lines ? s.replace(/[ \t]+/g, ' ').replace(/^\s+|\s+$/g, '')
         : s.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
 }
-function trunc(s, n) { return s.length > n ? s.substring(0, n) : s; }
+// the first n characters of a text; a character above U+FFFF is two (a surrogate pair), never cut in the middle
+function head(s, n) {
+    var c = s.charCodeAt(n - 1);
+    return s.substring(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
+}
+function trunc(s, n) { return s.length > n ? head(s, n) : s; }
 var JUNK = /^(|n\/?a|none|null|unknown|unspecified|not ?specified|default|0+|-+|\.+|x+|to be filled by o\.e\.m\.?)$/i;
 var SYSNAME = strVal(OID.sysName).toLowerCase();
 function useful(s) { return !JUNK.test(s); }
@@ -341,12 +358,22 @@ function nameOf(ch, model, version) {
     return name;
 }
 
+// The result as Zabbix takes it: a character above U+FFFF as a surrogate pair (Duktape has the 4-byte character of a
+// value as one character, and Zabbix refuses that one from U+40000 on), no surrogate without its other half
+function zbxText(s) {
+    return s.replace(/[^\u0000-\uffff]/g, function (ch) {
+        var c = ch.charCodeAt(0) - 0x10000;
+        return String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
+    }).replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, function (m) {
+        return m.length === 2 ? m : '\ufffd';
+    });
+}
 var tree = entityTree(), ch = chassisOf(tree);
 // (the first 1,000 characters: 255 in the MIB; the version patterns would take very long on a much longer text)
 var descrLines = trunc(strVal(OID.sysDescr, true), 1000).replace(/^(?:\\?")+|(?:\\?")+$/g, '').split('\n');
 var descr = descrLines[0].replace(/^\s+|\s+$/g, '');
 var model = modelOf(ch, descr, descrLines), version = versionOf(tree, ch, descr, descrLines);
-return JSON.stringify({
+return zbxText(JSON.stringify({
     v: 1,
     model: trunc(model, 64),
     name: trunc(nameOf(ch, model, version), 80),
@@ -354,4 +381,4 @@ return JSON.stringify({
     serial: trunc(serialOf(ch), 200),
     version: trunc(version, 64),
     descr: trunc(descr, 200)
-});
+}));

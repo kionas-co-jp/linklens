@@ -45,9 +45,19 @@ var OID = {
 };
 
 var vals = {}, types = {}, last = null;
+// a quoted text (walk[] of Zabbix escapes " and \ in it) is open until a line ends with an unescaped quote: its next
+// lines belong to it, also when they look like rows
+function quoteOpen(s) {
+    if (s.charAt(0) !== '"') { return false; }
+    if (s.length < 2 || s.charAt(s.length - 1) !== '"') { return true; }
+    var n = 0;
+    for (var q = s.length - 2; q > 0 && s.charAt(q) === '\\'; q--) { n++; }
+    return n % 2 === 1;
+}
 var lines = String(value).split(/\r?\n/);
 for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+    var m = last !== null && quoteOpen(vals[last]) ? null
+        : lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?([^\n]*)$/);
     if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; last = m[1]; }
     else if (last !== null) { vals[last] += '\n' + lines[i]; }
 }
@@ -60,6 +70,11 @@ function intVal(s) {
 // The texts read: names and descriptions of the device itself, at most 255 characters in their MIBs. Longer ones are
 // cut, so that no regular expression below has to go through a text of any length (a device may send anything).
 var TEXT_MAX = 255;
+// the first n characters of a text; a character above U+FFFF is two (a surrogate pair), never cut in the middle
+function head(s, n) {
+    var c = s.charCodeAt(n - 1);
+    return s.substring(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
+}
 function strVal(oid) {
     var s = vals[oid];
     if (s === undefined) { return ''; }
@@ -71,8 +86,10 @@ function strVal(oid) {
         }
         return t;
     }
-    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') { s = s.substring(1, s.length - 1); }
-    return (s.length > TEXT_MAX ? s.substring(0, TEXT_MAX) : s).trim();
+    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+        s = s.substring(1, s.length - 1).replace(/\\(["\\])/g, '$1');     // (walk[] escapes " and \)
+    }
+    return (s.length > TEXT_MAX ? head(s, TEXT_MAX) : s).trim();
 }
 
 var out = {};
@@ -110,7 +127,8 @@ function portByEntity(ent) {
         a = String(intVal(vals[OID.entIn + a]));
         if (a === 'null' || a === '0') { return null; }
         var found = aliasIf[a] !== undefined ? [aliasIf[a]] : [], ch = children[a] || [];
-        for (var j = 0; j < ch.length; j++) {
+        // (until a second interface: a chassis that holds every port and sensor itself has thousands of children)
+        for (var j = 0; j < ch.length && found.length < 2; j++) {
             if (aliasIf[ch[j]] !== undefined && found.indexOf(aliasIf[ch[j]]) < 0) { found.push(aliasIf[ch[j]]); }
         }
         if (found.length === 1) { return found[0]; }
@@ -223,7 +241,7 @@ function cut40(s) {
     if (s.length <= 40) { return s; }
     var c = s.substring(0, 41), at = c.lastIndexOf(',');
     if (at < 10) { at = c.lastIndexOf(' '); }
-    return (at >= 10 ? c.substring(0, at) : c.substring(0, 40)).replace(/[\s,;:(\-]+$/, '');
+    return (at >= 10 ? c.substring(0, at) : head(c, 40)).replace(/[\s,;:(\-]+$/, '');
 }
 // the text of a transceiver entity: its description or model when one names a transceiver, else the model of an entity
 // that calls itself a transceiver ("Transceiver(slot:1-port:25)" with the model "LTF8501-BC+": Cisco NX-OS)
@@ -300,18 +318,31 @@ for (k in vals) {
 }
 for (k in xcvr) { (out[k] = out[k] || {}).x = xcvr[k]; }
 
+// the size of a text as Zabbix stores it: its bytes in UTF-8
+function utf8Len(s) {
+    try { return unescape(encodeURIComponent(s)).length; } catch (e) { return s.length * 3; }
+}
+// The result as Zabbix takes it: a character above U+FFFF as a surrogate pair (Duktape has the 4-byte character of a
+// value as one character, and Zabbix refuses that one from U+40000 on), no surrogate without its other half
+function zbxText(s) {
+    return s.replace(/[^\u0000-\uffff]/g, function (ch) {
+        var c = ch.charCodeAt(0) - 0x10000;
+        return String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
+    }).replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, function (m) {
+        return m.length === 2 ? m : '\ufffd';
+    });
+}
 var res = { v: 1, ports: out, trunc: 0 };
-var json = JSON.stringify(res);
-if (json.length > SIZE_MAX) {
+var json = JSON.stringify(res), size = utf8Len(json);
+if (size > SIZE_MAX) {
     var keys = [];
     for (var p in out) { keys.push(p); }
     keys.sort(function (a, b) { return parseInt(b, 10) - parseInt(a, 10); });
-    var size = json.length;
     for (var z = 0; z < keys.length && size > SIZE_MAX; z++) {
-        size -= JSON.stringify(out[keys[z]]).length + keys[z].length + 4;
+        size -= utf8Len(JSON.stringify(out[keys[z]])) + keys[z].length + 4;
         delete out[keys[z]];
         res.trunc++;
     }
     json = JSON.stringify(res);
 }
-return json;
+return zbxText(json);

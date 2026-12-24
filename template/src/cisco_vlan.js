@@ -26,9 +26,19 @@ var OID = {
 var COL = { enabled: 4, native: 5, status: 14, enabled2k: 17, enabled3k: 18, enabled4k: 19 };
 
 var vals = {}, types = {}, last = null;
+// a quoted text (walk[] of Zabbix escapes " and \ in it) is open until a line ends with an unescaped quote: its next
+// lines belong to it, also when they look like rows
+function quoteOpen(s) {
+    if (s.charAt(0) !== '"') { return false; }
+    if (s.length < 2 || s.charAt(s.length - 1) !== '"') { return true; }
+    var n = 0;
+    for (var q = s.length - 2; q > 0 && s.charAt(q) === '\\'; q--) { n++; }
+    return n % 2 === 1;
+}
 var lines = String(value).split(/\r?\n/);
 for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+    var m = last !== null && quoteOpen(vals[last]) ? null
+        : lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?([^\n]*)$/);
     if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; last = m[1]; }
     else if (last !== null) { vals[last] += '\n' + lines[i]; }
 }
@@ -38,7 +48,24 @@ function intVal(s) {
     var m = String(s).match(/-?\d+/g);
     return m ? parseInt(m[m.length - 1], 10) : null;
 }
-// the octets of a value: Hex-STRING "7F FF ..." (also over several lines); a STRING holds the octets as characters
+// The octets of a text value. Zabbix gives octets that are valid UTF-8 as text (the allowed VLANs "C2 80" as the one
+// character U+0080): the bytes of its UTF-8.
+function utf8Bytes(s) {
+    var b = [];
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i), d = s.charCodeAt(i + 1);
+        if (c >= 0xd800 && c <= 0xdbff && d >= 0xdc00 && d <= 0xdfff) {
+            c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
+            i++;
+        }
+        if (c < 0x80) { b.push(c); }
+        else if (c < 0x800) { b.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f)); }
+        else if (c < 0x10000) { b.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f)); }
+        else { b.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f)); }
+    }
+    return b;
+}
+// the octets of a value: Hex-STRING "7F FF ..." (also over several lines); a STRING holds the octets as text
 function bytes(oid) {
     var s = vals[oid], out = [], j;
     if (s === undefined) { return out; }
@@ -47,9 +74,10 @@ function bytes(oid) {
         for (j = 0; j < b.length; j++) { if (/^[0-9A-Fa-f]{2}$/.test(b[j])) { out.push(parseInt(b[j], 16)); } }
         return out;
     }
-    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') { s = s.substring(1, s.length - 1); }
-    for (j = 0; j < s.length; j++) { out.push(s.charCodeAt(j) & 255); }
-    return out;
+    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+        s = s.substring(1, s.length - 1).replace(/\\(["\\])/g, '$1');     // (walk[] escapes " and \)
+    }
+    return utf8Bytes(s);
 }
 function text(oid) {
     var b = bytes(oid), t = '';

@@ -24,14 +24,15 @@ class PanelStore {
 	/** Definition files at most (one per model and per host with a definition of its own). */
 	public const MAX_PANELS = 5000;
 
-	private const GUARD = "<?php http_response_code(404); exit; ?>\n";
-	/** "<" / ">" as < / >: a port name never forms "<?php" or "<?" in the guarded .php file. */
+	/** "<" / ">" as \u003C / \u003E: a port name never forms "<?php" or "<?" in the guarded .php file. */
 	private const JSON_FLAGS = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG;
 
 	private string $dir;
+	private DataDir $dataDir;
 
 	public function __construct(?string $dir = null) {
 		$this->dir = rtrim($dir ?? LayoutStore::configuredDir(), '/');
+		$this->dataDir = new DataDir($this->dir);
 	}
 
 	/** The file of the definition of a model ($kind "model", $key its name) or of a host ("host", its hostid). */
@@ -49,10 +50,10 @@ class PanelStore {
 			return null;
 		}
 		$raw = @file_get_contents($file, false, null, 0, self::MAX_BYTES + 1);
-		if ($raw === false || strlen($raw) > self::MAX_BYTES || strncmp($raw, self::GUARD, strlen(self::GUARD)) !== 0) {
+		if ($raw === false || strlen($raw) > self::MAX_BYTES || strncmp($raw, DataDir::GUARD, strlen(DataDir::GUARD)) !== 0) {
 			return null;
 		}
-		$data = json_decode(substr($raw, strlen(self::GUARD)), true);
+		$data = json_decode(substr($raw, strlen(DataDir::GUARD)), true);
 		// the file of another model or host whose hash begins the same is not this one
 		if (!is_array($data) || empty($data['linklens_panel']) || ($data['kind'] ?? null) !== $kind
 				|| !is_scalar($data['key'] ?? null) || (string) $data['key'] !== $key) {
@@ -104,30 +105,41 @@ class PanelStore {
 	 *                    too large for a file
 	 */
 	public function save(string $kind, string $key, array $def, string $username): array {
-		$this->writableDir();
+		$this->dataDir->ensure();
 		$file = $this->file($kind, $key);
-		if (!is_file($file) && count(glob($this->dir.'/panel_*.php') ?: []) >= self::MAX_PANELS) {
+		if (!is_file($file) && $this->fileCount() >= self::MAX_PANELS) {
 			throw new UserError(I18n::t('Too many layouts.'));
 		}
 		$updated = time();
 		$json = json_encode(['linklens_panel' => 1, 'kind' => $kind, 'key' => $key, 'updated' => $updated,
 			'updated_by' => $username, 'def' => $def
 		], self::JSON_FLAGS);
-		$content = self::GUARD.$json."\n";
+		$content = DataDir::GUARD.$json."\n";
 		// what is written can be read again: not text that JSON cannot hold (a model name that is not UTF-8), and
 		// not more than panelOf() reads (port names of "<", which are written as six characters each)
 		if ($json === false || strlen($content) > self::MAX_BYTES) {
 			throw new UserError(I18n::t('Invalid input.'));
 		}
 		$tmp = $this->dir.'/.tmp_'.bin2hex(random_bytes(8)).'.php';
-		// a short write (disk full) returns fewer bytes, not false: never rename a truncated file over the definition
-		if (@file_put_contents($tmp, $content) !== strlen($content) || !@rename($tmp, $file)) {
+		// a short write (disk full) returns fewer bytes, not false: never rename a truncated file over the definition.
+		// The mode before the rename: the definition is never readable by others under its name
+		if (@file_put_contents($tmp, $content) !== strlen($content) || !@chmod($tmp, DataDir::FILE_MODE)
+				|| !@rename($tmp, $file)) {
 			@unlink($tmp);
-			throw $this->dirError(sprintf('cannot write "%s"', $file));
+			throw $this->dataDir->error(sprintf('cannot write "%s"', $file));
 		}
-		@chmod($file, 0660);
 
 		return ['saved' => true, 'source' => $kind, 'updated' => $updated];
+	}
+
+	/**
+	 * The number of definition files. The names of the directory are matched, not a pattern with its path (glob()):
+	 * a configured path can hold "[", "*" or "?".
+	 */
+	private function fileCount(): int {
+		return count(array_filter(@scandir($this->dir) ?: [],
+			static fn(string $name): bool => fnmatch('panel_*.php', $name)
+		));
 	}
 
 	/** Delete the definition of a model or a host; true also when there was none. */
@@ -135,25 +147,5 @@ class PanelStore {
 		$file = $this->file($kind, $key);
 
 		return !is_file($file) || @unlink($file);
-	}
-
-	/** The directory of the definitions, made when missing (as LayoutStore: not served by Apache). */
-	private function writableDir(): void {
-		if (!is_dir($this->dir) && !@mkdir($this->dir, 0770, true)) {
-			throw $this->dirError('cannot create the directory');
-		}
-		if (!is_writable($this->dir)) {
-			throw $this->dirError('the directory is not writable by the web server user');
-		}
-		if (!is_file($this->dir.'/.htaccess')) {
-			@file_put_contents($this->dir.'/.htaccess', "Require all denied\n");
-		}
-	}
-
-	/** Exception for a directory problem: details (path) to the server log, generic text to the user. */
-	private function dirError(string $detail): UserError {
-		error_log('LinkLens: layout directory "'.$this->dir.'": '.$detail);
-
-		return new UserError(I18n::t('The layout directory is not writable by the web server. See the web server error log.'));
 	}
 }

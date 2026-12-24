@@ -42,6 +42,17 @@ assert.strictEqual(maxBps(1000), 1100000000);
 assert.strictEqual(maxBps(100000), 110000000000);
 assert.strictEqual(maxBps(0), '');
 assert.strictEqual(maxBps(undefined), '');
+// ifHighSpeed 0 on a port with a speed in ifSpeed: the item reads ifSpeed, as the port table does
+const slow = rows(['.1.3.6.1.2.1.2.2.1.2.1 = STRING: "Se0"', '.1.3.6.1.2.1.2.2.1.3.1 = INTEGER: 6',
+    '.1.3.6.1.2.1.2.2.1.5.1 = Gauge32: 100000000', '.1.3.6.1.2.1.31.1.1.1.15.1 = Gauge32: 0'].join('\n')).Se0;
+assert.deepStrictEqual([slow.speed_oid, slow.speed_mult, slow.max_bps], ['1.3.6.1.2.1.2.2.1.5', 1, 110000000]);
+// a name that several front panel ports have (a device without ifName that has the same ifDescr on every port): the
+// label, which names the graph, has the ifIndex too, as Zabbix takes one graph of a name per host
+const labels = (ports) => JSON.parse(discovery(JSON.stringify({ports: ports}))).map((r) => r.label);
+assert.deepStrictEqual(labels([{ifindex: 1, name: 'Ethernet Interface', show: 1},
+    {ifindex: 2, name: 'Ethernet Interface', show: 1}, {ifindex: 3, name: 'Gi3', show: 1},
+    {ifindex: 4, name: 'Gi3', show: 0}, {ifindex: 5, name: 'constructor', show: 1}]),
+    ['Ethernet Interface (1)', 'Ethernet Interface (2)', 'Gi3', 'Gi3', 'constructor']);
 
 // --- parts: a switch with 2,304 ports (multi-byte descriptions) ---
 const ports = [];
@@ -83,6 +94,12 @@ for (let p = 0; p < bigParts; p++) {
 const bigPort = JSON.parse(part(String(bigParts - 1))(bigTable)).ports.pop();
 assert.ok(bigPort.nbrs.length > 0 && bigPort.nbrs.length + bigPort.nbrs_more === 32 && bigPort.nbr_label.length === 1003,
     JSON.stringify([bigPort.nbrs.length, bigPort.nbrs_more]));
+// its label cut where a character above U+FFFF (a surrogate pair) is: without that character, not with half of it
+const pairTable = JSON.stringify({v: 1, local: {sysname: 'sw\u{E0100}'}, ports: [Object.assign({}, big,
+    {nbr_label: 'x'.repeat(999) + '\u{1F600}' + 'y'.repeat(4000)})]});
+const pairPart = JSON.parse(part('0')(pairTable));
+assert.strictEqual(pairPart.ports[0].nbr_label, 'x'.repeat(999) + '...');
+assert.strictEqual(pairPart.local.sysname, 'sw\u{E0100}');
 
 // --- neighbors announced by other devices: at most 32 per port, texts of at most 255 characters ---
 let flood = read('sample_walk_sw1.txt');

@@ -21,13 +21,18 @@ var OID = {
 var vals = {};
 var lines = String(value).split(/\r?\n/);
 for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?([^\n]*)$/);
     if (m) { vals[m[1]] = m[3]; }
 }
 function intVal(s) {
     if (s === undefined) { return null; }
     var m = String(s).match(/-?\d+/g);
     return m ? parseInt(m[m.length - 1], 10) : null;   // "full(8)" -> 8
+}
+// an AS number: some agents give a 4-byte one as a signed INTEGER (4200000001 as -94967295)
+function asVal(s) {
+    var n = intVal(s);
+    return n !== null && n < 0 ? n + 4294967296 : n;
 }
 function ipVal(s) {
     var m = s === undefined ? null : String(s).match(/(\d+\.\d+\.\d+\.\d+)/);
@@ -48,7 +53,7 @@ for (k in vals) {
     else if (k.indexOf(OID.bgpState) === 0) {
         var peer = k.substring(OID.bgpState.length);
         if (peer.split('.').length === 4) {
-            bgp.push([peer, intVal(vals[OID.bgpAs + peer]), intVal(vals[k]), ipVal(vals[OID.bgpId + peer])]);
+            bgp.push([peer, asVal(vals[OID.bgpAs + peer]), intVal(vals[k]), ipVal(vals[OID.bgpId + peer])]);
         }
     }
 }
@@ -58,6 +63,6 @@ if (ospf.length > NBR_MAX) { trunc += ospf.length - NBR_MAX; ospf = ospf.slice(0
 if (bgp.length > NBR_MAX) { trunc += bgp.length - NBR_MAX; bgp = bgp.slice(0, NBR_MAX); }
 var rid = ipVal(vals[OID.rid]);
 return JSON.stringify({
-    v: 1, rid: rid === '' || rid === '0.0.0.0' ? null : rid, as: intVal(vals[OID.as]) || null,
+    v: 1, rid: rid === '' || rid === '0.0.0.0' ? null : rid, as: asVal(vals[OID.as]) || null,
     ospf: ospf, bgp: bgp, trunc: trunc
 });

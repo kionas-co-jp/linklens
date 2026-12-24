@@ -4,9 +4,16 @@
 line color thresholds, the VLAN view and the L3 view (editing its positions), hosts in maintenance, problem names, links of devices / areas (saved layout: drill-down with
 "back", URL), background image, and the map without toolbar of the dashboard widget (legend, device search, period,
 highlighted hosts, item values, back); the front panel's connection lists stay open or closed over a refresh, and their
-header follows the scrolling."""
+header follows the scrolling.
+With PHP (the command "php", or the one in LINKLENS_PHP as for tests/test_find.py), first the shared layouts of the PHP
+module (tests/php_logic.php: LayoutStore, LayoutAccess): what a user is sent of a layout and what a save keeps of the
+stored one."""
 import asyncio
+import json
 import os
+import shlex
+import shutil
+import subprocess
 from playwright.async_api import async_playwright
 H = os.path.dirname(os.path.abspath(__file__))
 T = 'LinkLensMap._test'
@@ -17,8 +24,195 @@ BG = f"""(()=>{{const c=document.createElement('canvas'); c.width=600; c.height=
     return new Promise((ok)=>{{const img=new Image(); img.onload=()=>{{ {T}.setBackground(c.toDataURL('image/png'), img, 5000); ok(); }};
     img.src=c.toDataURL('image/png');}});}})()"""
 
+# --- the shared layouts of the PHP module: alice (owner, reads host 10) and a Super admin; the neighbors not in Zabbix
+# X1 (at times not listed by the switch), X2, XNEW (appears later) of host group 1, and XS2 of host group 2
+ALICE = {'userid': '2', 'username': 'alice', 'super': False}
+ADMIN = {'userid': '1', 'username': 'Admin', 'super': True}
+S1, S2 = {'groupids': ['1'], 'hostids': []}, {'groupids': ['2'], 'hostids': []}
+X1, X2, XNEW, XS2 = 'x:aaaa1111', 'x:bbbb2222', 'x:cccc3333', 'x:dddd4444'
+LINK1 = 'h:10/i3|x:aaaa1111/n1'
+NETS = {'1|': ['10.0.1.0/24']}
+SEES_ALL = {'hosts': ['10'], 'neighbors': {'1|': [X1, X2, XNEW], '2|': [XS2]}, 'subnets': NETS}
+X1_GONE = {'hosts': ['10'], 'neighbors': {'1|': [X2], '2|': [XS2]}, 'subnets': NETS}
+STORED = {
+    'nodes': {'h:10': {'x': 0, 'y': 0, 'label': 'core'}, 'h:99': {'x': 9, 'y': 9, 'label': 'secret'},
+              X1: {'x': 50, 'y': 60, 'label': 'Printer 3F', 'color': '#ff0000', 'icon': 'pc', 'url': 'https://example.com/p'},
+              X2: {'x': 70, 'y': 80, 'label': 'AP'}, XS2: {'x': 90, 'y': 90, 'label': 'Branch'}},
+    'links': {LINK1: {'bend': 12, 'label': 'to printer'}},
+    'custom_nodes': [{'id': 'c:1', 'type': 'server', 'label': 'NAS', 'x': 5, 'y': 5}],
+    'custom_links': [{'id': 'l:1', 'a': 'c:1', 'b': X1, 'label': 'usb'}, {'id': 'l:2', 'a': 'c:1', 'b': 'h:10'}],
+    'areas': [{'id': 'a:1', 'x': 0, 'y': 0, 'w': 300, 'h': 300, 'title': 'Floor', 'members': ['h:10', X1, 'c:1']}],
+    'l3_nodes': {'h:10': {'x': 1, 'y': 1}, 'net:10.0.1.0/24': {'x': 2, 'y': 2}},
+    'scope': S1}
+
+
+def layout_seen(layout):
+    """The ids of the entries of a layout a browser was sent, as the page tells them when it saves the layout
+    (seenIds() of linklens_map_edit_layouts.js)."""
+    seen = {key: sorted(layout.get(key, {})) for key in ('nodes', 'links', 'l3_nodes', 'l3_links')}
+    seen.update({key: [o['id'] for o in layout.get(key, [])] for key in ('custom_nodes', 'custom_links')})
+    return dict(seen, areas={a['id']: a.get('members', []) for a in layout.get('areas', [])})
+
+
+def layout_with(layout, nodes=None, **parts):
+    """A layout with other node entries (None: the entry removed) and other parts."""
+    out = json.loads(json.dumps(dict(layout, **parts)))
+    for nid, entry in (nodes or {}).items():
+        out['nodes'].pop(nid, None)
+        if entry is not None:
+            out['nodes'][nid] = entry
+    return out
+
+
+def save_op(layout, seen=None, viewer=SEES_ALL, user=ALICE, base='stored', force=False):
+    return ['save', {'name': 'L', 'layout': layout, 'base_updated': base, 'force': force, 'seen': seen}, user, viewer]
+
+
+def php_layouts(scenarios):
+    """The results of the layout scenarios (tests/php_logic.php), None without PHP."""
+    cmd = shlex.split(os.environ.get('LINKLENS_PHP', '')) or ([shutil.which('php')] if shutil.which('php') else None)
+    if not cmd:
+        return None
+    out = subprocess.run(cmd + ['tests/php_logic.php'], input=json.dumps({'texts': [], 'numbers': [], 'layouts': scenarios}),
+                         capture_output=True, text=True, cwd=os.path.dirname(H))
+    assert out.returncode == 0 and not out.stderr, out.stderr or out.stdout
+    return json.loads(out.stdout)['layouts']
+
+
+def check_php_layouts():
+    """A stored layout, what a user is sent of it (LinkLensLayoutGet) and what their save keeps of it
+    (LayoutStore::save() with the ids the page was sent, "seen")."""
+    # what alice is sent while X1 is not listed: nothing about X1 (its entry, its line, the line drawn to it, its
+    # place in the area), XS2 (another host group) and host 99
+    sent = layout_with(STORED, nodes={'h:99': None, X1: None, XS2: None}, links={},
+                       custom_links=[STORED['custom_links'][1]],
+                       areas=[dict(STORED['areas'][0], members=['h:10', 'c:1'])])
+    seen = layout_seen(sent)
+    assert X1 not in seen['nodes'] and seen['custom_links'] == ['l:2'] and seen['areas'] == {'a:1': ['h:10', 'c:1']}
+    auto = {'x': 500, 'y': 500}  # the place the page gives a device it has no entry of
+    store = ['save', {'name': 'L', 'layout': STORED}, ALICE, None]
+    back = [
+        store, ['load', 'L', S1, X1_GONE],
+        # X1 is listed again: the page shows it at an automatic place, as a new device (XNEW), and saves both
+        save_op(layout_with(sent, nodes={'h:10': {'x': 11, 'y': 0, 'label': 'core'}, X1: auto, XNEW: auto}), seen),
+        ['stored', 'L'],
+        # the next save of the page: XNEW was saved (seen now), X1 was not
+        save_op(layout_with(sent, nodes={X1: {'x': 700, 'y': 700}, XNEW: {'x': 650, 'y': 650, 'label': 'new sw'}}),
+                dict(seen, nodes=seen['nodes'] + [XNEW])),
+        ['stored', 'L'],
+        # without the ids (a layout saved over this name from elsewhere): what the user can see now is replaced
+        save_op(layout_with(sent, nodes={X1: auto})), ['stored', 'L']]
+    seen_s1 = layout_seen(layout_with(STORED, nodes={'h:99': None, XS2: None}))
+    other_scope = [
+        store, ['load', 'L', S1, SEES_ALL],
+        # saved for the hosts the page shows by now (host group 2): XS2, not sent with the layout, is at an automatic
+        # place; X1 is not on that map
+        save_op(layout_with(STORED, nodes={'h:99': None, X1: {'x': 51, 'y': 60}, XS2: auto}, scope=S2), seen_s1),
+        ['stored', 'L'],
+        # saved for the hosts the layout was loaded for: X1 as the user moved it
+        save_op(layout_with(STORED, nodes={'h:99': None, X1: {'x': 52, 'y': 60}, XS2: auto}), seen_s1),
+        ['stored', 'L']]
+    gone = [
+        store, ['load', 'L', S1, SEES_ALL],
+        # X1 is not listed any more when the layout is saved: its entry cannot be written, the stored one stays
+        save_op(layout_with(STORED, nodes={'h:99': None, XS2: None, 'h:10': {'x': 12, 'y': 0}, X1: {'x': 51, 'y': 60}}),
+                seen_s1, X1_GONE),
+        ['stored', 'L']]
+    conflict = [
+        store, ['load', 'L', S1, X1_GONE],
+        save_op(layout_with(STORED, nodes={'h:10': {'x': 0, 'y': 0, 'label': 'core-2'}}), None,
+                {'hosts': ['10', '99'], 'neighbors': {'1|': [X1, X2], '2|': [XS2]}, 'subnets': NETS}, ADMIN),
+        save_op(layout_with(sent, nodes={X1: auto}), seen, base=1),
+        # "Overwrite": the ids are those of the version before, so the version of the user replaces what they can see
+        save_op(layout_with(sent, nodes={X1: auto}), seen, base=1, force=True),
+        ['stored', 'L']]
+    # ids the browser was not sent, in "seen": nothing more is replaced than what the user can see; other forms refused
+    lies = dict(layout_seen(STORED), nodes=list(STORED['nodes']) + ['h:98'])
+    bad_seen = ['x', {'nodes': 'x'}, {'nodes': [1]}, {'links': ['']}, {'l3_nodes': ['n' * 1025]},
+                {'nodes': ['n%d' % i for i in range(5001)]}, {'custom_nodes': ['c%d' % i for i in range(2001)]},
+                {'areas': ['a:1']}, {'areas': {'a:1': ['m%d' % i for i in range(5001)]}}]
+    lying = [store, save_op(layout_with(sent, nodes={'h:99': auto, X1: auto, XS2: auto}, scope=S2), lies, X1_GONE),
+             ['stored', 'L']] + [save_op(sent, bad) for bad in bad_seen] + [['stored', 'L']]
+    # an entry the user cannot see, sent as it is stored: not saved, named as for any other content (the answer does
+    # not tell what is stored)
+    lying += [save_op(layout_with(sent, nodes={'h:99': STORED['nodes']['h:99'], X1: STORED['nodes'][X1]}), None, X1_GONE)]
+    # more entries than a layout holds: refused, not cut
+    big = {'nodes': {'h:%d' % i: {'x': i, 'y': 0} for i in range(5001)}}
+    fits = {'nodes': {'h:%d' % i: {'x': i, 'y': 0} for i in range(5000)},
+            'custom_nodes': [{'id': 'c:%d' % i, 'x': i, 'y': 0} for i in range(2000)],
+            'areas': [{'id': 'a:1', 'x': 0, 'y': 0, 'w': 50, 'h': 50, 'members': ['h:%d' % i for i in range(5000)]}]}
+    limits = [save_op(layout, viewer=None, base=0) for layout in (
+        big, dict(fits, custom_nodes=fits['custom_nodes'] + [{'id': 'c:x', 'x': 0, 'y': 0}]),
+        dict(fits, areas=[dict(fits['areas'][0], members=fits['areas'][0]['members'] + ['c:1'])]))]
+    limits += [['stored', 'L'], save_op(fits, viewer=None, base=0), ['stored', 'L']]
+    # a metadata line edited by hand: the list gives what the layout itself gives; a file that is no layout is left
+    # alone without the lock being taken
+    guard = '<?php http_response_code(404); exit; ?>\n'
+    meta = {'linklens_meta': 1, 'name': 'L', 'updated': '7', 'updated_by': ['x'], 'owner': {'userid': 2}}
+    text = guard + json.dumps(meta) + '\n' + json.dumps(dict(STORED, **meta))
+    files = [['write', 'L', text], ['list', ALICE], ['list', ADMIN], ['stored', 'L'],
+             ['write', 'junk', guard + '{"nodes": '], ['list', ALICE], ['files']]
+
+    res = php_layouts([back, other_scope, gone, conflict, lying, limits, files])
+    if res is None:
+        print('PHP layouts: not compared (no php command)')
+        return
+    skipped = lambda r: r['skipped'] or {}  # noqa: E731
+
+    _, loaded, save1, stored1, save2, stored2, save3, stored3 = res[0]
+    assert layout_seen(loaded) == seen and loaded['custom_nodes'] == sent['custom_nodes'], loaded
+    assert skipped(save1) == {'nodes': [X1]} and skipped(save2) == {'nodes': [X1]}, (save1, save2)
+    for stored in (stored1, stored2):
+        assert stored['nodes'][X1] == STORED['nodes'][X1] and stored['links'] == STORED['links'], stored['nodes']
+        assert stored['custom_links'] == [sent['custom_links'][0], STORED['custom_links'][0]], stored['custom_links']
+        assert stored['areas'][0]['members'] == ['h:10', 'c:1', X1], stored['areas']
+        assert stored['nodes']['h:99'] == STORED['nodes']['h:99'] and stored['nodes'][XS2] == STORED['nodes'][XS2]
+    assert stored1['nodes']['h:10']['x'] == 11 and stored1['nodes'][XNEW] == auto, stored1['nodes']
+    assert stored2['nodes'][XNEW] == {'x': 650, 'y': 650, 'label': 'new sw'}, stored2['nodes']
+    assert skipped(save3) == {} and stored3['nodes'][X1] == auto and stored3['links'] == {}, stored3
+
+    _, loaded, save1, stored1, save2, stored2 = res[1]
+    assert layout_seen(loaded) == seen_s1, loaded
+    # (the entries of host group 1 that are not on the map of host group 2 are named too, changed or not)
+    assert skipped(save1) == {'nodes': [X2, X1, XS2], 'links': [LINK1], 'l3_nodes': ['net:10.0.1.0/24'],
+                              'custom_links': ['l:1']}, save1
+    assert stored1['nodes'][XS2] == STORED['nodes'][XS2] and stored1['nodes'][X1] == STORED['nodes'][X1], stored1
+    assert stored1['links'] == STORED['links'] and stored1['custom_links'][-1] == STORED['custom_links'][0]
+    assert skipped(save2) == {'nodes': [XS2]} and stored2['nodes'][X1] == {'x': 52, 'y': 60}, (save2, stored2)
+    assert stored2['nodes'][XS2] == STORED['nodes'][XS2] and stored2['scope'] == S1, stored2
+
+    _, _, save1, stored1 = res[2]
+    assert skipped(save1) == {'nodes': [X1], 'links': [LINK1], 'custom_links': ['l:1']}, save1
+    assert stored1['nodes'][X1] == STORED['nodes'][X1] and stored1['nodes']['h:10'] == {'x': 12, 'y': 0}, stored1
+    assert stored1['areas'][0]['members'] == ['h:10', 'c:1', X1] and stored1['links'] == STORED['links'], stored1
+
+    _, _, by_admin, refused, forced, stored1 = res[3]
+    assert by_admin['updated_by'] == 'Admin' and by_admin['owner'] == 'alice', by_admin
+    assert refused == {'error': [409, 'Admin']} and skipped(forced) == {}, (refused, forced)
+    assert stored1['nodes'][X1] == auto and stored1['nodes']['h:99'] == STORED['nodes']['h:99'], stored1['nodes']
+
+    _, save1, stored1, *refused, stored2, guessed = res[4]
+    assert skipped(guessed) == {'nodes': ['h:99', X1]}, guessed
+    assert skipped(save1) == {'nodes': [X2, 'h:99', X1], 'l3_nodes': ['net:10.0.1.0/24']}, save1
+    assert {k: stored1['nodes'][k] for k in ('h:99', X1)} == {k: STORED['nodes'][k] for k in ('h:99', X1)}
+    assert stored1['nodes'][XS2] == auto, 'XS2 is on the map of host group 2, and the browser may have been sent it'
+    assert refused == [{'error': [0, 'Layout is not valid JSON.']}] + [{'error': [0, 'Invalid input.']}] * 8, refused
+    assert stored2 == stored1
+
+    *refused, none, saved, stored1 = res[5]
+    assert refused == [{'error': [0, 'Layout is too large.']}] * 3 and none is None and 'error' not in saved, refused
+    assert [len(stored1['nodes']), len(stored1['custom_nodes']), len(stored1['areas'][0]['members'])] == [5000, 2000, 5000]
+
+    _, listed, by_admin, stored1, _, listed2, names = res[6]
+    assert listed == [{'name': 'L', 'updated': 7, 'updated_by': '', 'owner': '', 'can_edit': True}], listed
+    assert by_admin == listed and listed2 == listed, (by_admin, listed2)
+    assert [stored1['updated'], stored1['updated_by'], stored1['owner']] == [7, '', {'userid': '2', 'username': ''}]
+    assert len(names) == 2 and '.lock' not in names, names
+    print('PHP layouts: ok')
+
 
 async def main():
+    check_php_layouts()
     async with async_playwright() as p:
         b = await p.chromium.launch(**({'executable_path': os.environ['LINKLENS_CHROMIUM']} if os.environ.get('LINKLENS_CHROMIUM') else {}))
         pg = await b.new_page(viewport={'width': 1400, 'height': 950})
@@ -60,7 +254,8 @@ async def main():
         await pg.mouse.move(bb['x'] + bb['width'] / 2, bb['y'] + bb['height'] / 2)
         await pg.wait_for_timeout(200)
         tip = await pg.inner_text('.pm-tooltip')
-        assert 'MACアドレス表から推定' in tip and '10.0.10.201' in tip, tip
+        # the vendor of each address (OUI list)
+        assert 'MACアドレス表から推定' in tip and '10.0.10.201' in tip and 'Hewlett Packard' in tip, tip
         srv = await pg.evaluate(f"Object.values({T}.world().nodes).find(n => n.label === 'file-srv01')")
         assert srv and srv['type'] == 'server' and srv['hostid'], 'Zabbix host found by its IP address'
         link = await pg.evaluate(f"{T}.world().links.find(l => l.b === '{srv['id']}' || l.a === '{srv['id']}')")
@@ -330,11 +525,17 @@ async def main():
         assert await pg.evaluate(f"[{norm}({{settings: {{arrange: 'lr'}}}}).settings.l3_arrange, "
                                  f"{norm}({{settings: {{arrange: 'lr', l3_arrange: 'grid'}}}}).settings.l3_arrange, "
                                  f"{norm}({{settings: {{arrange: 'lr', l3_arrange: 'x'}}}}).settings.l3_arrange]") == ['lr', 'grid', 'lr']
-        # a setting of another type (a JSON file) is not taken; numbers as text: decimal only, as LayoutStore (PHP)
+        # a setting of another type (a JSON file) is not taken; numbers as text: decimal only, as LayoutSanitizer (PHP); a
+        # position is x and y together
         bad = await pg.evaluate(f"{norm}({{settings: {{arrange: true, l3_arrange: true, snap: 'x', grid: true}}, "
-                                f"nodes: {{'h:1': {{x: '0x10', y: ' 7 '}}, '': {{x: 1, y: 1}}}}}})")
+                                f"nodes: {{'h:1': {{x: '0x10', y: ' 7 '}}, 'h:2': {{x: ' 5 ', y: ' 7 '}}, '': {{x: 1, y: 1}}}}}})")
         assert {k: bad['settings'][k] for k in ('arrange', 'l3_arrange', 'snap')} == {'arrange': 'tb', 'l3_arrange': 'tb', 'snap': True}, bad
-        assert 'grid' not in bad['settings'] and bad['nodes'] == {'h:1': {'y': 7}}, bad
+        assert 'grid' not in bad['settings'] and bad['nodes'] == {'h:1': {}, 'h:2': {'x': 5, 'y': 7}}, bad
+        # colors: #rgb, #rgba, #rrggbb or #rrggbbaa (an area without one: the default); a text is cut by characters
+        odd = await pg.evaluate(f"(() => {{ const L = {norm}({{notes: [{{x: 0, y: 0, text: '\\u{{1F600}}'.repeat(5001)}}], areas: "
+                                "['#12345', '#1234', '#12345678'].map((color) => ({x: 0, y: 0, w: 50, h: 50, color}))}); "
+                                "return [L.areas.map((a) => a.color), [...L.notes[0].text].length, L.notes[0].text.length]; })()")
+        assert odd == [['#7cc4fa', '#1234', '#12345678'], 5000, 10000], odd
         # a name with characters XML does not allow (a vertical tab, a lone surrogate): the PNG is made (draw.io:
         # test_edition_pro.py)
         ctl = await pg.evaluate(f"""(async () => {{
@@ -370,6 +571,29 @@ async def main():
         await pg.mouse.move(bb['x'] + bb['width'] / 2, bb['y'] + bb['height'] / 2)
         await pg.wait_for_timeout(200)
         assert 'メンテナンス中' in await pg.inner_text('.pm-tooltip')
+        await pg.mouse.move(5, 5)
+
+        # --- the two ends of a line differ (speed, duplex): "⚠ Duplex" on the line, the legend, the tooltip; the
+        # MTU of the ends in the tooltip for reference (no warning)
+        labels = await pg.evaluate("[...document.querySelectorAll('.pmx-l-links text')].map(t => t.textContent)"
+                                   ".filter(t => t.startsWith('⚠'))")
+        assert [x.split(' · ')[0] for x in labels] == ['⚠ Duplex'], labels
+        await pg.click('[data-a=view]')
+        assert '両端で速度・デュプレックスが異なる' in await pg.inner_text('.pmx-pop-view .pmx-legend')
+        await pg.keyboard.press('Escape')
+        tips = await pg.evaluate(f"""[{T}.world().links.find(l => l.src && l.src.mtu && l.src.mtu[0] !== l.src.mtu[1]
+            && Math.min(...l.src.mtu) === 1500).id,
+            {T}.world().links.find(l => l.src && l.src.mismatch && l.src.mismatch.duplex).id].map({line_tip})""")
+        assert ('MTU1500 ⇔ 9216' in tips[0].replace('\t', '') or 'MTU9216 ⇔ 1500' in tips[0].replace('\t', '')) \
+            and '⚠' not in tips[0] and 'LLDP を送らない機器' not in tips[0], tips
+        assert ('half ⇔ full' in tips[1] or 'full ⇔ half' in tips[1]) and 'LLDP を送らない機器' in tips[1], tips
+        # PoE of a switch (template 7.0-19): the power drawn of the power available, near the limit in warning color
+        node = await pg.evaluate(f"Object.values({T}.world().nodes).find(n => n.label === 'access-sw02').id")
+        bb = await (await pg.query_selector(f'.pmx-node[data-id="{node}"] .pmx-box')).bounding_box()
+        await pg.mouse.move(bb['x'] + bb['width'] / 2, bb['y'] + bb['height'] / 2)
+        await pg.wait_for_timeout(200)
+        assert '703 / 740 W (95%)' in await pg.inner_text('.pm-tooltip'), await pg.inner_text('.pm-tooltip')
+        assert await pg.locator('.pm-tooltip .pm-c-warn:has-text("703 / 740 W")').count() == 1
         await pg.mouse.move(5, 5)
 
         # --- links: two saved layouts, core-sw01 opens "2F" (drill-down), an area opens a URL
@@ -435,9 +659,11 @@ async def main():
         await pg.mouse.click(ib['x'] + 3, ib['y'] - 30 if ib['y'] > 300 else ib['y'] + 3)
         # sanitized like the server does it: SVG / other images and invalid URLs dropped
         san = await pg.evaluate("""(()=>{const L=LinkLensMap.normalizeLayout({background: {src: 'data:image/svg+xml;base64,AAAA', x: 0, y: 0, w: 9, h: 9},
-            nodes: {a: {url: 'javascript:x', goto: 'B'}}, areas: [{x: 0, y: 0, w: 50, h: 50, url: '//evil.example', goto: ''}]});
-            return [L.background || null, L.nodes.a, L.areas[0].url || null, L.areas[0].goto || null];})()""")
-        assert san == [None, {'goto': 'B'}, None, None], san
+            nodes: {a: {url: 'javascript:x', goto: 'B'}}, areas: [{x: 0, y: 0, w: 50, h: 50, url: '//evil.example', goto: ''},
+            {x: 0, y: 0, w: 50, h: 50, url: '/\\\\evil.example'}, {x: 0, y: 0, w: 50, h: 50, url: '\\\\\\\\evil.example'}]});
+            return [L.background || null, L.nodes.a, L.areas[0].url || null, L.areas[0].goto || null, L.areas[1].url || null,
+                    L.areas[2].url || null];})()""")
+        assert san == [None, {'goto': 'B'}, None, None, None, None], san
 
         # --- save, view mode: the link badge opens "2F", "back" returns; the area title opens its URL
         await pg.click('[data-a=save]')
@@ -485,7 +711,7 @@ async def main():
         await pg.wait_for_timeout(600)
         conn = "[...document.querySelectorAll('details.pm-conn')].map(d => d.open)"
         summaries = pg.locator('details.pm-conn > summary')
-        all_btn, refresh = pg.locator('.pm-face-ctl .pm-btn-icon'), pg.locator('.pm-toolbar > button.pm-btn').first
+        all_btn, refresh = pg.locator('.pm-face-bar .pm-conn-all'), pg.locator('.pm-toolbar > button.pm-btn:not(.pm-tool)').first
 
         async def click_wait(loc):
             await loc.click()
@@ -502,7 +728,10 @@ async def main():
         await pg.reload()
         await pg.wait_for_timeout(600)
         assert await pg.evaluate(conn) == opened
+        assert await all_btn.inner_text() == 'すべて閉じる'
+        assert await all_btn.get_attribute('title') == '接続一覧をすべて閉じる'
         await click_wait(all_btn)   # one is open: closes all
+        assert await all_btn.inner_text() == 'すべて開く'
         await click_wait(refresh)
         assert not any(await pg.evaluate(conn)) and await pg.evaluate("localStorage.getItem('linklens.conn.hosts')") is None
         await click_wait(all_btn)   # opens all, then one closed on its own

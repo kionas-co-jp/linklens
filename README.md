@@ -9,26 +9,27 @@ Zabbix collects over SNMP. It works with Zabbix 7.0 and later: just import a tem
 
 > This is the **free edition**. Zabbix map generation, the dashboard widget, the audit trail of cabling changes and more are features of the paid **LinkLens Pro** (see [LinkLens Pro](#linklens-pro)).
 
-| Front panel | Map editor |
+| Front panel | Map |
 |---|---|
-| ![Front panel](docs/screenshot_face_en_free.png) | ![Map editor](docs/screenshot_map_en_free.png) |
+| ![Front panel](docs/screenshot_face_en_free.png) | ![Map](docs/screenshot_map_en_free.png) |
 
 ## Features
 
 - **Front panel**: shows each port colored by its state and utilization; click a port to see its neighbor, VLANs,
   traffic and errors. Link aggregation, duplex, spanning tree state, PoE, the type of the transceiver and its receive /
-  transmit levels are shown per port too, and the model of the device next to its name (serial number and software
-  version on hover). How the ports are arranged (one row or two, a chassis per stack member or slot, hidden ports) can
+  transmit levels are shown per port too, and the model and the PoE power (drawn / rated) of the device next to its name
+  (serial number and software version on hover). How the ports are arranged (one row or two, a chassis per stack member or slot, hidden ports) can
   be changed per model or per host.
 - **Map**: draws the network automatically from LLDP / CDP and shows Zabbix problems and utilization on it. Add devices
-  and lines, arrange them freely and share the result as named layouts.
+  and lines, arrange them freely and share the result as named layouts. Lines whose two ends differ in speed or duplex
+  are marked "⚠".
   - **VLAN view**: choose a VLAN to see only the devices and lines that carry it. Lines whose two ends disagree on that
     VLAN (a VLAN missing from the allowed list of a trunk, a native VLAN mismatch, ...) are drawn as dashed orange lines.
   - **L3 view**: draws the subnets and how they connect, from the IP addresses of the routers and L3 switches, with
     lines between OSPF / BGP neighbors.
 - **Port list**: search all ports in one table (the CSV export is a LinkLens Pro feature).
-- **Find**: finds the switch port a device is connected to, from its MAC address, IP address or host name. Give two IP
-  addresses to see the routers the traffic passes through, following the routing tables.
+- **Search box**: finds the switch port a device is connected to, from any tab, from its MAC address, IP address or
+  host name, with the vendor of each MAC address.
 - **Network devices not in Zabbix**: lists the LLDP / CDP neighbors that work as a switch or router but are not hosts
   in Zabbix, and adds them as disabled hosts with the template of the switch that found them.
 - **Cabling change detection**: when the neighbor on a port changes, the trigger "LLDP neighbor changed" raises a
@@ -126,6 +127,7 @@ the dashboard widget in **Administration > General > Modules**.
 - Zabbix map generation (UI and cron) and the dashboard widget
 - Cabling change history, with who acknowledged each change and with which message (for audits)
 - Unused port inventory
+- Detection of new devices (MAC addresses that no switch had listed before), with who acknowledged them
 - CSV export of the port list (on the page, and from the CLI or cron)
 - Port list differences before and after work, and tamper-evident work records
 - Port lists and change histories of several Zabbix servers in one CSV

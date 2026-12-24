@@ -30,8 +30,8 @@ Open http://localhost:8080/ in your browser, log in as `Admin` with the password
 - **Problems**: after the first data collection, 6 cables are unplugged automatically (PCs, IP phones, the redundant uplink of access-sw02).
   The problems "Link down" and "LLDP neighbor changed" appear in **Monitoring > Problems**. Ports with high utilization (core-sw01 Te1/1/1 and
   others) raise the problem "High bandwidth usage" after 15 minutes.
-- **Find**: on the "Find" tab, look up the port a device is connected to by MAC address (`00:aa:bb:00:02:03`, for example) or
-  IP address. Enter `192.168.50.10` and `192.168.60.20` under "Path between two addresses" to see the path that follows the routing tables.
+- **Search box**: type a MAC address (`00:aa:bb:00:02:03`, for example) or an IP address in the search box at the top and click
+  "Where is a device connected?" to see the switch port the device is connected to.
 - access-sw02 answers like Cisco IOS (VLANs in the Cisco MIBs, the MAC address table per VLAN).
 - Features marked "Pro" (Zabbix map generation, the CSV export of the port list, change history, unused ports, location history, ...) are part of **LinkLens Pro**.
 
@@ -53,7 +53,6 @@ Changes appear on the screens after about a minute.
 
 ```bash
 docker compose exec -T switches demo cli find 00:aa:bb:00:02:03           # the port a device is connected to
-docker compose exec -T switches demo cli path 192.168.50.10 192.168.60.20 # path between two addresses
 docker compose exec -T switches demo cli discover > discovered.csv        # network devices not in Zabbix (LLDP / CDP)
 ```
 

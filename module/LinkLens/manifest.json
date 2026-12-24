@@ -19,10 +19,6 @@
 			"class": "LinkLensFind",
 			"layout": "layout.json"
 		},
-		"linklens.path": {
-			"class": "LinkLensPath",
-			"layout": "layout.json"
-		},
 		"linklens.discover": {
 			"class": "LinkLensDiscover",
 			"layout": "layout.json"
@@ -59,9 +55,34 @@
 		"js": [
 			"linklens_i18n.js",
 			"linklens_panel.js",
+			"linklens_map_base.js",
+			"linklens_map_geom.js",
+			"linklens_map_layout.js",
+			"linklens_map_arrange.js",
+			"linklens_map_style.js",
+			"linklens_map_scene.js",
+			"linklens_map_shapes.js",
+			"linklens_map_tips.js",
+			"linklens_map_gestures.js",
+			"linklens_map_toolbar.js",
 			"linklens_map.js",
+			"linklens_map_edit_style.js",
+			"linklens_map_edit_storage.js",
+			"linklens_map_edit_dialogs.js",
+			"linklens_map_edit_png.js",
+			"linklens_map_edit_panel.js",
+			"linklens_map_edit_pointer.js",
+			"linklens_map_edit_layouts.js",
+			"linklens_map_edit_toolbar.js",
 			"linklens_map_edit.js",
+			"linklens_panel_def.js",
 			"linklens_panel_edit.js",
+			"linklens_util.js",
+			"linklens_table.js",
+			"linklens_face.js",
+			"linklens_list.js",
+			"linklens_find.js",
+			"linklens_tips.js",
 			"linklens.js"
 		]
 	},

@@ -11,12 +11,15 @@
  *
  *   rows, order  the rows of a group: 2 rows with the ports alternating (1 above 2, 3 above 4: 'alt', as without a
  *                definition) or with the first half above the second ('half'), or 1 row
- *   blocks       the groups in their order: {match, from, to, label, rows, order, split, break}
+ *   blocks       the groups in their order: {match, from, to, label, rows, order, split, below, break}
  *                  match     the name prefix of its ports (the name without the number at its end)
  *                  from, to  only the ports with a number in this range (the part of a prefix: "25 to 28")
  *                  label     shown instead of the prefix
  *                  rows, order  for this group, when not those of the definition
  *                  split     a gap after every so many ports
+ *                  below     the group is drawn below the group before it on its chassis, which is then its top row
+ *                            and this group its bottom row (each in one row): two groups that are the two rows of the
+ *                            ports, as LAN1 above LAN2 on a Yamaha RTX3510. Not below a group that is below another
  *                  break     the group starts a new chassis (the first group of a panel starts one anyway)
  *   units        true: the blocks describe one unit (a stack member, a slot) and are repeated for each, "{m}" in
  *                "match" being its number, the first number of the port names ("Gi{m}/0/": "Gi1/0/", "Gi2/0/").
@@ -62,10 +65,12 @@
 
 	/*
 	 * ports: the ports drawn ({name, ...}), in name order. def: a definition or null.
-	 * Returns {chassis: [{unit, blocks: [{key, label, rows, order, split, src, ports}]}], hidden: [port, ...]}:
+	 * Returns {chassis: [{unit, blocks: [{key, label, rows, order, split, below, src, ports}]}], hidden: [port, ...]}:
 	 *   unit   of a chassis: its unit when its ports are all of one (definition with units), else null
 	 *   key    of a block: the name prefix of its ports
 	 *   label  the one of its definition ('' without)
+	 *   below  drawn below the block before it (which is a block of the same chassis, not below another one); both
+	 *          have one row then
 	 *   src    the index of its block in the definition (-1: a group no block describes)
 	 * Chassis and blocks without ports are left out.
 	 */
@@ -86,7 +91,18 @@
 		// [block, its index in the definition]
 		const blocks = (Array.isArray(def.blocks) ? def.blocks : []).map((b, src) => [b, src])
 			.filter(([b]) => !!b && typeof b === 'object' && typeof b.match === 'string');
-		return {chassis: units ? chassisByUnit(ctx, blocks) : chassisInOrder(ctx, blocks), hidden};
+		return {chassis: stacked(units ? chassisByUnit(ctx, blocks) : chassisInOrder(ctx, blocks)), hidden};
+	}
+
+	// The chassis with "below" of their blocks as it is drawn: only where the block before is on the same chassis and
+	// not below another one; the two blocks in one row each
+	function stacked(chassis) {
+		chassis.forEach((c) => c.blocks.forEach((b, k) => {
+			const above = c.blocks[k - 1];
+			b.below = b.below === true && !!above && !above.below;
+			if (b.below) above.rows = b.rows = 1;
+		}));
+		return chassis;
 	}
 
 	// without a definition: one chassis, the ports in runs of the same prefix
@@ -95,7 +111,7 @@
 		ports.forEach((p) => {
 			const prefix = nameParts(p.name)[0], last = blocks[blocks.length - 1];
 			if (last && last.key === prefix) last.ports.push(p);
-			else blocks.push({key: prefix, label: '', rows: 2, order: 'alt', split: 0, src: -1, ports: [p]});
+			else blocks.push({key: prefix, label: '', rows: 2, order: 'alt', split: 0, below: false, src: -1, ports: [p]});
 		});
 		return blocks.length ? [{unit: null, blocks}] : [];
 	}
@@ -186,7 +202,8 @@
 	// a group as it is drawn: the ports a block took, with what the block says of them
 	function group(ctx, b, src, prefix, ports) {
 		return {key: prefix, label: typeof b.label === 'string' ? b.label : '', rows: rowsOr(b.rows, ctx.rows),
-			order: orderOr(b.order, ctx.order), split: Number.isInteger(b.split) && b.split > 0 ? b.split : 0, src, ports};
+			order: orderOr(b.order, ctx.order), split: Number.isInteger(b.split) && b.split > 0 ? b.split : 0,
+			below: b.below === true, src, ports};
 	}
 
 	// the ports no block took, of the prefixes wanted, as groups without a block
@@ -194,7 +211,8 @@
 		const out = [];
 		ctx.left.forEach((left, prefix) => {
 			if (!left.length || !wanted(prefix)) return;
-			out.push({key: prefix, label: '', rows: ctx.rows, order: ctx.order, split: 0, src: -1, ports: left.map(([p]) => p)});
+			out.push({key: prefix, label: '', rows: ctx.rows, order: ctx.order, split: 0, below: false, src: -1,
+				ports: left.map(([p]) => p)});
 			ctx.left.set(prefix, []);
 		});
 		return out;

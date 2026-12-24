@@ -54,7 +54,8 @@ body:
         Run `cli/linklens_snmpdump.sh` of LinkLens ([GitHub](https://github.com/kionas-co-jp/linklens/blob/main/cli/linklens_snmpdump.sh)) on the Zabbix server (or on the proxy, if the device is
         monitored through one) and attach the `linklens-walk.txt` it writes here. It reads, in one run, every value LinkLens reads
         and the private MIB of the maker of the device. If the neighbor device is also monitored by Zabbix, run it for that device
-        too and attach that file as well (optional).
+        too and attach that file as well (optional). The file can hold passwords, SNMP communities and keys (the private MIB of
+        the maker is in it): read it before you attach it and remove the lines that hold them.
 
         ```bash
         sh cli/linklens_snmpdump.sh -v2c -c public 192.0.2.10

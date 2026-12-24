@@ -31,6 +31,8 @@ final class Discovery {
 	public const LIST_MAX = 500;
 	/** Hosts registered by one request at most. */
 	public const REGISTER_MAX = 100;
+	/** Characters of a technical host name at most (what Zabbix takes). */
+	private const HOST_NAME_MAX = 128;
 	/** A neighbor is a candidate when it announces a bridge or a router, but not a phone or a station: an IP phone
 	 * with a PC port announces a bridge too. Access points and hypervisors (virtual switch) stay candidates. */
 	private const CAPS = ['bridge', 'router'];
@@ -50,12 +52,30 @@ final class Discovery {
 		$this->stats = $stats;
 	}
 
-	/** A neighbor is a candidate: not a Zabbix host, a switch or router, with an IPv4 management address. */
+	/**
+	 * A neighbor is a candidate: not a Zabbix host (nor the switch itself, hearing its own frames), a switch or router,
+	 * with an IPv4 management address.
+	 */
 	public static function isCandidate(array $nbr): bool {
 		return ($nbr['hostid'] ?? null) === null
-			&& filter_var($nbr['mgmt_ip'] ?? '', FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
+			&& empty($nbr['self'])
+			&& self::hostAddress((string) ($nbr['mgmt_ip'] ?? ''))
 			&& array_intersect(self::CAPS, is_array($nbr['caps'] ?? null) ? $nbr['caps'] : [])
 			&& !array_intersect(self::ENDPOINT_CAPS, $nbr['caps']);
+	}
+
+	/**
+	 * An IPv4 address a device can be monitored at: not 0.0.0.0/8, loopback, link-local, multicast, reserved or
+	 * broadcast (any device can announce any address in LLDP / CDP; a host made with such an address would make the
+	 * Zabbix server poll itself or a cloud metadata address). As host_address() of the CLI.
+	 */
+	public static function hostAddress(string $ip): bool {
+		if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+			return false;
+		}
+		[$a, $b] = array_map('intval', explode('.', $ip));
+
+		return $a !== 0 && $a !== 127 && $a < 224 && !($a === 169 && $b === 254);
 	}
 
 	/** A candidate that is listed after the switches and routers: an access point (capability WLAN), or a host that
@@ -74,28 +94,18 @@ final class Discovery {
 	public function candidates(): array {
 		$found = [];
 		$later = [];
-		foreach (LinkLensRepository::batches($this->scope, $this->stats, false) as $batch) {
-			$entries = $this->repo->entries($batch, 'none');
-			$this->repo->resolveNeighbors($entries, LinkLensRepository::chassisIndex($this->stats), $this->scope);
-			foreach ($entries as $hostid => $entry) {
-				foreach ($entry['ports'] as $port) {
-					foreach ($port['nbrs'] as $nbr) {
-						if (!self::isCandidate($nbr)) {
-							continue;
-						}
-						$later[$nbr['mgmt_ip']] ??= self::listedLater($nbr);
-						$row = &$found[$nbr['mgmt_ip']];
-						$row ??= ['ip' => $nbr['mgmt_ip'], 'name' => (string) ($nbr['sysname'] ?? ''),
-							'chassis_id' => (string) ($nbr['chassis_id'] ?? ''), 'caps' => array_values($nbr['caps']),
-							'descr' => (string) ($nbr['sys_desc'] ?? ''), 'proto' => (string) ($nbr['proto'] ?? 'lldp'),
-							'from_hostid' => (string) $hostid, 'from' => (string) $entry['name'],
-							'from_port' => (string) $port['name'], 'seen' => 0
-						];
-						$row['seen']++;
-						unset($row);
-					}
-				}
+		foreach ($this->neighbors() as [$hostid, $entry, $port, $nbr]) {
+			if (!self::isCandidate($nbr)) {
+				continue;
 			}
+			$later[$nbr['mgmt_ip']] ??= self::listedLater($nbr);
+			$found[$nbr['mgmt_ip']] ??= ['ip' => $nbr['mgmt_ip'], 'name' => (string) ($nbr['sysname'] ?? ''),
+				'chassis_id' => (string) ($nbr['chassis_id'] ?? ''), 'caps' => array_values($nbr['caps']),
+				'descr' => (string) ($nbr['sys_desc'] ?? ''), 'proto' => (string) ($nbr['proto'] ?? 'lldp'),
+				'from_hostid' => (string) $hostid, 'from' => (string) $entry['name'],
+				'from_port' => (string) $port['name'], 'seen' => 0
+			];
+			$found[$nbr['mgmt_ip']]['seen']++;
 		}
 		uksort($found, static fn(string $a, string $b): int => [$later[$a], (int) sprintf('%u', ip2long($a))]
 			<=> [$later[$b], (int) sprintf('%u', ip2long($b))]
@@ -106,11 +116,29 @@ final class Discovery {
 		];
 	}
 
+	/**
+	 * The LLDP / CDP neighbors the hosts of the scope see, with the Zabbix host each one is (resolveNeighbors()), one
+	 * after another: [hostid, host entry, port, neighbor].
+	 */
+	private function neighbors(): iterable {
+		foreach (LinkLensRepository::batches($this->scope, $this->stats, false) as $batch) {
+			$entries = $this->repo->entries($batch, 'none');
+			$this->repo->resolveNeighbors($entries, LinkLensRepository::chassisIndex($this->stats), $this->scope);
+			foreach ($entries as $hostid => $entry) {
+				foreach ($entry['ports'] as $port) {
+					foreach ($port['nbrs'] as $nbr) {
+						yield [$hostid, $entry, $port, $nbr];
+					}
+				}
+			}
+		}
+	}
+
 	/** A technical host name from a system name (the characters Zabbix allows), else from the address. */
 	public static function hostName(string $sysname, string $ip): string {
 		$name = trim(preg_replace('/[^0-9A-Za-z._\- ]+/', '-', $sysname), '-. ');
-		// cut, then trimmed again: a name cut at 128 characters must not end with a blank, a dot or a hyphen either
-		$name = rtrim(substr($name, 0, 128), '-. ');
+		// cut, then trimmed again: a cut name must not end with a blank, a dot or a hyphen either
+		$name = rtrim(substr($name, 0, self::HOST_NAME_MAX), '-. ');
 
 		return $name !== '' ? $name : 'device-'.$ip;
 	}
@@ -167,17 +195,28 @@ final class Discovery {
 	}
 
 	/**
+	 * The addresses of a request that one call registers: [the first REGISTER_MAX different address strings, the
+	 * number of the others]. What is no string is no address.
+	 */
+	public static function requested(array $ips): array {
+		$ips = array_values(array_unique(array_filter($ips, 'is_string')));
+
+		return [array_slice($ips, 0, self::REGISTER_MAX), max(0, count($ips) - self::REGISTER_MAX)];
+	}
+
+	/**
 	 * Registers candidates as disabled hosts (hostOf(); by address: only current candidates are accepted, whatever the
 	 * request says).
 	 *
 	 * @param array $ips  management addresses
 	 *
-	 * @return array ['created' => [['hostid', 'name', 'ip', 'from'], ...], 'errors' => [message, ...]]
+	 * @return array ['created' => [['hostid', 'name', 'ip', 'from'], ...], 'errors' => [message, ...], 'left_out' =>
+	 *               addresses of the request not looked at (those after the first REGISTER_MAX: requested())]
 	 */
 	public function register(array $ips): array {
-		$out = ['created' => [], 'errors' => []];
+		[$ips, $left_out] = self::requested($ips);
+		$out = ['created' => [], 'errors' => [], 'left_out' => $left_out];
 		$rows = array_column($this->candidates()['rows'], null, 'ip');
-		$ips = array_slice(array_values(array_unique(array_filter($ips, 'is_string'))), 0, self::REGISTER_MAX);
 		$wanted = array_values(array_intersect_key($rows, array_flip($ips)));
 		if (!$wanted) {
 			return $out;

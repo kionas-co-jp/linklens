@@ -54,6 +54,7 @@ body:
         Zabbixサーバー(プロキシ経由の場合はプロキシ)で、LinkLensの `cli/linklens_snmpdump.sh`([GitHub](https://github.com/kionas-co-jp/linklens/blob/main/cli/linklens_snmpdump.sh))を実行し、
         作成された `linklens-walk.txt` をこの欄に添付してください。LinkLensが読み取るすべての値と、機器のメーカー独自のMIBを1回で取得します。
         隣接機器もZabbixで監視している場合は、その機器に対しても実行し、作成したファイルも添付してください(任意)。
+        このファイルには、パスワード、SNMPコミュニティ、鍵が含まれることがあります(メーカー独自のMIBを含むため)。添付する前に内容を確認し、該当する行を削除してください。
 
         ```bash
         sh cli/linklens_snmpdump.sh -v2c -c public 192.0.2.10

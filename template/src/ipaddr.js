@@ -16,7 +16,7 @@ var OID = { ifIndex: '1.3.6.1.2.1.4.20.1.2.', mask: '1.3.6.1.2.1.4.20.1.3.' };
 var vals = {};
 var lines = String(value).split(/\r?\n/);
 for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:[A-Za-z0-9\-]+:\s?)?(.*)$/);
+    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:[A-Za-z0-9\-]+:\s?)?([^\n]*)$/);
     if (m) { vals[m[1]] = m[2]; }
 }
 

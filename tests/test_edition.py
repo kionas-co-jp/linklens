@@ -7,10 +7,14 @@ layouts is in both editions. The map viewer also works without the editor (linkl
 linklens_map_edit.js). The Pro edition: test_edition_pro.py (not in the free source tree)."""
 import asyncio
 import os
+import re
 from playwright.async_api import async_playwright
 H = os.path.dirname(os.path.abspath(__file__))
 PAGE = 'file://' + os.path.join(H, 'demo/index.html')
 NOTICE_JA = 'この機能はLinkLens Proで利用できます。'
+# a click as a person makes it: the button is down for a moment (ms). What the page does between the press and the
+# release (the focus moves, something is drawn again) must not take the click
+PRESS_MS = 90
 
 
 async def open_page(b, query, tab=None, page=PAGE):
@@ -48,6 +52,10 @@ async def main():
         await panel_editor(b, '&edition=free')
         await free_notice(b)
         await viewer_only(b)
+        await discover_register(b)
+        await page_state(b)
+        await late_answers(b)
+        await sort_by_keyboard(b)
         print('EDITION TESTS PASSED')
         await b.close()
 
@@ -56,17 +64,34 @@ async def free_edition(b):
     """Free edition: the map (viewer, editor) works; Zabbix map generation, JSON export / import, the CSV comparison,
     the change history and the unused ports are Pro."""
     ctx, pg, errs = await open_page(b, '?zbxlang=ja_JP&edition=free')
-    # the Pro badge on the tabs: only on "Change history"
-    badged = "[...document.querySelectorAll('.pm-tabs button')].filter(b=>b.querySelector('.pm-pro-badge')).map(b=>b.dataset.tab)"
-    assert await pg.evaluate(badged) == ['history', 'unused'], await pg.evaluate(badged)
+    # the tabs: no badge (the tab Changes & inventory has views of both editions); the search in the toolbar
+    tabs = "[...document.querySelectorAll('.pm-tabs button')].map(b => [b.dataset.tab, b.textContent])"
+    assert await pg.evaluate(tabs) == [['face', '機器外観図'], ['list', 'ポート管理表'], ['topology', 'マップ'],
+                                       ['report', '変更と棚卸し']], await pg.evaluate(tabs)
+    # one search box, in the bar below the tabs, for every tab (none in the tabs, none in the map's bar); no host
+    # filter on the demo page (the bar has the search box only), no button to open one
+    assert await pg.locator('input[type=search]').count() == 1
+    assert await pg.locator('.pm-toolbar + .pm-scope > .pm-search-bar .pm-query').count() == 1
+    assert await pg.locator('.pm-scope form[name=linklens_filter], .pm-tool').count() == 0
     # "Generate Zabbix maps": not in the toolbar (in the "..." menu of the map)
-    assert await pg.locator('.pm-toolbar .pm-btn-primary').count() == 0
+    assert await pg.locator('.pm-toolbar > .pm-btn-primary').count() == 0
     # front panel works as usual
     assert await pg.locator('.pm-port').count() > 0
+    # PoE power of the switches (template 7.0-19): the badge in the card header, a warning from 90 % used
+    poe = await pg.evaluate("[...document.querySelectorAll('.pm-badge')].filter(b => b.textContent.startsWith('PoE'))"
+                            ".map(b => [b.textContent, b.classList.contains('pm-badge-warn')])")
+    assert sorted(poe) == [['PoE 52 / 370 W (14.1%)', False], ['PoE 703 / 740 W (95%)', True]], poe
+    # two power sources: the share of their sum next to it, the state of one only when it is off or faulty
+    two = await pg.evaluate("((H) => [H.poeText({used: 703, power: 1110, pct: 95}), H.poeSourceText("
+                            "{group: 1, used: 0, power: 370, pct: 0, status: 'unknown'}), H.poeSourceText("
+                            "{group: 2, used: 0, power: 370, pct: 0, status: 'faulty'})])(LinkLens.helpers)")
+    assert two == ['PoE 703 / 1110 W (63.3%)', 'PSE 1: 0 / 370 W (0%)', 'PSE 2: 0 / 370 W (0%) faulty'], two
     # map tab: the map and the editor
     await pg.click('.pm-tabs button[data-tab=topology]')
     await pg.wait_for_timeout(400)
     assert await pg.locator('.pm-pro').count() == 0
+    # the lines whose two ends differ (speed, duplex) in the summary
+    assert await pg.locator('.pm-summary .pm-c-warn').inner_text() == '不一致のリンク 1 本'
     assert await pg.locator('.pmx-stage').count() == 1
     assert await pg.locator('.pmx-node').count() > 10
     for a in ('edit', 'save', 'savemenu', 'more'):
@@ -117,16 +142,19 @@ async def free_edition(b):
     assert await pg.locator('.pmx-menu').count() == 0
     assert await more.get_attribute('aria-expanded') == 'false'
     # refresh on the map tab keeps the map
-    await pg.click('.pm-toolbar > button.pm-btn')
+    await pg.click('.pm-toolbar > button.pm-btn:not(.pm-tool)')
     await pg.wait_for_timeout(300)   # "Refresh"
     assert await pg.locator('.pmx-stage').count() == 1
     await free_pro_tabs(pg)
     await free_find(pg)
+    await one_search_box(pg)
     await pg.click('.pm-tabs button[data-tab=topology]')
     await pg.wait_for_timeout(300)
     await free_port_list(pg)
     await face_group_labels(pg)
     await face_hub_ports(pg)
+    await panel_hub_below(pg)
+    await hidden_needs_name(pg)
     assert not errs, errs
     await ctx.close()
 
@@ -228,61 +256,250 @@ async def face_hub_ports(pg):
     assert '(LAN1)' in first[11] or first[11] == '-', first   # the traffic of the hub
 
 
+async def hidden_needs_name(pg):
+    """Front panel layout editor: a port without a name (no ifName, no ifDescr) cannot be hidden, since the server
+    refuses a layout with an empty hidden name: hiding it leaves the list as it is, and shown again it stays out."""
+    got = await pg.evaluate("""() => {
+        const D = window.LinkLensPanelDef, def = {units: false, hidden: ['Gi1']};
+        D.setHidden(def, '', true);
+        const units = {units: true, hidden: []};
+        D.setHidden(units, '', true);
+        D.setHidden(def, null, true);
+        D.setHidden(def, 'Gi2', true);
+        return [def.hidden, units.hidden];
+    }""")
+    assert got == [['Gi1', 'Gi2'], []], got
+
+
+async def panel_hub_below(pg):
+    """Front panel layout editor, a Yamaha RTX3510 (LAN1 and LAN2: switching hubs of 4 ports): without a layout its
+    groups are side by side, as on any device. LAN2 selected, "Place this group below the group before" puts it below
+    LAN1, each in one row (LAN1.1 .. 4 above LAN2.1 .. 4, port under port, one label "LAN1 / LAN2"), and the rows of
+    the group are not offered then; unchecked, LAN2 is beside LAN1 again. LAN1, the first group, has no such checkbox."""
+    await pg.evaluate("""(() => {
+        const h = JSON.parse(JSON.stringify(LinkLens._test.S.model.hosts.find((x) => x.ports.some((p) => p.show))));
+        const port = h.ports.find((p) => p.show);
+        const lan = (n, extra) => Object.assign({}, port, {name: 'LAN' + n, ifindex: n, oper: 1, admin: 1, nbrs: []}, extra);
+        Object.assign(h, {name: 'rtx01', hostid: '99999', editable: true, panel: null});
+        h.ports = [lan(1, {hub: ['up', 'down', 'down', 'down']}), lan(2, {hub: ['down', 'up', 'down', 'up']}), lan(3, {}), lan(4, {})];
+        const card = LinkLens.face.card(h, 900);
+        card.id = 'rtx-card';
+        document.body.appendChild(card);
+    })()""")
+    await pg.click('#rtx-card .pm-panel-edit button')
+    await pg.wait_for_timeout(150)
+    preview = '.pm-pe-preview'
+    below = '.pm-pe-opts input[data-k=below]'
+    lan_at = "(sel) => [...document.querySelectorAll(sel + ' .pm-port')].slice(0, 8).map((g) => { const r = g.querySelector('.pm-port-body'); return [+r.getAttribute('x'), +r.getAttribute('y')]; })"
+    labels = "[...document.querySelectorAll('.pm-pe-preview .pm-grp-label')].map((t) => t.textContent)"
+    side_by_side = await pg.evaluate(lan_at, preview)
+    xs, ys = [x for x, _ in side_by_side], [y for _, y in side_by_side]
+    assert min(xs[4:]) > max(xs[:4]) and len(set(ys)) == 2, side_by_side   # two rows each, LAN2 right of LAN1
+    assert await pg.evaluate(labels) == ['LAN1', 'LAN2', 'LAN']
+    r = await pg.locator(f'{preview} .pm-grp[data-src="1"] .pm-grp-box').bounding_box()
+    await pg.mouse.click(r['x'] + 3, r['y'] + r['height'] - 3)
+    await pg.wait_for_timeout(100)
+    assert await pg.inner_text('.pm-pe-group-name') == 'LAN2.1 – 4'
+    assert not await pg.is_checked(below)
+    assert (await pg.inner_text('.pm-pe-below')).strip() == 'このグループを前のグループの下段に置く'
+    await pg.click(below)
+    await pg.wait_for_timeout(100)
+    stacked = await pg.evaluate(lan_at, preview)
+    xs, ys = [x for x, _ in stacked], [y for _, y in stacked]
+    assert xs[:4] == sorted(set(xs[:4])) and xs[4:] == xs[:4], stacked
+    assert len(set(ys[:4])) == 1 and len(set(ys[4:])) == 1 and ys[4] > ys[0], stacked
+    assert await pg.evaluate(labels) == ['LAN1 / LAN2', 'LAN']
+    assert await pg.is_checked(below)
+    assert await pg.evaluate("[...document.querySelectorAll('.pm-pe-choice[data-k=arrangement]')].map((b) => [b.disabled, b.getAttribute('aria-pressed')])") == [
+        [True, 'false'], [True, 'false'], [True, 'true']]
+    # LAN2 and LAN1 each have their own box: LAN2 is still the group selected, the box of LAN1 above it
+    boxes = await pg.evaluate("[...document.querySelectorAll('.pm-pe-preview .pm-grp-box')].slice(0, 2).map((r) => [+r.getAttribute('y'), +r.getAttribute('height')])")
+    assert boxes[0][0] + boxes[0][1] <= boxes[1][0], boxes
+    await pg.click(below)
+    await pg.wait_for_timeout(100)
+    assert await pg.evaluate(lan_at, preview) == side_by_side
+    assert await pg.locator('.pm-pe-choice[data-k=arrangement]:disabled').count() == 0
+    # LAN1: the first group, below none
+    r = await pg.locator(f'{preview} .pm-grp[data-src="0"] .pm-grp-box').bounding_box()
+    await pg.mouse.click(r['x'] + 3, r['y'] + 3)
+    await pg.wait_for_timeout(100)
+    assert await pg.inner_text('.pm-pe-group-name') == 'LAN1.1 – 4'
+    assert await pg.locator(below).count() == 0
+    pg.once('dialog', lambda d: asyncio.ensure_future(d.accept()))
+    await pg.click('.pm-pe-foot [data-act=cancel]')
+    await pg.wait_for_timeout(100)
+    assert await pg.locator('.pm-pe').count() == 0
+    await pg.evaluate("document.getElementById('rtx-card').remove()")
+
+
 async def free_pro_tabs(pg):
-    """Free edition: the tabs of the change history and the unused ports show the Pro notice, nothing is requested."""
-    await pg.click('.pm-tabs button[data-tab=history]')
-    await pg.wait_for_timeout(250)
-    assert await pg.locator('.pm-body > .pm-pro').count() == 1
-    assert NOTICE_JA in await pg.inner_text('.pm-pro')
-    assert '配線変更の履歴' in await pg.inner_text('.pm-pro')
-    assert await pg.locator('.pm-hist, .pm-hist-ctl').count() == 0
+    """Free edition: the tab Changes & inventory opens at the network devices not in Zabbix (both editions); its changes (cabling
+    changes and new devices) and unused ports are marked Pro and show the Pro notice, nothing is requested; no
+    numbers."""
+    await pg.click('.pm-tabs button[data-tab=report]')
+    await pg.wait_for_timeout(300)
+    views = ("[...document.querySelectorAll('.pm-views button')].map(b => [b.dataset.view, "
+             "b.querySelector('.pm-view-name').textContent, b.classList.contains('active')])")
+    assert await pg.evaluate(views) == [['changes', '変更履歴 Pro', False],
+                                        ['unused', '未使用ポート Pro', False],
+                                        ['discover', 'Zabbix未登録のネットワーク機器', True]], await pg.evaluate(views)
+    # what a view lists: its tooltip, and the line at the right of the row for the view shown
+    assert await pg.get_attribute('.pm-views button[data-view=changes]', 'title') == '配線の変更と新規機器を新しい順に'
+    assert await pg.inner_text('.pm-views-bar .pm-view-desc') == 'LLDP / CDP で見つかったスイッチ・ルーター'
+    assert await pg.locator('.pm-report-view .pm-find-discover').count() == 1
     assert await pg.evaluate('LinkLens._test.pro()') is None, 'the Pro part of the page is off'
-    await pg.click('.pm-tabs button[data-tab=unused]')
+    for view, text, cls in (('changes', '配線変更の履歴', '.pm-hist, .pm-hist-ctl'),
+                            ('changes', '新規機器の検知', '.pm-changes, .pm-changes-ctl'),
+                            ('unused', '未使用ポートの棚卸し', '.pm-unused, .pm-unused-ctl')):
+        await pg.click(f'.pm-views button[data-view={view}]')
+        await pg.wait_for_timeout(250)
+        assert await pg.locator('.pm-report-view > .pm-pro').count() == 1, view
+        assert NOTICE_JA in await pg.inner_text('.pm-pro') and text in await pg.inner_text('.pm-pro'), view
+        assert await pg.locator(cls).count() == 0, view
+    assert await pg.evaluate("localStorage.getItem('linklens.view.report')") == 'unused'
+    await pg.click('.pm-views button[data-view=discover]')
     await pg.wait_for_timeout(250)
-    assert await pg.locator('.pm-body > .pm-pro').count() == 1
-    assert '未使用ポートの棚卸し' in await pg.inner_text('.pm-pro')
-    assert await pg.locator('.pm-unused, .pm-unused-ctl').count() == 0
 
 
 async def find_device(pg, q):
-    """Find tab: searches where a device is connected; the text of the result."""
-    sec = pg.locator('.pm-find-endpoint')
-    await sec.locator('input').fill(q)
-    await sec.locator('button[type=submit]').click()
+    """The search box of the toolbar and the suggestion below it while it has a text: where a device is connected;
+    the text of the results (below the toolbar, the text asked as their title)."""
+    await pg.fill('.pm-query', q)
+    suggestion = pg.locator('.pm-search-suggest .pm-suggest-item')
+    assert q.strip() in await suggestion.inner_text()
+    await suggestion.locator('span').click(delay=PRESS_MS)
     await pg.wait_for_timeout(300)
-    return await sec.locator('.pm-find-out').inner_text()
+    assert await pg.locator('.pm-search-suggest').is_hidden(), 'no suggestion for the text just looked up'
+    assert q.strip() in await pg.inner_text('.pm-search-panel .pm-search-title')
+    return await pg.locator('.pm-find-endpoint .pm-find-out').inner_text()
 
 
-async def trace(pg, src, dst):
-    """Find tab: traces the path between two addresses; the text of the result."""
-    sec = pg.locator('.pm-find-path')
-    await sec.locator('input').nth(0).fill(src)
-    await sec.locator('input').nth(1).fill(dst)
-    await sec.locator('button[type=submit]').click()
-    await pg.wait_for_timeout(300)
-    return await sec.locator('.pm-find-out').inner_text()
+async def one_search_box(pg):
+    """The one search box of the toolbar: what it narrows on each tab (its placeholder), its text kept over the tabs,
+    the devices of the map that match highlighted with their number next to the box; "Open front panel" (the map)
+    empties it."""
+    async def tab(t):
+        await pg.click(f'.pm-tabs button[data-tab={t}]')
+        await pg.wait_for_timeout(600)
+        return await pg.get_attribute('.pm-query', 'placeholder')
+
+    if await pg.locator('.pm-search-panel').is_visible():
+        await pg.click('.pm-search-panel .pm-search-close')
+    assert await tab('face') == 'ホスト名 / IPで絞り込み'
+    cards = await pg.locator('.pm-card').count()
+    await pg.fill('.pm-query', 'core')
+    await pg.wait_for_timeout(700)
+    names = await pg.evaluate("[...document.querySelectorAll('.pm-card')].map(c => c.dataset.hostid)")
+    assert 0 < len(names) < cards, names
+    assert await tab('list') == '絞り込み(ホスト / ポート / 説明 / 対向機器 / IP)'
+    rows = await pg.evaluate("[...document.querySelectorAll('.pm-body tbody tr')].map(r => r.textContent.toLowerCase())")
+    assert rows and all('core' in r for r in rows), rows[:3]
+    assert await tab('topology') == '機器を検索(名前 / IP)'
+    await pg.wait_for_timeout(400)
+    assert await pg.locator('.pmx-node.pmx-found').count() == 2
+    assert await pg.inner_text('.pm-query-n') == '2'
+    assert await pg.locator('.pmx-bar input[type=search]').count() == 0, 'no search box of its own on the map'
+    # Enter on the map: the next device that matches is centered (no lookup); Shift+Enter the previous one
+    await pg.press('.pm-query', 'Enter')
+    assert await pg.inner_text('.pm-query-n') == '1 / 2' and await pg.locator('.pm-search-panel').is_hidden()
+    await pg.press('.pm-query', 'Enter')
+    assert await pg.inner_text('.pm-query-n') == '2 / 2'
+    await pg.press('.pm-query', 'Shift+Enter')
+    assert await pg.inner_text('.pm-query-n') == '1 / 2'
+    # Enter at once after typing: the search typed is not started over after it
+    await pg.fill('.pm-query', 'core-sw')
+    await pg.press('.pm-query', 'Enter')
+    await pg.wait_for_timeout(600)
+    assert await pg.inner_text('.pm-query-n') == '1 / 2'
+    await pg.fill('.pm-query', 'zz-none')
+    await pg.wait_for_timeout(600)
+    assert await pg.inner_text('.pm-query-n') == '0'
+    await pg.fill('.pm-query', 'core')
+    await pg.wait_for_timeout(600)
+    await pg.evaluate("LinkLensMap._test.st.ctx.helpers.jumpToHost('10101')")
+    await pg.wait_for_timeout(600)
+    assert await pg.input_value('.pm-query') == ''
+    assert await pg.locator('.pm-search-suggest').is_hidden(), 'the box emptied: nothing to look up'
+    assert await pg.locator('.pm-tabs button[data-tab=face].active').count() == 1
+    assert await pg.locator('.pm-query-n').inner_text() == ''
 
 
 async def free_find(pg):
-    """Free edition: the search for a device, the path between two addresses and the network devices not in Zabbix
-    work; the location history is Pro."""
-    await pg.click('.pm-tabs button[data-tab=find]')
-    await pg.wait_for_timeout(250)
-    assert await pg.locator('.pm-body > .pm-pro').count() == 0
+    """Free edition: the search for a device (toolbar) works, the location history is Pro; the network devices not in
+    Zabbix (tab Changes & inventory) work."""
+    assert await pg.locator('.pm-search-panel').is_hidden()
+    # nothing (or only spaces) typed: nothing to look up, no suggestion and Enter opens no panel
+    for text in ('', '   '):
+        await pg.fill('.pm-query', text)
+        assert await pg.locator('.pm-search-suggest').is_hidden(), repr(text)
+        await pg.press('.pm-query', 'Enter')
+        await pg.wait_for_timeout(300)
+        assert await pg.locator('.pm-search-panel').is_hidden(), repr(text)
     text = await find_device(pg, '00:aa:bb:00:01:02')
     assert 'access-sw01' in text and 'port1.0.2' in text, text
     hist = pg.locator('.pm-find-endpoint .pm-find-out button')
     assert await hist.count() == 1 and await hist.is_disabled()
     assert await hist.locator('.pm-pro-badge').count() == 1
     assert await hist.get_attribute('title') == NOTICE_JA
-    assert 'OSPF' in await trace(pg, '192.168.50.10', '192.168.60.20')
-    # network devices not in Zabbix: as in the Pro edition (the demo cannot register them)
+    # the results stay over the tabs; closed with ×, or Escape in the results or in the search box, the focus back in
+    # the search box; Enter in the box looks it up as its button
+    await pg.click('.pm-search-panel .pm-search-close')
+    assert await pg.locator('.pm-search-panel').is_hidden()
+    assert await pg.evaluate("document.activeElement.matches('.pm-query')")
+    await pg.press('.pm-query', 'Enter')
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('.pm-search-panel').is_visible()
+    assert 'port1.0.2' in await pg.inner_text('.pm-find-endpoint .pm-find-out')
+    await pg.focus('.pm-search-panel .pm-search-close')
+    await pg.keyboard.press('Escape')
+    assert await pg.locator('.pm-search-panel').is_hidden()
+    assert await pg.evaluate("document.activeElement.matches('.pm-query')")
+    await pg.press('.pm-query', 'Enter')
+    await pg.wait_for_timeout(300)
+    await pg.press('.pm-query', 'Escape')
+    assert await pg.locator('.pm-search-panel').is_hidden()
+    # a new text: the suggestion again; Escape hides it (the text stays), the arrow key goes to it and Enter looks up
+    await pg.fill('.pm-query', '00:aa:bb:00:02:03')
+    assert await pg.locator('.pm-search-suggest').is_visible()
+    await pg.press('.pm-query', 'Escape')
+    assert await pg.locator('.pm-search-suggest').is_hidden() and await pg.input_value('.pm-query') == '00:aa:bb:00:02:03'
+    await pg.fill('.pm-query', '00:aa:bb:00:01:02')
+    await pg.press('.pm-query', 'ArrowDown')
+    assert await pg.evaluate("document.activeElement.matches('.pm-suggest-item')")
+    await pg.keyboard.press('Enter')
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('.pm-search-panel').is_visible() and 'port1.0.2' in await pg.inner_text('.pm-find-endpoint .pm-find-out')
+    await pg.click('.pm-search-panel .pm-search-close')
+    assert await pg.input_value('.pm-query') == '00:aa:bb:00:01:02', 'Escape that closes the panel keeps the text'
+    # a text no device of the tab matches (a PC's address): the empty tab offers its lookup; gone once looked up
+    for tab, text in (('list', '10.9.9.1'), ('face', '10.9.9.2')):
+        await pg.click(f'.pm-tabs button[data-tab={tab}]')
+        await pg.fill('.pm-query', text)
+        await pg.wait_for_timeout(700)
+        offer = pg.locator('.pm-empty .pm-lookup-btn')
+        assert await offer.count() == 1 and text in await offer.inner_text(), tab
+        await offer.locator('span').click(delay=PRESS_MS)
+        await pg.wait_for_timeout(300)
+        assert await pg.locator('.pm-search-panel').is_visible(), tab
+        assert text in await pg.inner_text('.pm-search-panel .pm-search-title'), tab
+        assert await offer.count() == 0, tab
+        await pg.click('.pm-search-panel .pm-search-close')
+    await pg.fill('.pm-query', '')
+    await pg.wait_for_timeout(500)
+    # network devices not in Zabbix: as in the Pro edition (the demo cannot register them), asked when shown
+    await pg.click('.pm-tabs button[data-tab=report]')
+    await pg.wait_for_timeout(300)
     disc = pg.locator('.pm-find-discover')
     assert await disc.locator('.pm-pro-badge').count() == 0
-    await disc.locator('button').first.click()
-    await pg.wait_for_timeout(300)
     ips = await pg.evaluate("[...document.querySelectorAll('.pm-find-discover tbody tr')].map(r => r.cells[0].textContent.trim())")
     assert ips == ['203.0.113.2', '10.0.2.21', '10.0.2.22', '10.0.2.23'], ips   # the router first
+    # the switch that sees a device: its link opens the front panel of that switch
+    seen_from = disc.locator('tbody tr >> nth=1').locator('a[data-port]')
+    switch = await seen_from.inner_text()
+    await seen_from.click(delay=PRESS_MS)
+    await pg.wait_for_timeout(400)
+    assert await pg.locator('.pm-tabs button[data-tab=face].active').count() == 1, 'the link "Seen from" does nothing'
+    assert await pg.locator('.pm-card.pm-flash .pm-host').inner_text() == switch
 
 
 async def free_port_list(pg):
@@ -415,7 +632,7 @@ async def panel_editor(b, edition=''):
         return await pg.evaluate(GROUPS, '10101')
     menu = "[...document.querySelectorAll('.pm-pe-menu button')].map((b) => b.textContent)"
     labels = "(sel) => [...document.querySelectorAll(sel + ' .pm-grp-label')].map((t) => t.textContent)"
-    notes = "[...document.querySelectorAll('.pm-card')].map((c) => (c.querySelector('.pm-panel-edit .pm-dim') || {}).textContent || '')"
+    notes = "[...document.querySelectorAll('.pm-card')].map((c) => (c.querySelector('.pm-panel-edit button') || {dataset: {}}).dataset.src || '')"
 
     async def port_menu(nth, item=None):
         await pg.click(f'{preview} .pm-port >> nth={nth}')
@@ -426,11 +643,13 @@ async def panel_editor(b, edition=''):
             await pg.wait_for_timeout(80)
         return items
 
-    # the button of the editor on each card (no Pro feature: no badge); the automatic layout: nothing said about it
+    # the button of the editor on each card (no Pro feature: no badge): an icon, the layout the panel is drawn with in
+    # its tooltip; the automatic one: nothing said about it
     assert await pg.locator('.pm-card .pm-panel-edit button').count() == 5
     assert await pg.locator('.pm-panel-edit .pm-pro-badge').count() == 0
+    assert await pg.inner_text(core1 + ' .pm-panel-edit') == ''
     assert await pg.evaluate(notes) == [''] * 5
-    assert await pg.get_attribute(core1 + ' .pm-panel-edit button', 'aria-label') == '機器外観図のレイアウトを編集'
+    assert await pg.get_attribute(core1 + ' .pm-panel-edit button', 'title') == '機器外観図のレイアウトを編集'
     auto = {c: await pg.evaluate(PORTS_AT, c) for c in (core1, core2, edge, card('10104'))}
     assert len(auto[core1]) == 28 and rows(auto[core1]) == 2, auto[core1]
 
@@ -486,6 +705,14 @@ async def panel_editor(b, edition=''):
     # Escape closes the menu, not the dialog
     await pg.keyboard.press('Escape')
     assert await pg.locator('.pm-pe-menu').count() == 0 and await pg.locator('.pm-pe').count() == 1
+    # Enter on a port opens its menu; the same key press does not choose the first item of the menu
+    hidden = "LinkLens._test.S.panelEditor._test.state().def.hidden || []"
+    await pg.focus(f'{preview} .pm-port >> nth=12')
+    await pg.keyboard.press('Enter')
+    await pg.wait_for_timeout(80)
+    assert await pg.evaluate(menu) == ['このポートを非表示にする'], 'Enter on a port: no menu'
+    assert await pg.evaluate(hidden) == [], 'Enter on a port hid it'
+    await pg.keyboard.press('Escape')
     # a group dragged in the panel: onto the left half of another one, it goes before it; a line shows where. It is
     # the group selected then; no port was clicked
     box = "(sel) => { const e = document.querySelector(sel); return e && ['x', 'y', 'width', 'height'].map((k) => +e.getAttribute(k)); }"
@@ -676,12 +903,23 @@ async def panel_editor(b, edition=''):
     await select_group(pg, 0)
     assert [c[0] for c in await pg.evaluate(pressed, 'arrangement') if c[1]] == ['1234562段(前半が上)']
     assert [c[0] for c in await pg.evaluate(pressed, 'split') if c[1]] == ['6']
+    # more hidden ports than the server keeps: not sent, the editor stays open and says why
+    state = 'LinkLens._test.S.panelEditor._test.state()'
+    await pg.evaluate(f"""() => {{ const E = {state}; E.kept = E.def.hidden;
+        E.def.hidden = Array.from({{length: 5001}}, (_, i) => 'x' + i); }}""")
+    await pg.click(f'{foot} [data-act=save-host]')
+    await pg.wait_for_timeout(200)
+    assert await pg.inner_text('.pm-pe-error') == 'レイアウトが大きすぎます。', await pg.inner_text('.pm-pe-error')
+    assert sorted(await pg.evaluate(PANELS)) == ['model\nC9300-24T']
+    await pg.evaluate(f'() => {{ const E = {state}; E.def.hidden = E.kept; }}')
     await pg.click(f'{foot} [data-act=save-host]')
     await pg.wait_for_timeout(400)
     assert sorted(await pg.evaluate(PANELS)) == ['host\n10102', 'model\nC9300-24T']
     assert (await pg.evaluate(PANELS))['host\n10102'] == {'rows': 2, 'order': 'half', 'units': True, 'hidden': ['Gi{m}/0/24'], 'blocks': [
         {'match': 'Gi{m}/0/', 'split': 6}, {'match': 'Te{m}/1/', 'label': 'Uplink', 'split': 6}]}, await pg.evaluate(PANELS)
     assert await pg.evaluate(notes) == ['', '', '型番のレイアウト', 'このホストのレイアウト', ''], await pg.evaluate(notes)
+    titles = "[...document.querySelectorAll('.pm-card .pm-panel-edit button')].map((b) => b.title)"
+    assert (await pg.evaluate(titles))[3] == '機器外観図のレイアウトを編集 (このホストのレイアウト)', await pg.evaluate(titles)
     one, two = await pg.evaluate(PORTS_AT, core1), await pg.evaluate(PORTS_AT, core2)
     assert rows(one[:23]) == 1 and rows(two[:23]) == 2, (one, two)
     assert two[0][2] == two[11][2] < two[12][2], 'first half on top'
@@ -1188,6 +1426,99 @@ async def panel_edges(b, edition=''):
     await ctx.close()
 
 
+# what "Add to Zabbix" does (Discovery::register())
+REGISTER_NOTE = ('Added to Data collection > Hosts with the status "Disabled" (to monitor a host, set its SNMP credentials '
+                 'or other settings if needed and enable it).')
+
+
+async def discover_register(b):
+    """Network devices not in Zabbix, for a user who may add hosts: one line above the list says what "Add to Zabbix"
+    does and has the button at its right end. It does not say how many devices there are, and it is not shown while
+    the list has none."""
+    ctx, pg, errs = await open_page(b, '?zbxlang=en_US&edition=free', tab='report')
+    await pg.evaluate("LinkLens.init(document.getElementById('app'), {demoData: DEMO, i18n: I18N, lang: 'en_US',"
+                      " edition: 'free', can_edit_hosts: true})")
+    await pg.wait_for_timeout(400)
+    await pg.click('.pm-tabs button[data-tab=report]')
+    await pg.click('.pm-views button[data-view=discover]')
+    await pg.wait_for_timeout(400)
+    disc = pg.locator('.pm-find-discover')
+    bar, add = disc.locator('.pm-info-bar'), disc.locator('.pm-info-bar button')
+    assert await disc.locator('tbody input[data-ip]').count() == 4
+    assert await bar.count() == 1 and await bar.is_visible()
+    parts = await bar.evaluate("(e) => [...e.children].map((c) => [c.tagName, c.textContent])")
+    assert parts == [['SPAN', REGISTER_NOTE], ['BUTTON', 'Add to Zabbix']], parts
+    assert ' devices' not in await disc.inner_text(), 'not how many devices'
+    assert await disc.locator('.pm-find-msg').count() == 0, 'the note is in the line of the button only'
+    # one line of text, as high as the line above the other lists, the button at its right end
+    box = await bar.evaluate("""(e) => { const r = e.getBoundingClientRect(), t = e.children[0].getBoundingClientRect(),
+        k = e.children[1].getBoundingClientRect();
+        return [r.height, t.height, r.right - k.right, k.top > r.top && k.bottom < r.bottom].map((v) => +v); }""")
+    assert [round(v) for v in box] == [32, 16, 13, 1], box
+    # the button works once a device is checked
+    assert await add.is_disabled()
+    await disc.locator('tbody input[data-ip]').first.check()
+    assert await add.is_enabled()
+    # nothing to add: no line
+    await pg.fill('.pm-query', 'zz-none')
+    await pg.wait_for_timeout(600)
+    assert 'No such devices.' in await disc.inner_text() and not await bar.is_visible()
+    await pg.fill('.pm-query', '')
+    await pg.wait_for_timeout(600)
+    assert await bar.is_visible() and await add.is_disabled()
+    # "Add to Zabbix" is sent once: the button stays off while its request runs, also when a box is changed then
+    await pg.evaluate("""() => { window.posted = []; window.confirm = (text) => { window.asked = text; return true; };
+        window.fetch = (url, o) => { window.posted.push(o.body.getAll('ips[]'));
+            return new Promise((ok) => setTimeout(() => ok(new Response('{"created": [], "errors": []}')), 300)); }; }""")
+    boxes = disc.locator('tbody input[data-ip]')
+    await boxes.nth(0).check()
+    await boxes.nth(1).check()
+    await add.click()
+    await pg.wait_for_timeout(50)
+    await boxes.nth(1).uncheck()
+    assert await add.is_disabled(), 'the button works again while its request runs'
+    await pg.wait_for_timeout(600)
+    sent = await pg.evaluate('[window.asked, window.posted.length, window.posted[0].length]')
+    assert sent == ['Create 2 hosts in Zabbix?', 1, 2], sent
+    assert 'Created 0 hosts.' in await disc.inner_text() and await add.is_disabled()
+    # at most 100 hosts in one request (Discovery::REGISTER_MAX): the confirmation says how many are sent, the other
+    # devices stay checked for the next one
+    await pg.evaluate("""() => { const d = LinkLens._test.demo(), answer = d.discover.bind(d);
+        d.discover = (p) => { const a = answer(p); return Object.assign({}, a, {rows: Array.from({length: 120}, (x, i) =>
+            Object.assign({}, a.rows[0], {ip: '10.7.' + Math.floor(i / 100) + '.' + (i % 100 + 1), name: 'sw-' + i}))}); }; }""")
+    await pg.click('.pm-toolbar > button.pm-btn')
+    await pg.wait_for_timeout(400)
+    assert await boxes.count() == 120
+    await disc.evaluate("(e) => e.querySelectorAll('tbody input[data-ip]').forEach((c) => c.click())")
+    await add.click()
+    await pg.wait_for_timeout(700)
+    sent = await pg.evaluate('[window.asked, window.posted.length, window.posted[1].length, window.posted[1][99]]')
+    assert sent == ['Create 100 hosts in Zabbix?', 2, 100, '10.7.0.100'], sent
+    left = await disc.evaluate("(e) => [...e.querySelectorAll('tbody input[data-ip]:checked')].map((c) => c.dataset.ip)")
+    assert len(left) == 20 and left[0] == '10.7.1.1' and await add.is_enabled(), left
+    # the list asked again after hosts were added: its answer is dropped when the view was drawn again meanwhile (the
+    # button Refresh, whose answer is the newer one)
+    await pg.evaluate("""() => { const d = LinkLens._test.demo(), answer = d.discover.bind(d); let n = 0;
+        d.discover = (p) => new Promise((ok) => { const k = ++n; setTimeout(() => {
+            const a = answer(p); ok(k === 1 ? Object.assign({}, a, {rows: a.rows.slice(0, 1)}) : a); }, k === 1 ? 700 : 50); }); }""")
+    await add.click()
+    await pg.wait_for_timeout(450)
+    await pg.click('.pm-toolbar > button.pm-btn')
+    await pg.wait_for_timeout(1000)
+    assert await boxes.count() == 120
+    assert await pg.evaluate('LinkLens._test.S.find.disc.rows.length') == 120, 'the late answer of a list no longer shown'
+    # an error answer without messages: its title is shown; the button works again for the devices still checked
+    await pg.evaluate("""() => { window.fetch = () => Promise.resolve(new Response(
+        '{"error": {"title": "Cannot add hosts", "messages": []}}')); }""")
+    await boxes.nth(0).check()
+    await add.click()
+    await pg.wait_for_timeout(200)
+    assert await disc.locator('.pm-find-result .pm-error').inner_text() == 'Error: Cannot add hosts'
+    assert await add.is_enabled() and await boxes.nth(0).is_checked()
+    assert not errs, errs
+    await ctx.close()
+
+
 async def free_notice(b):
     """Free edition: the notice in English, product page link (Edition::PRO_URL): https only."""
     ctx, pg, errs = await open_page(b, '?zbxlang=en_US&edition=free', tab='list')
@@ -1211,13 +1542,14 @@ async def free_notice(b):
 
 
 async def viewer_only(b):
-    """Map viewer only: the demo page without linklens_map_edit.js."""
-    edit_js = '<script src="../../module/LinkLens/assets/js/linklens_map_edit.js"></script>\n'
+    """Map viewer only: the demo page without linklens_map_edit.js and its parts (linklens_map_edit_*.js)."""
+    edit_js = r'<script src="../../module/LinkLens/assets/js/linklens_map_edit(?:_[a-z]+)?\.js"></script>\n'
     html = open(os.path.join(H, 'demo/index.html'), encoding='utf-8').read()
-    assert edit_js in html
+    html, found = re.subn(edit_js, '', html)
+    assert found == 9, found
     viewer = os.path.join(H, 'demo/_viewer_only.html')
     with open(viewer, 'w', encoding='utf-8') as f:
-        f.write(html.replace(edit_js, ''))
+        f.write(html)
     try:
         ctx, pg, errs = await open_page(b, '?zbxlang=ja_JP', tab='topology', page='file://' + viewer)
     finally:
@@ -1268,6 +1600,294 @@ async def viewer_only(b):
     assert await pg.locator('.pm-tabs button[data-tab=face].active').count() == 1, 'front panel tab'
     assert await pg.locator('.pm-port').count() > 0, 'front panel'
     assert await pg.locator('.pmx-stage').count() == 0
+    assert not errs, errs
+    await ctx.close()
+
+
+# the demo answers at once; a view answered after ms milliseconds instead (the first n answers)
+SLOW = """([view, delays]) => { const d = LinkLens._test.demo(), answer = d[view].bind(d); let n = 0;
+    d[view] = (p) => new Promise((ok) => setTimeout(() => ok(answer(p)), delays[Math.min(n++, delays.length - 1)])); }"""
+# the port list: the header marked as sorted, the first rows shown and the first rows of the data
+LIST = """(() => { const S = LinkLens._test.S, cell = (r, i) => r.cells[i].textContent;
+    return {mark: [...document.querySelectorAll('.pm-list th')].map((t) => t.textContent).filter((t) => /[▲▼]/.test(t)),
+        shown: [...document.querySelectorAll('.pm-list tbody tr')].slice(0, 5).map((r) => cell(r, 0) + '|' + cell(r, 1)),
+        data: S.listData.rows.slice(0, 5).map((r) => r.host + '|' + r.port)}; })()"""
+
+
+async def page_state(b):
+    """What the browser stored and answers that arrive in another order do not break the page."""
+    # stored values that are no tab, no list of devices and no refresh period offered
+    ctx, pg, errs = await open_page(b, '?zbxlang=en_US&edition=free', tab='constructor')
+    assert await pg.locator('.pm-tabs button[data-tab=face].active').count() == 1, 'a stored tab that is none'
+    await pg.evaluate("""localStorage.setItem('linklens.conn.hosts', '{"hasOwnProperty":1}');
+        localStorage.setItem('linklens.refresh', '2')""")
+    await pg.reload()
+    await pg.wait_for_timeout(500)
+    assert await pg.locator('.pm-card').count() > 0, 'front panel with odd stored connection lists'
+    assert await pg.evaluate("[LinkLens._test.S.refresh, document.querySelector('select.pm-refresh').value]") == [60, '60']
+    assert not errs, errs
+    await ctx.close()
+
+    # a column sorted while a refresh is on its way: the refresh draws the tab again, the sorted rows come after it
+    ctx, pg, errs = await open_page(b, '?zbxlang=en_US&edition=free', tab='list')
+    await pg.evaluate("localStorage.setItem('linklens.refresh', '0')")
+    await pg.reload()
+    await pg.wait_for_timeout(500)
+    await pg.evaluate(SLOW, ['summary', [300]])
+    await pg.evaluate(SLOW, ['list', [50, 700]])
+    await pg.evaluate('LinkLens._test.load()')
+    await pg.wait_for_timeout(30)
+    await pg.click('.pm-list th[data-sort=port]')
+    await pg.wait_for_timeout(1200)
+    st = await pg.evaluate(LIST)
+    assert len(st['mark']) == 1 and st['shown'] == st['data'], st
+    assert not errs, errs
+
+    # the devices not in Zabbix: the button Refresh asks them again and draws them; of two answers the newer one stays
+    await pg.click('.pm-tabs button[data-tab=report]')
+    await pg.wait_for_timeout(300)
+    rows = "document.querySelectorAll('.pm-find-discover tbody tr').length"
+    assert await pg.evaluate(rows) > 1
+    await pg.evaluate("""() => { const d = LinkLens._test.demo(), answer = d.discover.bind(d); let n = 0;
+        d.discover = (p) => new Promise((ok) => { const k = ++n; setTimeout(() => {
+            const a = answer(p); ok(k === 1 ? a : Object.assign({}, a, {rows: a.rows.slice(0, 1)})); }, k === 1 ? 600 : 50); }); }""")
+    await pg.click('.pm-toolbar > button.pm-btn')
+    await pg.wait_for_timeout(20)
+    await pg.click('.pm-toolbar > button.pm-btn')
+    await pg.wait_for_timeout(1000)
+    assert await pg.evaluate(rows) == 1 and await pg.evaluate('LinkLens._test.S.find.disc.rows.length') == 1
+    assert not errs, errs
+
+    # a text being composed (IME) in a field of the tab: a refresh leaves the tab as it is until the text is entered
+    await pg.click('.pm-tabs button[data-tab=list]')
+    await pg.wait_for_timeout(300)
+    await pg.evaluate("""() => { const t = document.createElement('textarea'); t.id = 'composed';
+        document.querySelector('.pm-body').appendChild(t); t.focus();
+        t.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true})); return LinkLens._test.load(); }""")
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#composed').count() == 1, 'tab built again under a text being composed'
+    await pg.evaluate("document.getElementById('composed').dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}))")
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#composed').count() == 0 and await pg.locator('.pm-list tbody tr').count() > 0
+    assert not errs, errs
+
+    # a field of the tab the user is typing in (a date half typed has no value yet): the automatic refresh leaves the
+    # tab as it is, and builds it once the field is left; a field that only has the focus does not hold it up
+    typed = """() => { const t = document.createElement('input'); t.type = 'date'; t.id = 'typed';
+        document.querySelector('.pm-body').appendChild(t); t.focus(); return t; }"""
+    await pg.evaluate('(' + typed + ")().dispatchEvent(new KeyboardEvent('keydown', {key: '2', bubbles: true}))")
+    await pg.evaluate('LinkLens._test.load()')
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#typed').count() == 1, 'tab built again under a field being typed in'
+    await pg.evaluate("document.getElementById('typed').blur()")
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#typed').count() == 0 and await pg.locator('.pm-list tbody tr').count() > 0
+    await pg.evaluate('(' + typed + ')()')
+    await pg.evaluate('LinkLens._test.load()')
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#typed').count() == 0, 'refresh held up by a field that only has the focus'
+    # the control the user goes to from the field (the button of its form): the refresh held up does not build the
+    # tab again under the pointer between its press and its release, nor under the focus that Tab moved there
+    form = """(tag) => { const t = document.createElement('input'); t.id = 'typed';
+        const b = document.createElement(tag); b.id = 'go'; b.textContent = 'go'; window.gone = 0;
+        b.onclick = () => { window.gone++; };
+        document.querySelector('.pm-body').append(t, b); t.focus(); }"""
+
+    async def typed_over_a_refresh(tag):
+        await pg.evaluate(form, tag)
+        await pg.keyboard.type('ab')
+        await pg.evaluate('LinkLens._test.load()')
+        await pg.wait_for_timeout(300)
+        assert await pg.input_value('#typed') == 'ab', 'tab built again under a field being typed in'
+
+    async def press(selector):
+        box = await pg.locator(selector).bounding_box()
+        await pg.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+        await pg.mouse.down()
+        await pg.wait_for_timeout(120)
+        await pg.mouse.up()
+        await pg.wait_for_timeout(50)
+
+    await typed_over_a_refresh('button')
+    await press('#go')
+    assert await pg.evaluate('window.gone') == 1, 'the click after typing was lost to the refresh'
+    await pg.evaluate("document.getElementById('go').blur()")
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#go').count() == 0, 'the refresh held up did not come when the button was left'
+    # an element that does not take the focus (as a button in Safari)
+    await typed_over_a_refresh('span')
+    await press('#go')
+    assert await pg.evaluate('window.gone') == 1, 'the click on an element without focus was lost to the refresh'
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#go').count() == 0, 'the refresh held up did not come after the click'
+    # the press that is down when the field has been left alone long enough (TYPING_IDLE_MS)
+    await typed_over_a_refresh('span')
+    await pg.evaluate('LinkLens._test.S.typedAt = Date.now() - 13000')  # 2 s of the wait are left
+    await pg.evaluate('LinkLens._test.load()')
+    left = await pg.evaluate('LinkLens._test.S.typedAt + 15000 - Date.now()')
+    assert left > 300, left
+    box = await pg.locator('#go').bounding_box()
+    await pg.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    await pg.mouse.down()
+    await pg.wait_for_timeout(left + 400)
+    assert await pg.locator('#go').count() == 1, 'tab built again under a pointer that is down'
+    await pg.mouse.up()
+    await pg.wait_for_timeout(50)
+    assert await pg.evaluate('window.gone') == 1, 'the click of a press over the end of the wait was lost'
+    await pg.wait_for_timeout(600)
+    assert await pg.locator('#go').count() == 0, 'the refresh held up did not come after the press'
+    # a text composed while the window was left: the refresh comes when the window has the focus again
+    await pg.evaluate("""() => { const t = document.createElement('textarea'); t.id = 'composed';
+        document.querySelector('.pm-body').appendChild(t); t.focus();
+        t.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+        document.hasFocus = () => false; return LinkLens._test.load(); }""")
+    await pg.evaluate("document.getElementById('composed').dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}))")
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#composed').count() == 1, 'tab built again while the window was left'
+    await pg.evaluate("delete document.hasFocus; window.dispatchEvent(new Event('focus'))")
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#composed').count() == 0, 'the refresh held up did not come with the focus of the window'
+    await typed_over_a_refresh('button')
+    await pg.keyboard.press('Tab')
+    await pg.wait_for_timeout(300)
+    assert await pg.evaluate("document.activeElement.id") == 'go', 'the focus that Tab moved was lost to the refresh'
+    await pg.keyboard.press('Enter')
+    assert await pg.evaluate('window.gone') == 1
+    await pg.keyboard.press('Shift+Tab')
+    await pg.wait_for_timeout(300)
+    assert await pg.evaluate("document.activeElement.id") == 'typed', 'back in the field'
+    await pg.evaluate("document.getElementById('typed').blur()")
+    await pg.wait_for_timeout(300)
+    assert await pg.locator('#go').count() == 0 and await pg.locator('.pm-list tbody tr').count() > 0
+    # the automatic refresh waits while the page is not shown (another tab of the browser, a minimized window) and
+    # comes at once when the page is shown again; the Refresh button works as ever
+    shown = """(hidden) => { Object.defineProperty(document, 'hidden', {configurable: true, get: () => hidden});
+        Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => hidden ? 'hidden' : 'visible'});
+        document.dispatchEvent(new Event('visibilitychange')); }"""
+    loads = 'LinkLens._test.S.fetchSeq'
+    await pg.evaluate('LinkLens._test.S.refresh = 0.2; LinkLens._test.load()')
+    before = await pg.evaluate(loads)
+    await pg.wait_for_function(loads + ' >= %d' % (before + 2), timeout=10000)  # shown: the refresh goes on
+    await pg.evaluate(shown, True)
+    await pg.wait_for_timeout(1500)  # a refresh on its way ends
+    hidden = await pg.evaluate(loads)
+    await pg.wait_for_timeout(1500)
+    assert await pg.evaluate(loads) == hidden, 'automatic refresh of a page that is not shown'
+    await pg.evaluate('LinkLens._test.load()')  # as the button does
+    await pg.wait_for_timeout(1500)
+    assert await pg.evaluate(loads) == hidden + 1, 'asked again once, and no timer while the page is not shown'
+    await pg.evaluate(shown, False)
+    await pg.wait_for_timeout(100)
+    assert await pg.evaluate(loads) == hidden + 2, 'no refresh at once when the page is shown again'
+    await pg.wait_for_function(loads + ' >= %d' % (hidden + 4), timeout=10000)  # and goes on
+    # shown again before a refresh was due: none at once
+    await pg.evaluate('LinkLens._test.S.refresh = 30; LinkLens._test.load()')
+    await pg.wait_for_timeout(1500)
+    due = await pg.evaluate(loads)
+    await pg.evaluate(shown, True)
+    await pg.evaluate(shown, False)
+    await pg.wait_for_timeout(300)
+    assert await pg.evaluate(loads) == due, 'refresh at once though none was due'
+    # hidden and shown again while the refresh that had come due is on its way: asked once
+    await pg.evaluate('LinkLens._test.S.refresh = 0.2; LinkLens._test.load()')
+    await pg.evaluate(shown, True)
+    await pg.wait_for_timeout(2000)
+    assert await pg.evaluate('LinkLens._test.S.refreshDue') is True
+    due = await pg.evaluate(loads)
+    await pg.evaluate('LinkLens._test.S.refresh = 30')
+    await pg.evaluate(shown, False)
+    await pg.evaluate(shown, True)
+    await pg.evaluate(shown, False)
+    await pg.wait_for_timeout(100)
+    assert await pg.evaluate(loads) == due + 1, 'the refresh that was due asked twice'
+    assert not errs, errs
+    await ctx.close()
+
+
+# the hosts of the front panel shown, and the range of the pager of the tab ("1–100 / 155")
+CARDS = "[...document.querySelectorAll('.pm-card .pm-host')].map((a) => a.textContent)"
+PAGER_RANGE = "document.querySelector('.pm-pager-range').textContent"
+
+
+async def late_answers(b):
+    """The search box and a jump to a device while an answer is on its way, or while another tab is shown: every tab
+    shows what the box says, from its first page, and the device asked for."""
+    # a text typed on another tab while an answer of the front panel is on its way: the answer of the old text is
+    # dropped (it would put that text back)
+    ctx, pg, errs = await open_page(b, '?zbxlang=en_US&edition=free', tab='face')
+    await pg.evaluate("localStorage.setItem('linklens.list.size', '100')")
+    await pg.reload()
+    await pg.wait_for_timeout(500)
+    await pg.evaluate(SLOW, ['face', [800, 0]])
+    await pg.fill('.pm-query', 'core')
+    await pg.wait_for_timeout(400)
+    await pg.click('.pm-tabs button[data-tab=list]')
+    await pg.fill('.pm-query', 'access')
+    await pg.wait_for_timeout(1000)
+    assert await pg.evaluate('[LinkLens._test.S.query, LinkLens._test.S.face.q]') == ['access', 'access']
+    await pg.click('.pm-tabs button[data-tab=face]')
+    await pg.wait_for_timeout(400)
+    assert await pg.evaluate(CARDS) == ['access-sw01', 'access-sw02'], await pg.evaluate(CARDS)
+    # the port list on its second page, then a text typed on another tab: the list is on its first page again
+    await pg.fill('.pm-query', '')
+    await pg.click('.pm-tabs button[data-tab=list]')
+    await pg.wait_for_timeout(500)
+    assert (await pg.evaluate(PAGER_RANGE)).startswith('1–100 / ')
+    await pg.click('.pm-pager button[aria-label="Next page"] >> nth=0')
+    await pg.wait_for_timeout(300)
+    assert (await pg.evaluate(PAGER_RANGE)).startswith('101–')
+    await pg.click('.pm-tabs button[data-tab=face]')
+    await pg.fill('.pm-query', 'sw')
+    await pg.wait_for_timeout(500)
+    await pg.click('.pm-tabs button[data-tab=list]')
+    await pg.wait_for_timeout(500)
+    at = await pg.evaluate('[%s, LinkLens._test.S.listPage.page]' % PAGER_RANGE)
+    assert at[0].startswith('1–100 / ') and at[1] == 0, at
+    assert not errs, errs
+    await ctx.close()
+
+    # a jump to a device on another page of the front panel (the link of a neighbor) while a refresh comes due: the
+    # page with the device is shown, the device marked
+    ctx, pg, errs = await open_page(b, '?zbxlang=en_US&edition=free', tab='face')
+    await pg.evaluate("localStorage.setItem('linklens.face.size', '10')")
+    await pg.reload()
+    await pg.wait_for_timeout(500)
+    await pg.evaluate("""() => { for (let i = 0; i < 30; i++) {
+            DEMO.hosts.unshift(Object.assign(JSON.parse(JSON.stringify(DEMO.hosts[i % 5])),
+                {hostid: String(90000 + i), name: 'clone-' + i, host: 'clone-' + i})); }
+        return LinkLens._test.load(); }""")
+    await pg.wait_for_timeout(300)
+    target = await pg.evaluate("""() => { const shown = new Set(LinkLens._test.S.faceData.hosts.map((h) => String(h.hostid)));
+        const a = [...document.querySelectorAll('.pm-conn a[data-jump]')].find((x) => !shown.has(x.dataset.jump));
+        a.id = 'jump'; return a.dataset.jump; }""")
+    # the answer of the jump comes first and is dropped: the refresh, asked after it, brings the page
+    await pg.evaluate(SLOW, ['face', [300, 600, 0]])
+    await pg.evaluate("document.getElementById('jump').click()")
+    await pg.wait_for_timeout(100)
+    await pg.evaluate('() => { LinkLens._test.load(); }')  # not waited for: the device is marked for 1.5 s from its end
+    await pg.wait_for_timeout(1000)
+    assert await pg.locator(f'.pm-card.pm-flash[data-hostid="{target}"]').count() == 1, 'the jump was lost to a refresh'
+    assert await pg.evaluate('LinkLens._test.S.faceData.hosts.some((h) => String(h.hostid) === "%s")' % target)
+    assert await pg.evaluate('LinkLens._test.S.face.focus') is None
+    assert not errs, errs
+    await ctx.close()
+
+
+async def sort_by_keyboard(b):
+    """The column headers of the port list by keyboard: Enter or the space bar sorts by the column that has the focus,
+    which keeps it; the direction is told (aria-sort)."""
+    ctx, pg, errs = await open_page(b, '?zbxlang=en_US&edition=free', tab='list')
+    head = "((t) => [t.textContent, t.getAttribute('aria-sort'), t === document.activeElement])(document.querySelector('.pm-list th[data-sort=port]'))"
+    assert await pg.evaluate(head) == ['Port', 'none', False]
+    await pg.focus('.pm-list th[data-sort=port]')
+    await pg.keyboard.press('Enter')
+    await pg.wait_for_timeout(300)
+    assert await pg.evaluate(head) == ['Port ▲', 'ascending', True], await pg.evaluate(head)
+    await pg.keyboard.press('Space')
+    await pg.wait_for_timeout(300)
+    assert await pg.evaluate(head) == ['Port ▼', 'descending', True], await pg.evaluate(head)
+    assert await pg.evaluate('LinkLens._test.S.sort') == {'key': 'port', 'dir': -1}
+    assert await pg.evaluate("document.querySelector('.pm-list th[data-sort=host]').getAttribute('aria-sort')") == 'none'
     assert not errs, errs
     await ctx.close()
 

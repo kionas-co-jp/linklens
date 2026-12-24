@@ -34,10 +34,14 @@ console.log(JSON.stringify({
   plans: inp.plans.map((c) => {
     const plan = P.resolve(c.ports.map((name) => ({name})), c.def);
     return {chassis: plan.chassis.map((ch) => ({unit: ch.unit, blocks: ch.blocks.map((b) => ({key: b.key,
-      label: b.label, rows: b.rows, order: b.order, split: b.split, src: b.src, ports: names(b.ports)}))})),
+      label: b.label, rows: b.rows, order: b.order, split: b.split, below: b.below, src: b.src,
+      ports: names(b.ports)}))})),
       hidden: names(plan.hidden)};
   }),
-  grids: inp.grids.map((g) => { const r = P.grid(...g); return {cells: r.cells, cols: r.cols, gap_every: r.gapEvery}; })
+  grids: inp.grids.map((g) => {
+    const r = P.grid(...g);
+    return {cells: r.cells, cols: r.cols, gap_every: r.gapEvery};
+  })
 }));
 '''
 
@@ -72,22 +76,29 @@ CLEAN = [
      full(blocks=[{'match': 'A'},
                   {'match': 'B', 'from': 0, 'to': 999999999, 'label': 'x' * 40, 'rows': 1, 'split': 999},
                   {'match': 'C'}])),
+    # below: true only
+    ({'blocks': [{'match': 'A'}, {'match': 'B', 'below': True}, {'match': 'C', 'below': 1},
+                 {'match': 'D', 'below': 'yes'}]},
+     full(blocks=[{'match': 'A'}, {'match': 'B', 'below': True}, {'match': 'C'}, {'match': 'D'}])),
     ({'rows': 2, 'blocks': None, 'hidden': None}, full()),
     ({'blocks': {}, 'hidden': {}}, full()),
-    ({'blocks': [{'match': 'é' * 64, 'label': 'ラベル'}], 'hidden': ['ポート' * 42 + 'ab']},
-     full(blocks=[{'match': 'é' * 64, 'label': 'ラベル'}], hidden=['ポート' * 42 + 'ab'])),
+    # a name prefix and a port name as long as a port name of the port table can be (255 characters)
+    ({'blocks': [{'match': 'é' * 255, 'label': 'ラベル'}], 'hidden': ['ポート' * 85]},
+     full(blocks=[{'match': 'é' * 255, 'label': 'ラベル'}], hidden=['ポート' * 85])),
+    # a group for every four ports of a chassis with 2,304 ports
+    ({'blocks': [{'match': 'A'}] * 2000}, full(blocks=[{'match': 'A'}] * 2000)),
     ({'blocks': {'a': {'match': 'A'}}}, None),
     ({'blocks': [{'label': 'no prefix'}]}, None),
-    ({'blocks': [{'match': 'x' * 65}]}, None),
+    ({'blocks': [{'match': 'x' * 256}]}, None),
     ({'blocks': [{'match': 'Gi\n'}]}, None),
     ({'blocks': [{'match': 5}]}, None),
     ({'blocks': ['Gi0/']}, None),
     ({'blocks': [['match']]}, None),
-    ({'blocks': [{'match': 'A'}] * 501}, None),
+    ({'blocks': [{'match': 'A'}] * 2001}, None),
     ({'hidden': ['']}, None),
     ({'hidden': [5]}, None),
     ({'hidden': 'Gi0/1'}, None),
-    ({'hidden': ['x' * 129]}, None),
+    ({'hidden': ['x' * 256]}, None),
     ({'hidden': ['Gi\t1']}, None),
     # not a JSON object (an object without fields is an empty list in PHP: a file may hold either), or too large for
     # a browser to send
@@ -183,17 +194,45 @@ def store_dir_for(php):
     return tempfile.mkdtemp(prefix='.panel_store_', dir=HERE) if php else None
 
 
+# what a save into a directory that cannot be made answers (UserError of lib/DataDir.php)
+DIR_ERROR = 'The layout directory is not writable by the web server. See the web server error log.'
+FILE_MODE = 0o660  # the definition files: the web server's user and group only
+
+
+def directory_faults(store_dir, got):
+    """What is wrong with the directory the PHP module made for the definitions (missing when it saved the first
+    one): files that could form a PHP tag, not denied to Apache, files others can read; and the answer of a save
+    where the directory cannot be made. Each printed: their number."""
+    faults = ['"<" in the definition file %s' % name for name in files_with_tag(store_dir)]
+    htaccess = os.path.join(store_dir, '.htaccess')
+    if not os.path.isfile(htaccess) or open(htaccess, encoding='utf-8').read() != 'Require all denied\n':
+        faults.append('no .htaccess that denies the directory')
+    faults += ['mode %o of %s' % (os.stat(os.path.join(store_dir, n)).st_mode & 0o777, n)
+               for n in sorted(os.listdir(store_dir)) if n.startswith('panel_')
+               and os.stat(os.path.join(store_dir, n)).st_mode & 0o777 != FILE_MODE]
+    if got.pop('blocked', None) != DIR_ERROR:
+        faults.append('a directory that cannot be made is not refused')
+    for fault in faults:
+        print('NG PHP: %s' % fault)
+    return len(faults)
+
+
+def saved_dir(store_dir):
+    """The directory in store_dir that the PHP module makes for the definitions of STORE (from_php())."""
+    return os.path.join(store_dir, 'made', 'here')
+
+
 def from_php(php, cases, store_dir):
-    """What the PHP module makes of the definitions of the cases, and of those of STORE it saves in store_dir; with
-    the number of the definition files saved there with text that could form a PHP tag (each printed)."""
-    cases = dict(cases, store={'dir': os.path.relpath(store_dir, ROOT),
-                               'save': [[kind, key, as_text(panel)] for kind, key, panel, _ in STORE]})
+    """What the PHP module makes of the definitions of the cases, and of those of STORE it saves in a directory it
+    makes in store_dir (saved_dir()); with the number of the faults of that directory (directory_faults())."""
+    made = saved_dir(store_dir)
+    with open(os.path.join(store_dir, 'a-file'), 'w', encoding='utf-8') as f:
+        f.write('not a directory')
+    cases = dict(cases, store={'dir': os.path.relpath(made, ROOT),
+                               'save': [[kind, key, as_text(panel)] for kind, key, panel, _ in STORE]},
+                 blocked=os.path.relpath(os.path.join(store_dir, 'a-file', 'sub'), ROOT))
     got = run(php + ['tests/php_panel.php'], cases, ROOT)
-    bad = 0
-    for name in files_with_tag(store_dir):
-        bad += 1
-        print('NG PHP: "<" in the definition file %s' % name)
-    return got, bad
+    return got, directory_faults(made, got)
 
 
 def verdict(results, plans, bad=0):

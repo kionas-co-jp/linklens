@@ -32,8 +32,14 @@ jobs:
           node tests/test_port_details.js
       - name: SNMP data to the CSV of the CLI, with a mock Zabbix API
         run: python3 tests/mock_env.py
+      - name: SNMP data of the simulated switches (Docker demo)
+        run: python3 tests/test_simnet.py
       - name: Front panel layouts (how the page arranges the ports of a layout)
         run: python3 tests/test_panel.py
+      - name: External check of the Cisco MAC address table (options, SNMPv3 profiles)
+        run: python3 tests/test_ciscofdb.py
+      - name: Template update of install.sh (macro values kept, new defaults taken), with a fake Zabbix API
+        run: python3 tests/test_install.py
       - name: The template and the message catalogs match their sources
         run: |
           python3 tools/build_template.py
@@ -52,7 +58,8 @@ jobs:
           python-version: '3.x'
       - run: pip install flake8
       - run: flake8
-      - run: sh -n install.sh
+      - name: Shell scripts (syntax)
+        run: for f in install.sh cli/linklens_snmpdump.sh template/externalscripts/*.sh; do sh -n "$f" || exit 1; done
       - name: JavaScript of the frontend module
         run: for f in module/LinkLens/assets/js/*.js tests/demo_server.js; do node --check "$f" || exit 1; done
 
@@ -75,7 +82,9 @@ jobs:
         run: python3 tests/test_i18n.py
       - name: Free and Pro edition
         run: python3 tests/test_edition.py
-      - name: Find tab (the page, the CLI and the PHP module give the same results)
+      - name: Spacing of the page (one scale for the bars, buttons and blocks of every tab)
+        run: python3 tests/test_spacing.py
+      - name: Search box (where a device is connected, devices not in Zabbix; the page, the CLI and the PHP module agree)
         run: python3 tests/test_find.py
 
   php:

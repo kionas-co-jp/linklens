@@ -4,12 +4,14 @@
 
 namespace Modules\LinkLens\Actions;
 
-use Modules\LinkLens\Lib\{Access, I18n, LayoutStore};
+use Modules\LinkLens\Lib\{Access, I18n, LayoutAccess, LayoutSanitizer, LayoutStore};
 
 /**
  * GET: without "name" -> list of layouts, with "name" -> layout JSON. groupids / hostids: the hosts of the map the
  * layout is shown on (the filter of the page): entries about devices not in Zabbix (LLDP / CDP neighbors, devices from
- * the MAC address tables) and subnets (L3 view) that this user cannot see there are not sent.
+ * the MAC address tables) and subnets (L3 view) that this user cannot see there are not sent. The page saves the
+ * layout with the same groupids / hostids and the ids of the entries it was sent (linklens.layout.save: "seen"), so
+ * that the entries left out here stay as they are stored.
  */
 class LinkLensLayoutGet extends JsonAction {
 
@@ -49,20 +51,15 @@ class LinkLensLayoutGet extends JsonAction {
 		if ($layout === null) {
 			return ['error' => ['messages' => [I18n::t('Layout not found.')]]];
 		}
-		$groupids = $this->getInput('groupids', []);
-		$hostids = $this->getInput('hostids', []);
-		$layout = LayoutStore::redact($layout,
-			LayoutStore::readableSet(LayoutStore::hostRefs($layout), [Access::class, 'readableHosts']),
-			LayoutStore::hasExtRefs($layout)
-				? Access::visibleNeighbors($groupids, $hostids, LayoutStore::hasMacRefs($layout))
-				: null,
-			LayoutStore::hasNetRefs($layout) ? Access::visibleSubnets($groupids, $hostids) : null
+		$layout = LayoutAccess::shownTo($layout,
+			['groupids' => $this->getInput('groupids', []), 'hostids' => $this->getInput('hostids', [])],
+			LayoutAccess::viewer()
 		);
 		unset($layout['scope']);
 		$layout['can_edit'] = LayoutStore::canChange($layout, Access::user());
 		$layout['owner'] = LayoutStore::owner($layout)['username'];
 
-		return ['layout' => LayoutStore::forJson(self::withoutUsers($layout))];
+		return ['layout' => LayoutSanitizer::forJson(self::withoutUsers($layout))];
 	}
 
 	/** For the guest user: the names of the users who saved and own a layout are not sent. */

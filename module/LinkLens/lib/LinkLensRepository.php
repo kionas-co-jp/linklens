@@ -24,6 +24,8 @@ class LinkLensRepository {
 	public const STATS_KEY = 'linklens.ports.stats';
 	/** Hosts loaded per API round trip when a view goes through many hosts. */
 	public const BATCH = 50;
+	/** Hosts whose item of one key (statistics, hub) one item.get reads. */
+	private const ITEM_HOSTS_BATCH = 500;
 	/**
 	 * Port rows loaded at a time when a view goes through many hosts (batches()): about 11 KB of memory per row while
 	 * a batch is loaded (lab), so a batch stays near 30 MB however large the switches are.
@@ -36,14 +38,17 @@ class LinkLensRepository {
 	public const MAP_PORT_LIMIT = 20000;
 	/** Fields of a port that the map draws something for (graph()). */
 	private const MAP_PORT_FIELDS = ['ifindex', 'name', 'descr', 'mac', 'show', 'nbrs', 'speed', 'oper', 'admin',
-		'in_bps', 'out_bps', 'util_in', 'util_out', 'problem', 'fdb', 'pvid', 'tagged_vlans', 'lag', 'stp'
+		'in_bps', 'out_bps', 'util_in', 'util_out', 'problem', 'fdb', 'pvid', 'tagged_vlans', 'lag', 'stp', 'duplex',
+		'mtu'
 	];
 	/**
 	 * Fields of the other ports of the map's hosts: what finds the remote port of a link (findRemotePort()), the
-	 * VLANs, link aggregation and spanning tree state of the remote end of a link, and the name of an interface with
-	 * an IP address (L3 view).
+	 * VLANs, link aggregation, spanning tree state, speed, duplex and MTU of the remote end of a link (linkDetails()),
+	 * and the name of an interface with an IP address (L3 view).
 	 */
-	private const MATCH_PORT_FIELDS = ['ifindex', 'name', 'descr', 'mac', 'nbrs', 'pvid', 'tagged_vlans', 'lag', 'stp'];
+	private const MATCH_PORT_FIELDS = ['ifindex', 'name', 'descr', 'mac', 'nbrs', 'pvid', 'tagged_vlans', 'lag', 'stp',
+		'speed', 'oper', 'duplex', 'mtu'
+	];
 
 	// ------------------------------------------------------------------ scope and per-host statistics
 
@@ -95,7 +100,7 @@ class LinkLensRepository {
 	 */
 	public function stats(array $scope): array {
 		$stats = [];
-		foreach (array_chunk(array_keys($scope), 500) as $chunk) {
+		foreach (array_chunk(array_keys($scope), self::ITEM_HOSTS_BATCH) as $chunk) {
 			foreach (API::Item()->get([
 				'output' => ['hostid', 'lastvalue'],
 				'hostids' => $chunk,
@@ -126,7 +131,7 @@ class LinkLensRepository {
 	 */
 	public function hubStats(array $stats): array {
 		$hubs = [];
-		foreach (array_chunk(array_keys($stats), 500) as $chunk) {
+		foreach (array_chunk(array_keys($stats), self::ITEM_HOSTS_BATCH) as $chunk) {
 			foreach (API::Item()->get([
 				'output' => ['hostid', 'lastvalue', 'lastclock'],
 				'hostids' => $chunk,
@@ -275,6 +280,7 @@ class LinkLensRepository {
 			'local' => (object) [],
 			'lldp_unmapped' => 0,
 			'device' => null,
+			'poe' => null,
 			'ports' => [],
 			'error' => null
 		];
@@ -287,6 +293,8 @@ class LinkLensRepository {
 		$entry['local'] = $table['local'] ?? [];
 		$entry['lldp_unmapped'] = $table['lldp_unmapped'] ?? 0;
 		$entry['device'] = $details['device'] ?? null;
+		$entry['poe'] = $details['poe'] ?? null;
+		$mtu = $details['mtu'] ?? null;
 		if ($details !== null && $details['vlans'] && is_array($entry['local']) && empty($entry['local']['vlans'])) {
 			$entry['local']['vlans'] = $details['vlans'];
 		}
@@ -294,6 +302,10 @@ class LinkLensRepository {
 			$idx = (int) $port['ifindex'];
 			if (isset($details['ports'][$idx])) {
 				$port = PortDetails::apply($port, $details['ports'][$idx]);
+			}
+			// the MTU of the device for its Ethernet ports and link aggregations without one of their own
+			if ($mtu !== null && !isset($port['mtu']) && in_array($port['type'] ?? null, PortDetails::MTU_TYPES, true)) {
+				$port['mtu'] = $mtu;
 			}
 			$entry['ports'][] = self::entryPort($port, $metrics[$idx] ?? [], $triggers[$idx] ?? null);
 		}
@@ -309,7 +321,7 @@ class LinkLensRepository {
 		$metrics = PortMetrics::fields($items);
 
 		return array_merge($port, $metrics, [
-			'speed' => $metrics['speed'] ?: (($port['speed'] ?? 0) * 1000000),
+			'speed' => $metrics['speed'] ?: (is_numeric($port['speed'] ?? null) ? $port['speed'] * 1000000 : 0),
 			'oper' => $metrics['oper'] ?? ($port['oper'] ?? null),
 			'admin' => $metrics['admin'] ?? ($port['admin'] ?? null),
 			'itemids' => (object) $metrics['itemids'],
@@ -344,35 +356,42 @@ class LinkLensRepository {
 	}
 
 	/**
-	 * The hosts of $scope on the map: the first ones in name order, at most $limit hosts and MAP_PORT_LIMIT port rows
-	 * of every interface (per-host statistics $stats); the first host always.
+	 * The hosts of $scope on the map: in name order, at most $limit hosts and MAP_PORT_LIMIT port rows of every
+	 * interface (per-host statistics $stats). A host whose rows do not fit any more is left out without ending the
+	 * list: the count of one host (its statistics are a value of an item) does not hide those after it. The first host
+	 * alone when none fits.
 	 */
 	public static function mapScope(array $scope, array $stats, int $limit): array {
 		$out = [];
 		$rows = 0;
 		foreach ($scope as $hostid => $host) {
-			$n = (int) ($stats[$hostid]['rows_all'] ?? 0);
-			if (count($out) >= $limit || ($out && $rows + $n > self::MAP_PORT_LIMIT)) {
+			if (count($out) >= $limit) {
 				break;
+			}
+			$n = (int) ($stats[$hostid]['rows_all'] ?? 0);
+			if ($rows + $n > self::MAP_PORT_LIMIT) {
+				continue;
 			}
 			$out[$hostid] = $host;
 			$rows += $n;
 		}
 
-		return $out;
+		return $out ?: array_slice($scope, 0, 1, true);
 	}
 
 	/**
 	 * Map: nodes and links of the hosts in scope (mapScope(): at most $limit hosts and MAP_PORT_LIMIT ports), loaded in
 	 * batches. Ports with a neighbor (or bound to a line drawn by hand) keep the fields the map needs, the others only
 	 * what finds the remote port of a link. $bind: ["hostid:ifindex", ...] ports of lines drawn by hand: their metrics
-	 * are returned in "bound". "limit": the hosts shown when some were left out ("truncated"). $mac: with the
-	 * devices without LLDP / CDP from the MAC address tables (nodes / links "inferred": MacTables::devices()). $l3:
-	 * with the L3 view ("l3": L3Topology::graph()). Links carry the VLANs of their ends (a_pvid / a_tagged, b_pvid / b_tagged), hosts
-	 * the VLANs of their ports ("vlans") and the VLAN names ("vlan_names").
+	 * are returned in "bound". "limit": the hosts shown when some were left out ("truncated"). $options (as
+	 * LinkLensViews::graph()): "mac" with the devices without LLDP / CDP from the MAC address tables (nodes / links
+	 * "inferred": MacTables::devices()), "l3" with the L3 view ("l3": L3Topology::graph()). Links carry the VLANs of
+	 * their ends (a_pvid / a_tagged, b_pvid / b_tagged) and what differs at their ends ("mismatch", linkDetails()),
+	 * hosts the VLANs of their ports ("vlans"), the VLAN names ("vlan_names") and their PoE power sources ("poe":
+	 * PortDetails::poe()).
 	 */
-	public function graph(array $scope, array $stats, int $limit = 1000, array $bind = [], bool $mac = false,
-			bool $l3 = false): array {
+	public function graph(array $scope, array $stats, int $limit, array $bind = [], array $options = []): array {
+		$mac = !empty($options['mac']);
 		$shown = self::mapScope($scope, $stats, $limit);
 		$truncated = count($shown) < count($scope);
 		$scope = $shown;
@@ -391,13 +410,13 @@ class LinkLensRepository {
 			'hosts' => array_values(array_map(static fn(array $h): array => [
 				'hostid' => $h['hostid'], 'host' => $h['host'], 'name' => $h['name'], 'ip' => $h['ip'],
 				'problem' => $h['problem'], 'error' => $h['error'], 'vlans' => $h['vlans'],
-				'vlan_names' => (object) Vlans::names($h['local']), 'device' => $h['device']
+				'vlan_names' => (object) Vlans::names($h['local']), 'device' => $h['device'], 'poe' => $h['poe']
 			], $hosts)),
 			'bound' => (object) $bound,
 			'truncated' => $truncated,
 			'limit' => $truncated ? count($scope) : $limit
 		];
-		if ($l3) {
+		if (!empty($options['l3'])) {
 			$hids = array_map('strval', array_keys($hosts));
 			$out['l3'] = L3Topology::graph($hosts, $nodes, $links, L3Topology::ipAddresses($hids), L3Topology::routingNeighbors($hids));
 		}
@@ -485,7 +504,10 @@ class LinkLensRepository {
 
 	// ------------------------------------------------------------------ one host; the port tables as read from the items
 
-	/** One host with its ports and resolved neighbors, as the map generator needs it. */
+	/**
+	 * One host of $scope with its ports (every metric) and resolved neighbors, null when it is not in $scope (the front
+	 * panel map of the Zabbix map generation of LinkLens Pro).
+	 */
 	public function host(array $scope, array $stats, string $hostid): ?array {
 		if (!array_key_exists($hostid, $scope)) {
 			return null;
@@ -530,7 +552,7 @@ class LinkLensRepository {
 			$json = json_decode((string) $item['lastvalue'], true);
 			if (preg_match('/^linklens\.ports\.part\[(\d+)\]$/', $item['key_'], $m) && is_array($json)
 					&& is_array($json['ports'] ?? null)) {
-				$parts[$item['hostid']][(int) $m[1]] = self::cleanTable($json) + ['lastclock' => (int) $item['lastclock']];
+				$parts[$item['hostid']][(int) $m[1]] = ['lastclock' => (int) $item['lastclock']] + self::cleanTable($json);
 			}
 		}
 
@@ -549,7 +571,7 @@ class LinkLensRepository {
 			]) as $item) {
 				$json = json_decode((string) $item['lastvalue'], true);
 				if (is_array($json) && is_array($json['ports'] ?? null)) {
-					$tables[$item['hostid']] = self::cleanTable($json) + ['lastclock' => (int) $item['lastclock']];
+					$tables[$item['hostid']] = ['lastclock' => (int) $item['lastclock']] + self::cleanTable($json);
 				}
 			}
 		}
@@ -559,7 +581,22 @@ class LinkLensRepository {
 
 	/** Text fields of a port / neighbor of the port table; the others with a number or null. */
 	private const PORT_TEXT = ['name', 'descr', 'alias', 'mac', 'tagged_vlans', 'nbr_label'];
-	private const NBR_TEXT = ['sysname', 'chassis_id', 'port_id', 'port_desc', 'sys_desc', 'mgmt_ip', 'proto'];
+	/** Characters of a text of a port or a neighbor at most (not of tagged_vlans: a list of VLANs). */
+	private const PORT_TEXT_MAX = 255;
+	/** Fields of a port that are numbers: an integer, null for anything else. */
+	private const PORT_NUMBERS = ['speed', 'oper', 'admin', 'type', 'pvid', 'show', 'mtu', 'port_subtype'];
+	/**
+	 * Fields of a port that the module sets itself (its metric items, link-down trigger, MAC address table and details;
+	 * "triggerid": LinkLens Pro): never taken from the item value.
+	 */
+	private const PORT_LOADED = ['itemids', 'problem', 'fdb', 'triggerid', 'in_bps', 'out_bps', 'util_in', 'util_out',
+		'in_err', 'out_err', 'lag', 'duplex', 'stp', 'poe', 'rx_dbm', 'tx_dbm', 'xcvr', 'hub'
+	];
+	private const NBR_TEXT = ['sysname', 'chassis_id', 'port_id', 'port_desc', 'sys_desc', 'mgmt_ip'];
+	/** Fields of a neighbor that the module sets itself (resolvedNeighbor()): never taken from the item value. */
+	private const NBR_RESOLVED = ['hostid', 'host_name', 'host_tech', 'node', 'in_scope', 'self'];
+	/** A count of the statistics item at most: sums over the hosts of a scope stay integers. */
+	private const STAT_MAX = 1000000;
 
 	/**
 	 * A port table (or a part of it) as the template writes it, with the types the module expects: the item value
@@ -605,17 +642,23 @@ class LinkLensRepository {
 		}
 		$out = [];
 		foreach ($port as $key => $value) {
-			if ($key === 'nbrs') {
+			if ($key === 'nbrs' || in_array($key, self::PORT_LOADED, true)) {
 				continue;
 			}
-			if (in_array($key, self::PORT_TEXT, true)) {
-				$out[$key] = $value === null && $key === 'tagged_vlans' ? null : self::text($value);
+			if ($key === 'tagged_vlans') {
+				$out[$key] = $value === null ? null : self::text($value);
+			}
+			elseif (in_array($key, self::PORT_TEXT, true)) {
+				$out[$key] = self::portText($value);
+			}
+			elseif (in_array($key, self::PORT_NUMBERS, true)) {
+				$out[$key] = is_bool($value) ? (int) $value : self::intOrNull($value);
 			}
 			elseif (is_int($value) || is_float($value) || is_bool($value) || $value === null) {
 				$out[$key] = is_bool($value) ? (int) $value : $value;
 			}
 			elseif (is_string($value)) {
-				$out[$key] = is_numeric($value) ? self::intOrNull($value) : $value;
+				$out[$key] = is_numeric($value) ? self::intOrNull($value) : self::portText($value);
 			}
 		}
 		$out['ifindex'] = $ifindex;
@@ -633,13 +676,20 @@ class LinkLensRepository {
 	private static function cleanNeighbor(array $nbr): array {
 		$out = [];
 		foreach ($nbr as $key => $value) {
+			if (in_array($key, self::NBR_RESOLVED, true)) {
+				continue;
+			}
 			if (in_array($key, self::NBR_TEXT, true)) {
 				if ($value !== null) {
-					$out[$key] = self::text($value);
+					$out[$key] = self::portText($value);
 				}
 			}
+			elseif ($key === 'proto') {
+				// the protocol the neighbor was found by: the template names it for CDP only
+				$out[$key] = $value === 'cdp' ? 'cdp' : 'lldp';
+			}
 			elseif ($key === 'caps') {
-				$out['caps'] = array_values(array_map([self::class, 'text'],
+				$out['caps'] = array_values(array_map([self::class, 'portText'],
 					array_filter(is_array($value) ? $value : [], static fn($v): bool => is_string($v))
 				));
 			}
@@ -659,7 +709,7 @@ class LinkLensRepository {
 	private static function cleanStats(array $json): array {
 		$out = ['v' => 1];
 		foreach (['ports', 'up', 'down', 'admin_down', 'nbr_ports', 'nbrs', 'rows', 'rows_all'] as $key) {
-			$out[$key] = max(0, self::intOrNull($json[$key] ?? 0) ?? 0);
+			$out[$key] = min(self::STAT_MAX, max(0, self::intOrNull($json[$key] ?? 0) ?? 0));
 		}
 		$out['chassis_id'] = self::text($json['chassis_id'] ?? '');
 		$out['sysname'] = self::text($json['sysname'] ?? '');
@@ -667,8 +717,17 @@ class LinkLensRepository {
 		return $out;
 	}
 
-	private static function text($value): string {
-		return is_scalar($value) ? (string) $value : '';
+	/**
+	 * A scalar as text, without control characters (as _text() of the CLI): a CSV of the CLI cannot have a NUL, a
+	 * front panel definition no port name with a tab or a line break (PanelDefinition).
+	 */
+	public static function text($value): string {
+		return is_scalar($value) ? preg_replace('/[\x00-\x1f\x7f]/', '', (string) $value) : '';
+	}
+
+	/** A text of a port or a neighbor: PORT_TEXT_MAX characters at most. */
+	private static function portText($value): string {
+		return mb_substr(self::text($value), 0, self::PORT_TEXT_MAX, 'UTF-8');
 	}
 
 	private static function intOrNull($value): ?int {
@@ -875,6 +934,10 @@ class LinkLensRepository {
 		}
 		if ($hid === null || $hid == $hostid) {
 			$nbr['node'] = self::extNodeId($nbr);
+			if ($hid !== null) {
+				// the switch hears its own frames (a loop): not a device missing in Zabbix
+				$nbr['self'] = true;
+			}
 
 			return $nbr;
 		}
@@ -898,9 +961,9 @@ class LinkLensRepository {
 
 	/**
 	 * Node ids ("x:...", see extNodeId()) of every LLDP neighbor of the hosts in $scope, resolved to a Zabbix host or
-	 * not: the neighbors not in Zabbix that can appear on the map of these hosts (layouts: LayoutStore::redact()).
-	 * With $mac also those of the devices from their MAC address tables ("m:<address>", macDevices(): every address
-	 * listed for a port).
+	 * not: the neighbors not in Zabbix that can appear on the map of these hosts (layouts: LayoutAccess::redact()).
+	 * With $mac also those of the devices from their MAC address tables ("m:<address>", MacTables::devices(): every
+	 * address listed for a port).
 	 *
 	 * @return array  node id => true
 	 */
@@ -938,44 +1001,78 @@ class LinkLensRepository {
 
 	// ------------------------------------------------------------------ nodes and links of the map
 
-	private static function findRemotePort(array $out_hosts, array $local_host, array $local_port, array $nbr): ?array {
+	/**
+	 * The port of the neighbor's host (one of $out_hosts) at the other end of the link that $local_port of
+	 * $local_host has with $nbr, null when it is not found. $indexes: the port indexes of the hosts looked at so far
+	 * (portIndex()), kept by the caller for the next neighbor.
+	 */
+	private static function findRemotePort(array $out_hosts, array $local_host, array $local_port, array $nbr,
+			array &$indexes): ?array {
 		if (!array_key_exists('hostid', $nbr) || !array_key_exists($nbr['hostid'], $out_hosts)) {
 			return null;
 		}
-		$remote = $out_hosts[$nbr['hostid']];
-		$keys = array_filter([self::norm($nbr['port_id'] ?? ''), self::norm($nbr['port_desc'] ?? '')], 'strlen');
-
-		foreach ($remote['ports'] as $rp) {
-			$cand = [self::norm($rp['name'] ?? ''), self::norm($rp['descr'] ?? ''), self::norm($rp['mac'] ?? '')];
-			if (array_intersect($keys, array_filter($cand, 'strlen'))) {
-				return $rp;
-			}
+		$hostid = $nbr['hostid'];
+		if (!array_key_exists($hostid, $indexes)) {
+			$indexes[$hostid] = self::portIndex($out_hosts[$hostid]);
 		}
+		$index = $indexes[$hostid];
 
+		// the port the neighbor names
+		$rp = self::firstPort($index, $index['named'], [self::norm($nbr['port_id'] ?? ''),
+			self::norm($nbr['port_desc'] ?? '')
+		]);
 		// reverse lookup: the remote port that sees us on $local_port
-		$lk = array_filter([self::norm($local_port['name'] ?? ''), self::norm($local_port['descr'] ?? ''),
+		$rp = $rp ?? self::firstPort($index, $index['seen'][(string) $local_host['hostid']] ?? [], [
+			self::norm($local_port['name'] ?? ''), self::norm($local_port['descr'] ?? ''),
 			self::norm($local_port['mac'] ?? '')
-		], 'strlen');
-		foreach ($remote['ports'] as $rp) {
-			foreach ($rp['nbrs'] as $rn) {
-				if (($rn['hostid'] ?? null) == $local_host['hostid']
-						&& array_intersect($lk, [self::norm($rn['port_id'] ?? ''), self::norm($rn['port_desc'] ?? '')])) {
-					return $rp;
-				}
-			}
+		]);
+		if ($rp !== null) {
+			return $rp;
 		}
 
 		// last resort: a locally assigned port ID that is the remote ifIndex (Junos sends "515" by default)
 		$pid = (string) ($nbr['port_id'] ?? '');
-		if (($nbr['port_subtype'] ?? null) == 7 && preg_match('/^\d+$/', $pid)) {
-			foreach ($remote['ports'] as $rp) {
-				if ((string) ($rp['ifindex'] ?? '') === $pid) {
-					return $rp;
+
+		return ($nbr['port_subtype'] ?? null) == 7 && preg_match('/^\d+$/', $pid)
+			? self::firstPort($index, $index['ifindex'], [$pid])
+			: null;
+	}
+
+	/**
+	 * What finds a port of $host from what a neighbor says, read once per host instead of a search through its
+	 * ports for every neighbor: 'ports' (the ports in order), and the place in them of the first port by key:
+	 * 'named' (its name, description or MAC address, normalized), 'seen' (hostid of a neighbor it sees => the port ID
+	 * or port description of that neighbor, normalized), 'ifindex'.
+	 */
+	private static function portIndex(array $host): array {
+		$index = ['ports' => array_values($host['ports']), 'named' => [], 'seen' => [], 'ifindex' => []];
+		foreach ($index['ports'] as $at => $rp) {
+			foreach ([$rp['name'] ?? '', $rp['descr'] ?? '', $rp['mac'] ?? ''] as $text) {
+				$index['named'] += [self::norm($text) => $at];
+			}
+			foreach ($rp['nbrs'] as $rn) {
+				if (isset($rn['hostid'])) {
+					$seen = (string) $rn['hostid'];
+					$index['seen'][$seen] = ($index['seen'][$seen] ?? [])
+						+ [self::norm($rn['port_id'] ?? '') => $at, self::norm($rn['port_desc'] ?? '') => $at];
 				}
+			}
+			$index['ifindex'] += [(string) ($rp['ifindex'] ?? '') => $at];
+		}
+
+		return $index;
+	}
+
+	/** The first port in order that one of $keys names in $places (key => place in $index['ports']), null: none. */
+	private static function firstPort(array $index, array $places, array $keys): ?array {
+		$first = null;
+		foreach ($keys as $key) {
+			if ($key !== '' && array_key_exists($key, $places) && ($first === null || $places[$key] < $first)) {
+				$first = $places[$key];
 			}
 		}
 
-		return null;
+		return $first === null ? null : $index['ports'][$first];
 	}
 
 	/** Nodes (hosts and their neighbors) and links (one per pair of ports, either way round) of the map. */
@@ -996,6 +1093,7 @@ class LinkLensRepository {
 
 		$links = [];
 		$seen_caps = [];
+		$indexes = [];
 		foreach (self::neighbors($out_hosts) as [$host, $port, $nbr]) {
 			if (!array_key_exists($nbr['node'], $nodes)) {
 				$nodes[$nbr['node']] = self::neighborNode($nbr);
@@ -1003,7 +1101,7 @@ class LinkLensRepository {
 			foreach (is_array($nbr['caps'] ?? null) ? $nbr['caps'] : [] as $cap) {
 				$seen_caps[$nbr['node']][$cap] = true;
 			}
-			$rp = self::findRemotePort($out_hosts, $host, $port, $nbr);
+			$rp = self::findRemotePort($out_hosts, $host, $port, $nbr, $indexes);
 			$key = self::linkKey($host, $port, $nbr, $rp);
 			if (!array_key_exists($key, $links)) {
 				$links[$key] = self::link($key, $host, $port, $nbr, $rp);
@@ -1044,6 +1142,8 @@ class LinkLensRepository {
 			'desc' => $nbr['sys_desc'] ?? '',
 			'caps' => $nbr['caps'] ?? [],
 			'chassis_id' => $nbr['chassis_id'] ?? '',
+			// the vendor of a chassis ID that is a MAC address
+			'vendor' => Oui::label($nbr['chassis_id'] ?? ''),
 			'proto' => $nbr['proto'] ?? 'lldp'
 		];
 	}
@@ -1095,9 +1195,50 @@ class LinkLensRepository {
 	/**
 	 * Link aggregation and spanning tree state of the ends of a link (template 7.0-11), only what is known: "lag"
 	 * ("Po1", or "Po1 / ae0" when the ends name it differently) and "stp" ('blocking' when an end does not forward:
-	 * the link is a standby path of the spanning tree).
+	 * the link is a standby path of the spanning tree); "mismatch" (mismatch(), template 7.0-19) when the ends differ;
+	 * "mtu" (template 7.0-19): [a, b], the MTU of both ends when both are known, for reference only (devices report the
+	 * largest frame or packet they take, by vendor 1500 to 10000 by default: a difference is no fault).
 	 */
 	private static function linkDetails(array $port, ?array $rp): array {
+		$out = self::linkLagStp($port, $rp);
+		$mismatch = $rp !== null ? self::mismatch($port, $rp) : [];
+		if ($mismatch) {
+			$out['mismatch'] = $mismatch;
+		}
+		$mtus = [$port['mtu'] ?? null, $rp['mtu'] ?? null];
+		if ($rp !== null && count(array_filter($mtus, static fn($m): bool => is_int($m) && $m >= PortDetails::MTU_MIN)) == 2) {
+			$out['mtu'] = $mtus;
+		}
+
+		return $out;
+	}
+
+	/**
+	 * What differs at the two ends of a link that is up at both (both ends are ports of hosts of the map):
+	 * ['speed' => [a, b] (bps), 'duplex' => [a, b] ('half' | 'full')], only those that differ. A different speed: a
+	 * device between them that does not send LLDP (a media converter, an unmanaged switch) or a port that reports a
+	 * wrong speed; a different duplex: a duplex mismatch (auto-negotiation at one end only). As mismatch() of
+	 * cli/linklens_cli.py.
+	 */
+	public static function mismatch(array $a, array $b): array {
+		if (($a['oper'] ?? null) !== 1 || ($b['oper'] ?? null) !== 1) {
+			return [];
+		}
+		$out = [];
+		[$sa, $sb] = [$a['speed'] ?? null, $b['speed'] ?? null];
+		if (is_numeric($sa) && is_numeric($sb) && $sa > 0 && $sb > 0 && (float) $sa != (float) $sb) {
+			$out['speed'] = [$sa, $sb];
+		}
+		[$da, $db] = [$a['duplex'] ?? null, $b['duplex'] ?? null];
+		if (is_string($da) && is_string($db) && $da !== $db) {
+			$out['duplex'] = [$da, $db];
+		}
+
+		return $out;
+	}
+
+	/** "lag" and "stp" of linkDetails(). */
+	private static function linkLagStp(array $port, ?array $rp): array {
 		$out = [];
 		$lags = array_values(array_unique(array_filter([$port['lag'] ?? null, $rp['lag'] ?? null], 'is_string')));
 		if ($lags) {

@@ -4,18 +4,13 @@
 
 namespace Modules\LinkLens\Actions;
 
-use CRoleHelper;
 use Modules\LinkLens\Lib\{Access, I18n, LayoutStore, UserError};
 
-class LinkLensLayoutDelete extends JsonAction {
+/** POST (CSRF protected): delete a shared layout. Requires "Create and edit maps"; only its owner or a Super admin. */
+class LinkLensLayoutDelete extends LayoutChangeAction {
 
 	protected function checkInput(): bool {
 		return $this->validateJsonInput(['name' => 'required|string|not_empty']);
-	}
-
-	protected function checkPermissions(): bool {
-		return parent::checkPermissions()
-			&& $this->checkAccess(CRoleHelper::ACTIONS_EDIT_MAPS);
 	}
 
 	protected function doAction(): void {
@@ -25,10 +20,7 @@ class LinkLensLayoutDelete extends JsonAction {
 				: ['error' => ['messages' => [I18n::t('Cannot delete layout file.')]]];
 		}
 		catch (\Throwable $e) {
-			$output = ['error' => [
-				'code' => $e instanceof UserError && $e->getCode() == 403 ? 'forbidden' : 'error',
-				'messages' => [UserError::publicMessage($e)]
-			]];
+			$output = ['error' => ['code' => self::errorCode($e), 'messages' => [UserError::publicMessage($e)]]];
 		}
 
 		$this->respondJson($output);

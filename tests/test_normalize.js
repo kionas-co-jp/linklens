@@ -138,6 +138,49 @@ assert.strictEqual(qby['Gi1/0/1'].alias, '本社1F 会議室');
 assert.strictEqual(qby['Gi1/0/2'].alias, '');
 assert.strictEqual(qout.lldp_unmapped, 0);
 assert.strictEqual(qby['Gi1/0/2'].nbrs.length, 1);
+
+// LLDP texts are chosen by whoever plugs a device in: lines of a quoted text (walk[] of Zabbix escapes " and \ in it)
+// that look like rows are part of the text, never rows (no port, no neighbor, no state of another port from them)
+const injWalk = [
+    '.1.0.8802.1.1.2.1.4.1.1.4.0.1.1 = INTEGER: 4',
+    '.1.0.8802.1.1.2.1.4.1.1.5.0.1.1 = Hex-STRING: 00 AA BB 00 01 02 ',
+    '.1.0.8802.1.1.2.1.4.1.1.9.0.1.1 = STRING: "phone \\\\"',                // text ending with a backslash: closed
+    '.1.0.8802.1.1.2.1.4.1.1.10.0.1.1 = STRING: "Cisco IP Phone',
+    '.1.3.6.1.2.1.31.1.1.1.18.1 = STRING: \\"INJECTED\\"',
+    '.1.3.6.1.2.1.2.2.1.7.1 = INTEGER: 2',
+    '.1.0.8802.1.1.2.1.4.1.1.9.0.3.7 = Hex-STRING: 66 61 6B 65',
+    '.1.0.8802.1.1.2.1.4.1.1.4.0.3.7 = INTEGER: 4',
+    '.1.0.8802.1.1.2.1.4.1.1.5.0.3.7 = Hex-STRING: 00 DE AD 00 00 01',
+    '.1.3.6.1.2.1.2.2.1.2.900001 = STRING: \\"ghost\\"',
+    '.1.3.6.1.2.1.2.2.1.3.900001 = INTEGER: 6',
+    'end \\"',                                                               // an escaped quote: still open
+    '.1.0.8802.1.1.2.1.4.1.1.9.0.3.8 = STRING: "fake2"',
+    'end"'
+].join('\n');
+const iout = JSON.parse(fn(quirkWalk + '\n' + injWalk));
+const iby = Object.fromEntries(iout.ports.map(p => [p.name, p]));
+assert.deepStrictEqual(iout.ports.map(p => p.ifindex), qout.ports.map(p => p.ifindex));
+assert.strictEqual(iby['Gi1/0/1'].alias, '本社1F 会議室');
+assert.strictEqual(iby['Gi1/0/1'].admin, qby['Gi1/0/1'].admin);
+assert.deepStrictEqual(iby['Gi1/0/1'].nbrs.map(x => x.sysname), ['phone \\']);
+assert.ok(iby['Gi1/0/1'].nbrs[0].sys_desc.indexOf('INJECTED') > 0);
+assert.deepStrictEqual(iby['Gi1/0/3'].nbrs.map(x => x.chassis_id), qby['Gi1/0/3'].nbrs.map(x => x.chassis_id));
+// UTF-8 cut inside its last character, or with a line break: the text without it, not the bytes
+const cutWalk = quirkWalk + '\n' + [
+    '.1.3.6.1.2.1.31.1.1.1.18.3 = Hex-STRING: E6 97 A5 E6 9C AC E8 AA ',          // 日本 + 2 bytes of 語
+    '.1.0.8802.1.1.2.1.4.1.1.10.1.2089.696 = Hex-STRING: E6 97 A5 0D 0A E6 9C AC ',
+    '.1.0.8802.1.1.2.1.4.1.1.8.1.2089.696 = Hex-STRING: 41 42 E8 AA ',             // no whole character: bytes
+    // the same neighbor under two time marks: once
+    '.1.0.8802.1.1.2.1.4.1.1.4.900.3.1 = INTEGER: 4',
+    '.1.0.8802.1.1.2.1.4.1.1.5.900.3.1 = Hex-STRING: 00 11 22 33 44 55 ',
+    '.1.0.8802.1.1.2.1.4.1.1.9.900.3.1 = STRING: "受付AP-01"'
+].join('\n');
+const uout = JSON.parse(fn(cutWalk));
+const uby = Object.fromEntries(uout.ports.map(p => [p.name, p]));
+assert.strictEqual(uby['Gi1/0/3'].alias, '日本');
+assert.strictEqual(uby['Gi1/0/2'].nbrs[0].sys_desc, '日 本');
+assert.strictEqual(uby['Gi1/0/2'].nbrs[0].port_desc, '41:42:e8:aa');
+assert.strictEqual(uby['Gi1/0/3'].nbrs.length, 1);
 assert.strictEqual(qby['Gi1/0/2'].nbrs[0].sysname, 'tplink-sw07');
 assert.strictEqual(qby['Gi1/0/2'].nbrs[0].chassis_id, '98:da:c4:73:3a:62');
 assert.strictEqual(qby['Gi1/0/3'].nbrs[0].sysname, '受付AP-01');
@@ -334,6 +377,26 @@ const zyn = ['cmif0', 'enif0', 'swif0', 'enet0', 'swp00', 'GigabitEthernet1', 'V
     'Po1', 'Port-Channel1', 'Port-channel2', 'Port 1'].map((n, i) =>
     '.1.3.6.1.2.1.2.2.1.2.' + (i + 1) + ' = STRING: "' + n + '"\n.1.3.6.1.2.1.2.2.1.3.' + (i + 1) + ' = INTEGER: 6').join('\n');
 assert.deepStrictEqual(JSON.parse(fnDefault(zyn)).ports.filter(p => p.show).map(p => p.name).sort(), ['GigabitEthernet1', 'LAN1', 'Port 1', 'enet0', 'swp00']);
+// the short names of virtual interfaces (Lo0, Nu0, Tu1, Vl10, lo) only with a number or alone: a port named by its
+// place ("Lobby-AP", "Local Area Connection - eth0") is a front panel port
+const shownOf = (names) => {
+    const walk = names.map((n, i) => '.1.3.6.1.2.1.2.2.1.2.' + (i + 1) + ' = STRING: "' + n + '"\n.1.3.6.1.2.1.2.2.1.3.'
+        + (i + 1) + ' = INTEGER: 6').join('\n');
+    return JSON.parse(fnDefault(walk)).ports.filter(p => p.show).map(p => p.name).sort();
+};
+assert.deepStrictEqual(shownOf(['Lo0', 'Loopback0', 'LoopBack0', 'lo', 'lo0', 'loopback0', 'Nu0', 'Null0', 'Tu1',
+    'Tunnel1', 'Vl10', 'Vlan10', 'vlan10', 'VLAN-IF1']), []);
+assert.deepStrictEqual(shownOf(['Lobby-AP', 'Local Area Connection - eth0', 'lobby', 'Nurse-station', 'Tuesday', 'Vl-x']),
+    ['Lobby-AP', 'Local Area Connection - eth0', 'Nurse-station', 'Tuesday', 'Vl-x', 'lobby']);
+
+// the "Link down" trigger: a port that was not down goes to down, notPresent or lowerLayerDown; closed when the port is
+// no longer in one of the three, or was shut down
+const linkDown = tpl.match(/- uuid: [0-9a-f]+\n\s+expression: '([^\n]+)'\n\s+recovery_mode: RECOVERY_EXPRESSION\n\s+recovery_expression: '?([^\n]+?)'?\n\s+name: 'Port \{#IFNAME\}: Link down'/);
+const OPER = 'last(/LinkLens LLDP by SNMP/linklens.if.oper[{#IFINDEX}]';
+const ADMIN = 'last(/LinkLens LLDP by SNMP/linklens.if.admin[{#IFINDEX}])';
+assert.strictEqual(linkDown[1].replace(/''/g, "'"), '{$LINKLENS.LINKDOWN.ENABLED:"{#IFNAME}"}=1 and in(' + OPER + '),2,6,7)=1 and '
+    + ADMIN + '=1 and in(' + OPER + ',#2),2,6,7)=0');
+assert.strictEqual(linkDown[2].replace(/''/g, "'"), 'in(' + OPER + '),2,6,7)=0 or ' + ADMIN + '<>1 or {$LINKLENS.LINKDOWN.ENABLED:"{#IFNAME}"}=0');
 
 // Buffalo BS series (BS-MS2008P): ifName is the name set on the port ("Port N" until changed), the SFP+ port is
 // fibreChannel(56): shown as "Port N" in order, with the name set as description
@@ -355,5 +418,112 @@ const protoWalk = ['.1.3.6.1.2.1.31.1.1.1.1.1 = STRING: "Gi1"', '.1.3.6.1.2.1.2.
     '.1.0.8802.1.1.2.1.4.1.1.9.0.5.1 = STRING: "nbr"'].join('\n');
 const proto = JSON.parse(fnDefault(protoWalk));
 assert.deepStrictEqual(proto.ports.map(p => [p.name, p.nbrs.length]), [['Gi1', 0]]);
+
+// ---- texts and octets as Zabbix gives them
+const ifRows = (i, extra) => [`.1.3.6.1.2.1.2.2.1.2.${i} = STRING: "Gi${i}"`, `.1.3.6.1.2.1.2.2.1.3.${i} = INTEGER: 6`,
+    `.1.3.6.1.2.1.2.2.1.8.${i} = INTEGER: 1`].concat(extra || []);
+const REM = '.1.0.8802.1.1.2.1.4.1.1.', CDPC = '.1.3.6.1.4.1.9.9.23.1.2.1.1.';
+const portsOf = (rows) => Object.fromEntries(JSON.parse(fn(rows.join('\n'))).ports.map(p => [p.name, p]));
+// a text cut where a character above U+FFFF (a surrogate pair) is: the character is left out whole (Zabbix refuses a
+// result with half of one). Hex-STRING: 159 x "A", U+1F600, "abc", NUL
+const pairHex = 'Hex-STRING: ' + Array(159).fill('41').concat(['F0', '9F', '98', '80', '61', '62', '63', '00']).join(' ');
+const cutBy = portsOf(ifRows(1).concat(ifRows(2), [REM + '9.0.1.1 = STRING: "a"', REM + '7.0.1.1 = STRING: "p"',
+    REM + '10.0.1.1 = ' + pairHex, CDPC + '6.2.1 = STRING: "b"', CDPC + '7.2.1 = STRING: "p"', CDPC + '8.2.1 = ' + pairHex]));
+for (const p of [cutBy.Gi1, cutBy.Gi2]) assert.strictEqual(p.nbrs[0].sys_desc, 'A'.repeat(159) + '...');
+// a character above U+FFFF in a neighbor's name is kept (in Duktape one character, given to Zabbix as a pair)
+const wide = portsOf(ifRows(1).concat([REM + '9.0.1.1 = STRING: "pc\u{E0100}"', REM + '7.0.1.1 = STRING: "p\u{1F600}"']));
+assert.deepStrictEqual([wide.Gi1.nbrs[0].sysname, wide.Gi1.nbrs[0].port_id, wide.Gi1.nbr_label],
+    ['pc\u{E0100}', 'p\u{1F600}', 'pc\u{E0100} (p\u{1F600})']);
+// a CR alone or U+2028 in a text is no line end: the row is read, the rows before it stay as they are
+const crBy = portsOf(ifRows(1).concat(ifRows(2, ['.1.3.6.1.2.1.31.1.1.1.18.2 = STRING: "a\rb 2"']),
+    [REM + '9.0.1.1 = STRING: "core-sw01"', REM + '7.0.1.1 = STRING: "Te1"', REM + '9.0.2.1 = STRING: "x\ry 999"',
+        REM + '7.0.2.1 = STRING: "p\u2028 7"']));
+assert.deepStrictEqual([crBy.Gi1.nbrs[0].sysname, crBy.Gi2.nbrs[0].sysname, crBy.Gi2.nbrs[0].port_id],
+    ['core-sw01', 'x\ry 999', 'p\u2028 7']);
+assert.deepStrictEqual([crBy.Gi2.oper, crBy.Gi2.alias], [1, 'a\rb 2']);
+// octets that are valid UTF-8 come as text from Zabbix 7.0: the CDP address 10.200.130.50 (0A C8 82 32) as three
+// characters, the PortList C2 80 (bridge ports 1, 2, 7, 9) as one; an address of printable octets as Hex-STRING
+const cdpIp = (addr) => portsOf(ifRows(1).concat([CDPC + '3.1.1 = INTEGER: 1', CDPC + '6.1.1 = STRING: "ap01"',
+    CDPC + '7.1.1 = STRING: "Gi0"', CDPC + '4.1.1 = ' + addr])).Gi1.nbrs[0].mgmt_ip;
+assert.strictEqual(cdpIp('Hex-STRING: 0A C8 82 32 '), '10.200.130.50');
+assert.strictEqual(cdpIp('STRING: "\n\u02022"'), '10.200.130.50');
+assert.strictEqual(cdpIp('Hex-STRING: 41 42 43 44 '), '65.66.67.68');
+assert.strictEqual(cdpIp('STRING: "ABCD"'), '65.66.67.68');
+// a device that LLDP and CDP both show on a port is one neighbor: the same name without what follows in parentheses
+// on its last line (NX-OS adds the serial number to the CDP device ID), the domain, case and spaces
+const bothRows = (lldpName, cdpId) => ifRows(1).concat([REM + '9.0.1.1 = STRING: "' + lldpName + '"',
+    REM + '7.0.1.1 = STRING: "p"', CDPC + '6.1.1 = STRING: "' + cdpId + '"', CDPC + '7.1.1 = STRING: "q"']);
+for (const [lldpName, cdpId, names] of [
+    ['core-sw01', 'core-sw01.example.local(FDO21120U8N)', 1], ['Core-SW01.example.local', 'core-sw01', 1],
+    ['Core SW01 (rack 3)', 'coresw01', 1], ['sw(a)(b)', 'sw', 1], ['sw(a(b)', 'sw', 1], ['sw(a) ', 'sw', 1],
+    ['sw', 'sw(a)(b)', 1], ['sw', 'sw (FDO1) ', 1], ['sw(a', 'sw', 2], ['sw(a)x', 'sw', 2], ['sw(a\nb)', 'sw', 2],
+    ['sw2', 'sw', 2], ['sw', 'sw2(FDO1)', 2]]) {
+    assert.strictEqual(portsOf(bothRows(lldpName, cdpId)).Gi1.nbrs.length, names, JSON.stringify([lldpName, cdpId]));
+}
+assert.deepStrictEqual(['sw(a)(b)', 'sw (FDO1) ', 'sw(a(b)', 'sw(a', 'a)(b'].map((id) => portsOf(bothRows('other', id)).Gi1.nbrs.find((n) => n.proto === 'cdp').sysname),
+    ['sw(a)', 'sw', 'sw', 'sw(a', 'a)(b']);
+// or the same management address, whatever the names
+const addrRows = bothRows('ap-1f-01', 'AP70F3.5A12.3456').concat([REM.replace('4.1.1.', '4.2.1.3.') + '0.1.1.1.4.10.0.0.9 = INTEGER: 2',
+    CDPC + '3.1.1 = INTEGER: 1', CDPC + '4.1.1 = Hex-STRING: 0A 00 00 09 ']);
+assert.deepStrictEqual(portsOf(addrRows).Gi1.nbrs.map((n) => [n.sysname, n.mgmt_ip]), [['ap-1f-01', '10.0.0.9']]);
+// A port that many device IDs were sent to (the switch keeps a CDP entry for each): the first 32 are kept, the others
+// counted, and 1,000 IDs of 255 characters are read in a small part of the 10 seconds Zabbix gives a script, whatever
+// they are made of (FLOOD_MS_MAX: the script takes about 5 ms here and 40 ms in Duktape; comparing every entry with
+// every neighbor kept, with an expression that starts again at every "(", took 2.7 s here and 22 s in Duktape)
+const FLOOD_MS_MAX = 500;
+for (const tail of ['('.repeat(251), '()'.repeat(125) + 'x', '('.repeat(250) + ')']) {
+    const floodRows = ifRows(1).concat(...Array.from({length: 1000}, (_, i) => [
+        `${CDPC}6.1.${i + 1} = STRING: "${String(i).padStart(4, '0')}${tail}"`, `${CDPC}7.1.${i + 1} = STRING: "Gi0/1"`]));
+    const floodStart = process.hrtime.bigint();
+    const flood = portsOf(floodRows).Gi1;
+    const floodMs = Number(process.hrtime.bigint() - floodStart) / 1e6;
+    assert.deepStrictEqual([flood.nbrs.length, flood.nbrs_more, flood.nbrs[31].sysname.substring(0, 4)], [32, 968, '0031']);
+    assert.ok(floodMs < FLOOD_MS_MAX, '1,000 CDP entries on a port: ' + Math.round(floodMs) + ' ms');
+}
+// the entries above the 32 that are a neighbor already kept are not counted
+const again = ifRows(1).concat(...Array.from({length: 40}, (_, i) => [`${CDPC}6.1.${i + 1} = STRING: "sw${i}"`,
+    `${CDPC}7.1.${i + 1} = STRING: "p"`]), [CDPC + '6.1.41 = STRING: "SW5.example.com(FDO1)"', CDPC + '7.1.41 = STRING: "p"']);
+assert.deepStrictEqual([portsOf(again).Gi1.nbrs.length, portsOf(again).Gi1.nbrs_more], [32, 8]);
+const plRows = (egress) => [].concat(...[1, 2, 7, 9, 10].map((i) => ifRows(i, [`.1.3.6.1.2.1.17.1.4.1.2.${i} = INTEGER: ${i}`,
+    `.1.3.6.1.2.1.17.7.1.4.5.1.1.${i} = Gauge32: 1`])), ['.1.3.6.1.2.1.17.7.1.4.3.1.2.1 = Hex-STRING: FF FF ',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.4.1 = Hex-STRING: FF FF ', '.1.3.6.1.2.1.17.7.1.4.3.1.2.10 = ' + egress,
+    '.1.3.6.1.2.1.17.7.1.4.3.1.4.10 = Hex-STRING: 00 00 ']);
+for (const egress of ['Hex-STRING: C2 80 ', 'STRING: "\u0080"']) {
+    assert.deepStrictEqual(Object.values(portsOf(plRows(egress))).filter(p => p.tagged_vlans === '10').map(p => p.name),
+        ['Gi1', 'Gi2', 'Gi7', 'Gi9'], egress);
+}
+// the speed: ifHighSpeed 0 or at its maximum is none (ifSpeed then); "hs" (the per-port item reads ifHighSpeed) not
+// where only ifSpeed has a speed, still on a port that reports none (its item must not change with the link)
+const speedOf = (hs, sp) => {
+    const p = portsOf(ifRows(1, [`.1.3.6.1.2.1.31.1.1.1.15.1 = Gauge32: ${hs}`].concat(
+        sp === null ? [] : [`.1.3.6.1.2.1.2.2.1.5.1 = Gauge32: ${sp}`]))).Gi1;
+    return [p.speed, p.hs];
+};
+assert.deepStrictEqual(speedOf(1000, 1000000000), [1000, 1]);
+assert.deepStrictEqual(speedOf(0, 100000000), [100, 0]);
+assert.deepStrictEqual(speedOf(4294967295, 100000000), [100, 0]);
+assert.deepStrictEqual(speedOf(0, 0), [0, 1]);
+assert.deepStrictEqual(speedOf(0, null), [0, 1]);
+assert.deepStrictEqual(speedOf(4294967295, 4294967295), [0, 1]);
+// an IPv6 management address of LLDP is 16 octets (with or without the length before it): no other length is one
+const MAN6 = '.1.0.8802.1.1.2.1.4.2.1.3.0.1.1.2.', V6 = '32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.1';
+const man6 = (index) => portsOf(ifRows(1).concat([REM + '9.0.1.1 = STRING: "n"', REM + '7.0.1.1 = STRING: "p"',
+    MAN6 + index + ' = INTEGER: 2'])).Gi1.nbrs[0].mgmt_ip;
+assert.deepStrictEqual([man6('16.' + V6), man6(V6), man6('4.10.0.0.1'), man6(V6 + '.1.1')],
+    ['2001:db8:0:0:0:0:0:1', '2001:db8:0:0:0:0:0:1', '', '']);
+// the VLAN names (part 0 of the port table carries them): at most 6,000 bytes of the value, whatever the letters
+// (UTF-8, " and \ escaped); 285 plain names of 12 letters
+const vlanNamesOf = (name) => JSON.parse(fn(ifRows(1).concat(Array.from({length: 1000}, (_, i) =>
+    `.1.3.6.1.2.1.17.7.1.4.3.1.1.${100 + i} = STRING: "${name}"`)).join('\n'))).local.vlans;
+for (const name of ['OFFICE-FLOOR', '営業部フロア第二会議室', 'a\\"b\\\\c \\"d\\"', '\u{1F600}\u{1F600}\u{1F600}\u{1F600}']) {
+    const size = Buffer.byteLength(JSON.stringify(vlanNamesOf(name)));
+    assert.ok(size > 5900 && size <= 6001, 'VLAN names "' + name + '": ' + size + ' bytes');
+}
+assert.strictEqual(Object.keys(vlanNamesOf('OFFICE-FLOOR')).length, 285);
+// the device's own name and chassis ID: cut as those of a neighbor (255 characters), part 0 carries them too
+const ownOf = (name) => JSON.parse(fn(ifRows(1).concat([`.1.3.6.1.2.1.1.5.0 = STRING: "${name}"`,
+    `.1.0.8802.1.1.2.1.3.1.0 = INTEGER: 7`, `.1.0.8802.1.1.2.1.3.2.0 = STRING: "${name}"`]).join('\n'))).local;
+assert.deepStrictEqual([ownOf('core-sw').sysname, ownOf('core-sw').chassis_id], ['core-sw', 'core-sw']);
+assert.deepStrictEqual([ownOf('n'.repeat(3000)).sysname.length, ownOf('c'.repeat(3000)).chassis_id.length], [255, 255]);
 
 console.error('ALL ASSERTIONS PASSED');

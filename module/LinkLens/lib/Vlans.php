@@ -37,7 +37,8 @@ class Vlans {
 			if ($tagged !== null) {
 				$known = true;
 				if (is_string($tagged) || is_int($tagged)) {
-					$spans = array_merge($spans, self::spans((string) $tagged));
+					// merged port by port: the spans kept are those of the host, not of every port
+					$spans = self::mergeSpans(array_merge($spans, self::spans((string) $tagged)));
 				}
 			}
 		}
@@ -82,18 +83,6 @@ class Vlans {
 			}
 			else {
 				$out[++$last] = [$from, $to];
-			}
-		}
-
-		return $out;
-	}
-
-	/** VLAN IDs of ranges as the template writes them ("10,20,30-40"): each once, ascending, from 1 to MAX. */
-	public static function ids(string $ranges): array {
-		$out = [];
-		foreach (self::spans($ranges) as [$from, $to]) {
-			for ($v = $from; $v <= $to; $v++) {
-				$out[] = $v;
 			}
 		}
 

@@ -6,6 +6,8 @@
  * @var array $data
  */
 
+// the host groups / hosts the page shows: moved by linklens.js into the bar of the search box, applied when changed
+// (filter_set=1 with the ids keeps them in the user's profile)
 $filter_form = (new CForm('get'))
 	->setName('linklens_filter')
 	->addVar('action', 'linklens.view')
@@ -29,7 +31,7 @@ $filter_form->addItem(
 						'enrich_parent_groups' => true
 					]
 				]
-			]))->setWidth(ZBX_TEXTAREA_FILTER_STANDARD_WIDTH)
+			]))->setWidth(ZBX_TEXTAREA_MEDIUM_WIDTH)
 		]))->addClass('pm-filter-field'),
 		(new CDiv([
 			new CLabel(_('Hosts'), 'hostids__ms'),
@@ -49,24 +51,7 @@ $filter_form->addItem(
 						'dstfld1' => 'hostids_'
 					]
 				]
-			]))->setWidth(ZBX_TEXTAREA_FILTER_STANDARD_WIDTH)
-		]))->addClass('pm-filter-field'),
-		(new CDiv([
-			// empty label: keeps the buttons on the first input line when a multiselect grows
-			(new CSpan(NBSP()))
-				->addClass('pm-filter-label-spacer')
-				->setAttribute('aria-hidden', 'true'),
-			(new CDiv([
-				// unnamed: a named submit button would add its (translated) caption to the URL ("filter_apply=Apply");
-				// the hidden filter_set=1 marks the request as a filter update
-				new CSubmitButton(_('Apply')),
-				(new CRedirectButton(_('Reset'),
-					(new CUrl('zabbix.php'))
-						->setArgument('action', 'linklens.view')
-						->setArgument('filter_rst', 1)
-						->getUrl()
-				))->addClass(ZBX_STYLE_BTN_ALT)
-			]))->addClass('pm-filter-buttons')
+			]))->setWidth(ZBX_TEXTAREA_MEDIUM_WIDTH)
 		]))->addClass('pm-filter-field')
 	]))->addClass('pm-filter')
 );

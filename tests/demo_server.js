@@ -5,8 +5,7 @@
  *
  * The demo page has no Zabbix: the whole mock model (tests/mock_env.py) is in the page, and this script answers the
  * views of the module's actions from it, with the same results as the server (LinkLensViews.php, EndpointFinder,
- * PathTrace, Discovery). tests/test_find.py compares the find / path / discovery parts with the PHP and Python
- * implementations. The views of the Pro features are added by tests/demo_server_pro.js where the page has it.
+ * Discovery). tests/test_find.py compares the find / discovery parts with the PHP and Python implementations. The views of the Pro features are added by tests/demo_server_pro.js where the page has it.
  *
  * linklens.js calls create(core) when its config has demoData (core: the model and the parts of the page the views
  * share with it, see demo() of linklens.js). Not a module asset: only the demo page loads it.
@@ -14,13 +13,18 @@
 window.LinkLensDemoServer = (function () {
 	'use strict';
 
-	// ------------------------------------------------------------------ addresses, find / path (as the server)
+	// ------------------------------------------------------------------ addresses, find (as the server)
 	const ipNum = (ip) => {
 		const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip == null ? '' : ip));
 		return !m || m.slice(1).some((x) => +x > 255) ? null : ((+m[1] << 24) | (+m[2] << 16) | (+m[3] << 8) | +m[4]) >>> 0;
 	};
 	const numIp = (n) => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
-	const network = (n, len) => (len === 0 ? 0 : (n & (0xffffffff << (32 - len))) >>> 0);
+	// an address a device can be monitored at (as Discovery::hostAddress): no leading zeros, not 0.0.0.0/8, loopback,
+	// link-local, multicast, reserved or broadcast
+	const hostAddress = (ip) => {
+		const n = ipNum(ip);
+		return n !== null && numIp(n) === ip && ![0, 127].includes(n >>> 24) && n >>> 24 < 224 && n >>> 16 !== 0xa9fe;
+	};
 	const macHex = (s) => { const h = String(s == null ? '' : s).toLowerCase().replace(/[^0-9a-f]/g, ''); return h.length === 12 ? h : ''; };
 
 	// what a search text is: ['ip', address], ['ipprefix', '10.1.'], ['mac', 4 to 12 hex digits] or ['name', text]
@@ -64,100 +68,16 @@ window.LinkLensDemoServer = (function () {
 	// the hosts the user of the demo page has no write permission to (?readonly=<hostid>,...): the others are "editable"
 	const READONLY = new Set((new URLSearchParams(location.search).get('readonly') || '').split(',').filter(Boolean));
 
-	const ROUTE_PROTOCOLS = {2: 'connected', 3: 'static', 8: 'RIP', 9: 'IS-IS', 13: 'OSPF', 14: 'BGP', 16: 'EIGRP'};
-
-	// PathTrace::trace(): addrs {hostid: [[ifIndex, address, prefix length]]}, routes {hostid: {r: [[next hop, ifIndex,
-	// protocol, type, [prefix, ...]]], trunc}}
-	function tracePath(addrs, routes, src, dst) {
-		const hids = Object.keys(addrs).sort((a, b) => a - b), owner = new Map(), subnets = new Map();
-		hids.forEach((hid) => addrs[hid].forEach(([ifindex, ip, len]) => {
-			if (!owner.has(ip)) owner.set(ip, [hid, ifindex]);
-			if (len >= 1 && len <= 31) {
-				if (!subnets.has(hid)) subnets.set(hid, []);
-				subnets.get(hid).push([network(ipNum(ip), len), len, ifindex, ip]);
-			}
-		}));
-		const connected = (hid, ip) => {
-			let best = null;
-			(subnets.get(hid) || []).forEach((s) => { if (network(ip, s[1]) === s[0] && (best === null || s[1] > best[1])) best = s; });
-			return best;
-		};
-		const sorted = {};
-		const route = (hid, ip) => {
-			if (!sorted[hid]) {
-				const list = [];
-				routes[hid].r.forEach((group, g) => group[4].forEach((prefix) => {
-					const [net, len] = String(prefix).split('/');
-					if (ipNum(net) !== null && /^\d+$/.test(len || '') && +len <= 32) list.push([ipNum(net), +len, g]);
-				}));
-				sorted[hid] = list.sort((a, b) => (b[1] - a[1]) || (a[2] - b[2]));
-			}
-			let found = null, same = 0;
-			for (const [net, len, g] of sorted[hid]) {
-				if (found !== null && len < found[1]) break;
-				if (network(ip, len) === net) { found = found || [net, len, g]; same++; }
-			}
-			if (found === null) return null;
-			const group = routes[hid].r[found[2]];
-			return [group[0], group[1], group[2], group[3], numIp(found[0]) + '/' + found[1], same];
-		};
-		const out = {status: 'ok', hops: [], gateways: 1, next: ''};
-		const s = ipNum(src), d = ipNum(dst);
-		let start = owner.get(src) || null;
-		if (start === null) {
-			const cands = [];
-			subnets.forEach((list, hid) => {
-				const c = connected(hid, s);
-				if (c !== null) cands.push([-c[1], routes[hid] ? 0 : 1, ipNum(c[3]), hid, c[2]]);
-			});
-			if (!cands.length) { out.status = 'no_source'; return out; }
-			cands.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]) || (a[3] - b[3]) || (a[4] - b[4]));
-			out.gateways = cands.filter((c) => c[0] === cands[0][0]).length;
-			start = [cands[0][3], cands[0][4]];
-		}
-		let [hostid, inIf] = start, inIp = src, firstHop = true;
-		const seen = new Set();
-		for (;;) {
-			if (seen.has(hostid) || out.hops.length >= 32) { out.status = 'loop'; break; }
-			seen.add(hostid);
-			const hop = {hostid, in_ifindex: inIf, in_ip: firstHop ? '' : inIp, out_ifindex: null, next: '', prefix: '', proto: '',
-				via: 'local', ecmp: 1, partial: false};
-			firstHop = false;
-			out.hops.push(hop);
-			if (owner.has(dst) && owner.get(dst)[0] === hostid) break;
-			const c = connected(hostid, d);
-			if (c !== null) {
-				Object.assign(hop, {out_ifindex: c[2], prefix: numIp(c[0]) + '/' + c[1], proto: 'connected', via: 'connected'});
-				break;
-			}
-			if (!routes[hostid]) { out.status = 'no_table'; break; }
-			hop.partial = routes[hostid].trunc > 0;
-			const r = route(hostid, d);
-			if (r === null) { out.status = 'no_route'; break; }
-			Object.assign(hop, {out_ifindex: r[1] || null, next: r[0], prefix: r[4], proto: ROUTE_PROTOCOLS[r[2]] || String(r[2]),
-				via: r[0] === '' ? 'connected' : 'route', ecmp: r[5]});
-			if (r[3] === 2 || r[3] === 5) { out.status = 'blackhole'; break; }
-			if (r[0] === '') break;
-			const next = owner.get(r[0]) || null;
-			if (next === null) { out.status = 'unmonitored'; out.next = r[0]; break; }
-			if (hop.out_ifindex === null) {
-				// a recursive route (ifIndex 0): the interface in the network of the next hop
-				const via = connected(hostid, ipNum(r[0]));
-				hop.out_ifindex = via ? via[2] : null;
-			}
-			inIp = r[0];
-			[hostid, inIf] = next;
-		}
-		return out;
-	}
-
 	// ------------------------------------------------------------------ the views
 	// core: see demo() of linklens.js. Returns the views by name (as api() of linklens.js asks for them).
 	function create(core) {
 		const {model, tr, natCmp, portState, portUtil, rowsOfHost, searchText, sortValue, cmpValues, FACE_PAGE_SIZES,
 			LIST_PAGE_SIZES} = core;
+		// the vendor of the demo data (Oui::label() in English): "Locally administered" in the language of the page
+		const vendorText = (v) => (v === 'Locally administered' ? tr('Locally administered') : v);
 
 		const views = {
+			vendorText,
 			inScope: (hostid) => model().hosts.some((h) => String(h.hostid) === String(hostid)),
 
 			// one page of rows as Paging::of() (PHP): {rows, page, size} with the size one of sizes (else def)
@@ -275,7 +195,7 @@ window.LinkLensDemoServer = (function () {
 				return {nodes: model().nodes, links: model().links, bound, truncated: !!model().truncated,
 					limit: model().limit || 1000, hosts: hosts.map((h) => ({hostid: h.hostid, host: h.host, name: h.name, ip: h.ip,
 						problem: h.ports.some((p) => p.problem), error: h.error, vlans: h.vlans == null ? null : h.vlans,
-						vlan_names: (h.local && h.local.vlans) || {}, device: h.device || null})), problems, problem_list: problemList,
+						vlan_names: (h.local && h.local.vlans) || {}, device: h.device || null, poe: h.poe || null})), problems, problem_list: problemList,
 					// hosts in maintenance: the last host of the demo
 					maintenance: hosts.length ? [hosts[hosts.length - 1].hostid] : [],
 					mac: true,  // the demo data has the devices from the MAC address tables (shown with the setting)
@@ -300,11 +220,13 @@ window.LinkLensDemoServer = (function () {
 				return [out, list];
 			},
 
-			// ---- Find tab of the demo: EndpointFinder / PathTrace / Discovery (PHP) on the tables of the
-			// demo data (model.demo: ARP table, Zabbix hosts by address, interface addresses, routing tables, where some
-			// addresses were before), the MAC address tables from the ports (port.fdb)
+			// ---- the search of the demo: EndpointFinder / Discovery (PHP) on the tables of the demo data (model.demo: ARP
+			// table, Zabbix hosts by address, where some addresses were before), the MAC address tables from the ports
+			// (port.fdb)
 			find({q = ''}) {
 				const D = model().demo || {}, arp = D.arp || {};
+				// Oui::label() of the PHP module (demo data, in English: "Locally administered" translated here)
+				const vendor = (mac) => vendorText((D.vendors || {})[mac] || '');
 				const [kind, value] = classifyQuery(q);
 				const out = {kind: kind === 'ipprefix' ? 'ip' : kind, results: [], truncated: false, tables: 0,
 					arp: Object.keys(arp).length, neighbors: [], nbr_truncated: false, nbrs: 0};
@@ -343,7 +265,7 @@ window.LinkLensDemoServer = (function () {
 					rows.sort((a, b) => (a.uplink - b.uplink) || (a.count - b.count) || (a.hostid - b.hostid) || (a.ifindex - b.ifindex));
 					const ip = arp[mac] || '';
 					const others = rows.slice(1).map(({alias, pvid, ...o}) => o);
-					out.results.push(Object.assign({mac: mac.match(/../g).join(':'), ip, host: zbxHost(ip)},
+					out.results.push(Object.assign({mac: mac.match(/../g).join(':'), vendor: vendor(mac), ip, host: zbxHost(ip)},
 						rows[0], {others: others.slice(0, 5), others_more: Math.max(0, others.length - 5)}));
 				});
 				out.results.sort((a, b) => ((a.ip === '') - (b.ip === '')) || ((ipNum(a.ip) || 0) - (ipNum(b.ip) || 0)) ||
@@ -356,26 +278,11 @@ window.LinkLensDemoServer = (function () {
 						if (out.neighbors.length >= 100) { out.nbr_truncated = true; return; }
 						const ip = n.mgmt_ip || '';
 						out.neighbors.push({hostid: String(h.hostid), switch: h.name, ifindex: p.ifindex, port: String(p.name),
-							alias: p.alias || '', name: n.sysname || '', chassis_id: n.chassis_id || '', port_id: n.port_id || '',
+							alias: p.alias || '', name: n.sysname || '', chassis_id: n.chassis_id || '',
+							vendor: vendor(macHex(n.chassis_id || '')), port_id: n.port_id || '',
 							port_desc: n.port_desc || '', ip, proto: n.proto || 'lldp', host: ip ? zbxHost(ip) : null});
 					})));
 				return out;
-			},
-
-			path({src = '', dst = ''}) {
-				const D = model().demo || {};
-				src = String(src).trim();
-				dst = String(dst).trim();
-				if (ipNum(src) === null || ipNum(dst) === null) throw new Error(tr('Enter two IPv4 addresses.'));
-				const out = tracePath(D.addrs || {}, D.routes || {}, src, dst);
-				out.hops.forEach((hop) => {
-					const h = model().hosts.find((x) => String(x.hostid) === hop.hostid);
-					const name = (ix) => { const p = ix != null && h && h.ports.find((x) => x.ifindex === ix); return p ? String(p.name) : ''; };
-					Object.assign(hop, {name: h ? h.name : '', in_port: name(hop.in_ifindex), out_port: name(hop.out_ifindex)});
-				});
-				return Object.assign(out, {src, dst, src_at: views.find({q: src}).results[0] || null,
-					dst_at: views.find({q: dst}).results[0] || null, routers: Object.keys(D.addrs || {}).length,
-					tables: Object.keys(D.routes || {}).length, generated: model().generated});
 			},
 
 			// devices found by LLDP / CDP that are not in Zabbix, have an IPv4 management address and announce a bridge or
@@ -385,7 +292,7 @@ window.LinkLensDemoServer = (function () {
 				const found = new Map(), later = new Map();
 				model().hosts.forEach((h) => h.ports.forEach((p) => p.nbrs.forEach((n) => {
 					const caps = n.caps || [];
-					if (n.hostid != null || ipNum(n.mgmt_ip) === null || !caps.some((c) => c === 'bridge' || c === 'router')
+					if (n.hostid != null || !hostAddress(n.mgmt_ip) || !caps.some((c) => c === 'bridge' || c === 'router')
 						|| caps.some((c) => c === 'phone' || c === 'station')) return;
 					if (!found.has(n.mgmt_ip)) {
 						later.set(n.mgmt_ip, caps.includes('wlan') || n.port_subtype === 3 ? 1 : 0);
@@ -410,5 +317,5 @@ window.LinkLensDemoServer = (function () {
 		return views;
 	}
 
-	return {create, tracePath, classifyQuery, macHasPart, macHex};
+	return {create, classifyQuery, macHasPart, macHex};
 })();

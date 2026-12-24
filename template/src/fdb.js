@@ -39,7 +39,7 @@ var OID = {
 var vals = {}, types = {};
 var lines = String(value).split(/\r?\n/);
 for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?([^\n]*)$/);
     if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
 }
 
@@ -157,8 +157,9 @@ for (var t in total) { n++; }
 var res = { v: 1, ports: out, macs: n, unmapped: unmapped, trunc: 0 };
 var json = JSON.stringify(res);
 if (json.length > SIZE_MAX) {
-    // too large (a switch with very many end devices): the lists of the ports with the most addresses go first
-    keys.sort(function (a, b) { return ports[b].length - ports[a].length; });
+    // too large (a switch with very many end devices): the lists of the ports with the most addresses go first, of
+    // ports with as many the lower ifIndex first (the same ports at every poll: the sort of Duktape is not stable)
+    keys.sort(function (a, b) { return ports[b].length - ports[a].length || parseInt(a, 10) - parseInt(b, 10); });
     var size = json.length;
     for (var x = 0; x < keys.length && size > SIZE_MAX; x++) {
         var e = out[keys[x]];

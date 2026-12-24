@@ -7,7 +7,7 @@
  *
  * A definition is never used as it comes. What a browser sends (the editor: assets/js/linklens_panel_edit.js) and
  * what a file holds (PanelStore) is rebuilt from the known fields in their types (clean()), as the layouts of the map
- * are (LayoutStore::sanitize()): every reader of a definition then reads the same one.
+ * are (LayoutSanitizer::sanitize()): every reader of a definition then reads the same one.
  */
 
 namespace Modules\LinkLens\Lib;
@@ -16,13 +16,17 @@ class PanelDefinition {
 
 	/** A definition as the JSON text a browser sends, at most. */
 	public const MAX_JSON_BYTES = 131072;
-	/** Groups and hidden ports of a definition, at most. */
-	public const MAX_BLOCKS = 500;
+	/**
+	 * Groups and hidden ports of a definition, at most: the editor makes a group for each group of ports of the
+	 * device (a chassis of 2,304 ports with a group for every four ports has 576).
+	 */
+	public const MAX_BLOCKS = 2000;
 	public const MAX_HIDDEN = 5000;
 
-	// characters of the name prefix of a group, of a port name and of a label, at most
-	private const MATCH_MAX = 64;
-	private const NAME_MAX = 128;
+	// characters of the name prefix of a group and of a port name (as long as a port name of the port table can be),
+	// and of a label, at most
+	private const MATCH_MAX = 255;
+	private const NAME_MAX = 255;
 	private const LABEL_MAX = 40;
 	private const NUMBER_MAX = 999999999;	// a port number compared (9 digits: nameParts() of linklens_panel.js)
 	private const SPLIT_MAX = 999;
@@ -102,6 +106,9 @@ class PanelDefinition {
 		}
 		if (self::isIntIn($block['split'] ?? null, 1, self::SPLIT_MAX)) {
 			$out['split'] = $block['split'];
+		}
+		if (($block['below'] ?? false) === true) {
+			$out['below'] = true;
 		}
 		if (($block['break'] ?? false) === true) {
 			$out['break'] = true;

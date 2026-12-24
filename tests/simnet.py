@@ -274,12 +274,12 @@ def generate():
     for d in devs.values():
         mac_text = mac_texts.get(d.name, '')
         cisco = getattr(d, 'vlan_mib', 'q-bridge') == 'cisco'
-        # port details, optical levels, Cisco VLAN MIBs, routing neighbors and routing table, the model (template
-        # 7.0-11); the walk of the ports last: the same interfaces, and the bridge ports of every port
+        # port details, optical levels, Cisco VLAN MIBs, routing neighbors, the model (template 7.0-11); the walk of
+        # the ports last: the same interfaces, and the bridge ports of every port
         texts = [mock_env.detail_walk_text(d), mock_env.dom_walk_text(d), mock_env.cisco_walk_text(d),
                  mock_env.l3_walk_text(d), mock_env.device_walk_text(d)]
-        if getattr(d, 'routing', None):
-            texts.append(mock_env.routes_walk_text(d))
+        if getattr(d, 'hub', None):   # the ports of the switching hubs of a Yamaha RTX (linklens.hub)
+            texts.append(mock_env.hub_walk_text(d))
         texts.append(mock_env.walk_text(d))
         if mac_text:
             texts.append(mock_env.vlan1_fdb_text(d, mac_text) if cisco else mac_text)
@@ -336,7 +336,8 @@ class Api:
         body = json.dumps({'jsonrpc': '2.0', 'method': method, 'params': params if params is not None else {},
                            'id': 1}).encode()
         headers = {'Content-Type': 'application/json-rpc'}
-        if self.token and method not in ('apiinfo.version', 'user.login'):
+        # Zabbix refuses these methods with an authorization header (as ZabbixAPI of cli/linklens_cli.py)
+        if self.token and method not in ('apiinfo.version', 'user.login', 'user.checkAuthentication'):
             headers['Authorization'] = 'Bearer ' + self.token
         req = urllib.request.Request(API_URL, data=body, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:

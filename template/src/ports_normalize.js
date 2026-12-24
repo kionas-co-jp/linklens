@@ -31,12 +31,27 @@ var OID = {
 };
 
 // ---------- walk parser ----------
+// walk[] of Zabbix quotes every text and escapes " and \ in it; a text with line breaks goes on over the next lines.
+// A quoted text is open until a line ends with an unescaped quote: its lines are never rows, also when they look like
+// ones (the LLDP / CDP texts of a neighbor are chosen by whoever plugs a device in: a system description with
+// ".1.3.6.1.2.1.2.2.1.3.900001 = INTEGER: 6" on a line of its own must not add a port)
+// A CR alone is no line end (net-snmp prints it as it is), nor is U+2028: the value of a row is all that follows.
+// "." would stop there and the row would be read as more of the row before; "[\s\S]" does not match the
+// characters above U+FFFF in Duktape.
+function quoteOpen(s) {
+    if (s.charAt(0) !== '"') { return false; }
+    if (s.length < 2 || s.charAt(s.length - 1) !== '"') { return true; }
+    var n = 0;
+    for (var q = s.length - 2; q > 0 && s.charAt(q) === '\\'; q--) { n++; }
+    return n % 2 === 1;
+}
 var vals = {};
 var lines = String(value).split(/\r?\n/);
 var last = null;
 for (var i = 0; i < lines.length; i++) {
     var ln = lines[i];
-    var m = ln.match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+    var m = last !== null && quoteOpen(last.raw) ? null
+        : ln.match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?([^\n]*)$/);
     if (m) {
         last = { type: m[2] || 'STRING', raw: m[3] };
         vals[m[1]] = last;
@@ -62,10 +77,24 @@ function intVal(v) {
     // "up(1)" style -> take number in parentheses (last number)
     return parseInt(m[m.length - 1], 10);
 }
+// The octets of a hex text ("0A C8 82 32", "0:1a:2b"): the words of one or two hex digits between white space and
+// colons, quotes left out. Read character by character: a PortList is 512 octets on a chassis, one per VLAN.
 function hexBytes(s) {
-    var parts = String(s).replace(/"/g, '').split(/[\s:]+/), out = [];
-    for (var i = 0; i < parts.length; i++) {
-        if (/^[0-9A-Fa-f]{1,2}$/.test(parts[i])) { out.push(parseInt(parts[i], 16)); }
+    s = String(s);
+    var out = [], v = 0, n = 0;     // the word read so far: its value, its length (-1: no octet)
+    for (var i = 0; i <= s.length; i++) {
+        var c = i < s.length ? s.charCodeAt(i) : 32;
+        if (c === 34) { continue; }
+        var d = c >= 48 && c <= 57 ? c - 48 : c >= 97 && c <= 102 ? c - 87 : c >= 65 && c <= 70 ? c - 55 : -1;
+        if (d >= 0) {
+            if (n >= 0) { v = v * 16 + d; n = n < 2 ? n + 1 : -1; }
+        }
+        else if (c === 32 || c === 58 || (c >= 9 && c <= 13) || (c > 127 && /\s/.test(s.charAt(i)))) {
+            if (n > 0) { out.push(v); }
+            v = 0;
+            n = 0;
+        }
+        else { n = -1; }
     }
     return out;
 }
@@ -88,18 +117,24 @@ function bytesToText(b) {
     for (var i = 0; i < b.length; i++) { if (b[i] !== 0) { s += String.fromCharCode(b[i]); } }
     return s;
 }
-// UTF-8 text (e.g. Japanese port descriptions printed as Hex-STRING), null when the bytes are not printable UTF-8
+// UTF-8 text (e.g. Japanese port descriptions printed as Hex-STRING), null when the bytes are not printable UTF-8.
+// A tab or line break is a space; a character cut at the end is left out, after a whole one (devices cut a text to
+// its length in bytes: an ifAlias of 64, an LLDP text of 255)
 function utf8Text(b) {
     b = trimNul(b);
     var s = '', wide = false;
     for (var i = 0; i < b.length; i++) {
         var c = b[i], n = 0, cp;
         if (c >= 0x20 && c <= 0x7e) { s += String.fromCharCode(c); continue; }
+        if (c === 0x09 || c === 0x0a || c === 0x0d) { s += ' '; continue; }
         if (c >= 0xc2 && c <= 0xdf) { n = 1; cp = c & 0x1f; }
         else if (c >= 0xe0 && c <= 0xef) { n = 2; cp = c & 0x0f; }
         else if (c >= 0xf0 && c <= 0xf4) { n = 3; cp = c & 0x07; }
         else { return null; }
-        if (i + n >= b.length) { return null; }
+        if (i + n >= b.length) {
+            for (var t = i + 1; t < b.length; t++) { if ((b[t] & 0xc0) !== 0x80) { return null; } }
+            return wide ? s : null;
+        }
         for (var k = 1; k <= n; k++) {
             if ((b[i + k] & 0xc0) !== 0x80) { return null; }
             cp = (cp << 6) | (b[i + k] & 0x3f);
@@ -130,14 +165,30 @@ function bytesText(b) {
 function hexToText(s) {
     return bytesText(hexBytes(s));
 }
+// The octets of a text value. Zabbix gives octets that are valid UTF-8 as text (a PortList "C2 80" as the one
+// character U+0080, the address 10.200.130.50 as three characters): the bytes of its UTF-8.
+function utf8Bytes(s) {
+    var b = [];
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i), d = s.charCodeAt(i + 1);
+        if (c >= 0xd800 && c <= 0xdbff && d >= 0xdc00 && d <= 0xdfff) {
+            c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
+            i++;
+        }
+        if (c < 0x80) { b.push(c); }
+        else if (c < 0x800) { b.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f)); }
+        else if (c < 0x10000) { b.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f)); }
+        else { b.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f)); }
+    }
+    return b;
+}
 function rawBytes(v) {
     if (!v) { return []; }
     if (v.type === 'Hex-STRING') { return hexBytes(v.raw); }
-    var s = strVal(v), b = [];
+    var s = strVal(v);
     // MAC already formatted like 0:1a:2b:... or 00-1A-...
     if (/^([0-9A-Fa-f]{1,2}[:\- ]){5}[0-9A-Fa-f]{1,2}$/.test(s)) { return hexBytes(s.replace(/-/g, ':')); }
-    for (var i = 0; i < s.length; i++) { b.push(s.charCodeAt(i) & 0xff); }
-    return b;
+    return utf8Bytes(s);
 }
 // LLDP ID decoding by subtype (chassis: 4=mac,5=netaddr ; port: 3=mac,4=netaddr)
 function decodeId(v, subtype, macSub, addrSub) {
@@ -156,12 +207,40 @@ function suffixes(prefix) {
     return out;
 }
 function norm(s) { return String(s || '').toLowerCase().replace(/\s+/g, ''); }
-function trunc(s, n) { s = String(s || ''); return s.length > n ? s.substring(0, n) + '...' : s; }
+// the first n characters of a text; a character above U+FFFF is two (a surrogate pair), never cut in the middle
+function head(s, n) {
+    var c = s.charCodeAt(n - 1);
+    return s.substring(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
+}
+function trunc(s, n) { s = String(s || ''); return s.length > n ? head(s, n) + '...' : s; }
 // The neighbors are what other devices announce: at most NBR_MAX per port (the others counted in nbrs_more), their
 // texts cut at TEXT_MAX characters (the longest LLDP allows). A device sending many LLDP / CDP frames, or long ones,
 // must not make the port table too large to be stored (Zabbix keeps at most 65,535 bytes of a text value).
 var NBR_MAX = 32, TEXT_MAX = 255;
-function cut(s) { s = String(s || ''); return s.length > TEXT_MAX ? s.substring(0, TEXT_MAX) : s; }
+function cut(s) { s = String(s || ''); return s.length > TEXT_MAX ? head(s, TEXT_MAX) : s; }
+// Where the text in parentheses at the end of s starts ("core-sw01(FDO21120U8N)", white space may follow it): the
+// first "(" with no character of `stops` between it and the ")" at the end; -1 when s does not end so. Read once from
+// the end: a regular expression starts again at every "(" of a device ID made of them.
+function parenTail(s, stops) {
+    var end = s.length - 1, open = -1;
+    while (end >= 0 && /\s/.test(s.charAt(end))) { end--; }
+    if (end < 0 || s.charAt(end) !== ')') { return -1; }
+    for (var i = end - 1; i >= 0 && stops.indexOf(s.charAt(i)) < 0; i--) {
+        if (s.charAt(i) === '(') { open = i; }
+    }
+    return open;
+}
+// a name as two protocols give it: without what follows in parentheses on its last line, the domain, case and spaces
+var LINE_ENDS = '\n\r\u2028\u2029';
+function shortName(s) {
+    s = String(s);
+    var open = parenTail(s, LINE_ENDS);
+    return norm(open < 0 ? s : s.substring(0, open)).split('.')[0];
+}
+// What a CDP entry is compared with, to leave out a device that LLDP or another entry already shows on the port: the
+// names without domain and the management addresses of the neighbors kept, by "<ifIndex>|<name or address>". Looked
+// up, not compared with each neighbor: a port has as many CDP entries as device IDs were sent to it.
+var nbrNames = Object.create(null), nbrAddrs = Object.create(null);
 function addNeighbor(p, n) {
     if (p.nbrs.length >= NBR_MAX) {
         p.nbrs_more = (p.nbrs_more || 0) + 1;
@@ -172,6 +251,8 @@ function addNeighbor(p, n) {
     n.port_id = cut(n.port_id);
     n.port_desc = cut(n.port_desc);
     p.nbrs.push(n);
+    nbrNames[p.ifindex + '|' + shortName(n.sysname)] = true;
+    nbrAddrs[p.ifindex + '|' + n.mgmt_ip] = true;
 }
 
 // ---------- interfaces ----------
@@ -195,8 +276,10 @@ for (a = 0; a < idxs.length; a++) {
     var idx = idxs[a];
     if (!/^\d+$/.test(idx) || ports[idx]) { continue; }
     var hs = intVal(vals[OID.ifHighSpeed + idx]), sp = intVal(vals[OID.ifSpeed + idx]);
-    // ifSpeed at its maximum means "see ifHighSpeed": unknown without it (Ubiquiti UniFi reports it on every port)
-    var speed = (hs !== null && hs > 0) ? hs : (sp !== null && sp < IFSPEED_MAX ? Math.round(sp / 1000000) : 0);
+    // ifSpeed at its maximum means "see ifHighSpeed": unknown without it (Ubiquiti UniFi reports it on every port);
+    // ifHighSpeed 0 or at its maximum is none
+    var hsOk = hs !== null && hs > 0 && hs < IFSPEED_MAX, spOk = sp !== null && sp < IFSPEED_MAX;
+    var speed = hsOk ? hs : (spOk ? Math.round(sp / 1000000) : 0);
     var p = {
         ifindex: parseInt(idx, 10),
         name: strVal(vals[OID.ifName + idx]) || strVal(vals[OID.ifDescr + idx]),
@@ -208,9 +291,11 @@ for (a = 0; a < idxs.length; a++) {
         oper: intVal(vals[OID.ifOper + idx]),
         speed: speed,
         // counters / speed available for this port: the port discovery picks the OIDs of the per-port items
-        // (64-bit counters, else 32-bit; ifHighSpeed, else ifSpeed)
+        // (64-bit counters, else 32-bit; ifHighSpeed, else ifSpeed). ifSpeed also where ifHighSpeed has no speed and
+        // ifSpeed has one; not for a port that reports no speed at all (a port without a link on many devices): the
+        // OID of its item would change with the link
         hc: vals[OID.ifHCInOctets + idx] ? 1 : 0,
-        hs: hs !== null ? 1 : 0,
+        hs: hs !== null && (hsOk || !(spOk && sp > 0)) ? 1 : 0,
         pvid: null,
         tagged_vlans: null,
         nbrs: []
@@ -269,6 +354,8 @@ else {
 // port 1). Tagged = egress and not untagged (and not the PVID). Stored as ranges ("10,20,30-40") to keep the
 // JSON small on trunks carrying many VLANs; "" = no tagged VLAN, null = the device has no static VLAN table.
 function bitPorts(v) {
+    // (a list without a port is not decoded: most lists of a chassis, 4094 VLANs x 512 octets)
+    if (v && v.type === 'Hex-STRING' && !/[1-9A-Fa-f]/.test(v.raw)) { return []; }
     var b = rawBytes(v), out = [];
     for (var i = 0; i < b.length; i++) {
         if (!b[i]) { continue; }        // most octets of a long list (4094 VLANs x 512 octets on a chassis)
@@ -310,15 +397,23 @@ function addTaggedVlan(vl) {
 // trunks with another native VLAN; template 7.0-17). Not a PVID of a VLAN the port sends tagged, other than 1 (BUFFALO
 // BS-MS2008P: the PVID 300 of a port in VLAN 300 that is marked untagged in VLAN 1).
 function fixPvid(lists) {
-    var member = {}, untagged = {}, v, j;
+    var egress = {}, untagged = {}, v, j;
     for (v = 0; v < lists.length; v++) {
-        var eg = lists[v].egress, ut = lists[v].untagged, vid = lists[v].vid;
-        for (j = 0; j < eg.length; j++) { (member[eg[j]] = member[eg[j]] || {})[vid] = true; }
+        var ut = lists[v].untagged, vid = lists[v].vid;
+        (egress[vid] = egress[vid] || []).push(lists[v].egress);
         for (j = 0; j < ut.length; j++) { (untagged[ut[j]] = untagged[ut[j]] || []).push(vid); }
+    }
+    // whether the bridge port sends the VLAN: looked up in the lists (a table of every port and VLAN is too large on
+    // a chassis)
+    function sends(bp, vid) {
+        var n = parseInt(bp, 10), eg = egress[vid] || [];
+        if (String(n) !== bp) { return false; }
+        for (var e = 0; e < eg.length; e++) { if (eg[e].indexOf(n) >= 0) { return true; } }
+        return false;
     }
     for (var bp in bpPort) {
         var p = bpPort[bp], u = untagged[bp] || [];
-        if (p.pvid !== null && u.length === 1 && u[0] !== p.pvid && (p.pvid === 1 || !(member[bp] || {})[p.pvid])) {
+        if (p.pvid !== null && u.length === 1 && u[0] !== p.pvid && (p.pvid === 1 || !sends(bp, p.pvid))) {
             p.pvid = u[0];
         }
     }
@@ -347,7 +442,8 @@ if (vids.length > 0 && !ownIndex) {
 
 // ---------- VLAN names (dot1qVlanStaticName): {"10": "DATA", ...} ----------
 // For the VLAN choice of the map. Names that only repeat the number ("VLAN0010", "vlan10", "10") are left out, and
-// the names stop at VLAN_NAMES_MAX characters in all (part 0 of the port table carries them).
+// the names stop at VLAN_NAMES_MAX bytes in all: what they take in the value, as UTF-8 with their numbers, quotes and
+// escapes (part 0 of the port table carries them next to its ports, and Zabbix keeps at most 65,535 bytes of it).
 var VLAN_NAMES_MAX = 6000;
 var vlanNames = {}, vnSize = 0, vnIds = ownIndex ? [] : suffixes(OID.vlanName);
 vnIds.sort(function (x, y) { return parseInt(x, 10) - parseInt(y, 10); });
@@ -356,7 +452,7 @@ for (var vn = 0; vn < vnIds.length; vn++) {
     var vname = trunc(cut(strVal(vals[OID.vlanName + vnIds[vn]])).trim(), 32);
     var vnum = parseInt(vnIds[vn], 10);
     if (vname === '' || new RegExp('^(vlan)?\\s*0*' + vnum + '$', 'i').test(vname)) { continue; }
-    vnSize += vname.length + String(vnum).length + 6;
+    vnSize += utf8Bytes(JSON.stringify(vname)).length + String(vnum).length + 4;
     if (vnSize > VLAN_NAMES_MAX) { break; }
     vlanNames[String(vnum)] = vname;
 }
@@ -446,7 +542,7 @@ for (var q = 0; q < manKeys.length; q++) {
         for (var z = 0; z + 1 < b6.length; z += 2) {
             h.push(((parseInt(b6[z], 10) << 8) | parseInt(b6[z + 1], 10)).toString(16));
         }
-        if (/[1-9a-f]/.test(h.join(''))) { ma.v6 = h.join(':'); }
+        if (b6.length === 16 && /[1-9a-f]/.test(h.join(''))) { ma.v6 = h.join(':'); }
     }
 }
 // capabilities (BITS): bit0 other,1 repeater,2 bridge,3 wlan-ap,4 router,5 phone,6 docsis,7 station
@@ -485,11 +581,11 @@ for (var rkey in remotes) {
         if (lldp.v2 || !oobPort(R.lport)) { unmapped++; }
         continue;
     }
-    if (lldp.v2) {  // the same neighbor once per port, also when it is seen by several agents (destination MACs)
-        var sk = lp.ifindex + '|' + n.chassis_id + '|' + n.port_id;
-        if (seen[sk]) { continue; }
-        seen[sk] = true;
-    }
+    // the same neighbor once per port, also when it is seen by several agents (LLDP-V2-MIB: destination MACs) or kept
+    // under two time marks (LLDP-MIB: an agent that keeps the entry from before a change)
+    var sk = lp.ifindex + '|' + n.chassis_id + '|' + n.port_id;
+    if (seen[sk]) { continue; }
+    seen[sk] = true;
     addNeighbor(lp, n);
 }
 
@@ -497,12 +593,20 @@ for (var rkey in remotes) {
 // cdpCacheEntry <column>.<ifIndex>.<deviceIndex>: 3 address type (1 = IPv4, 20 = IPv6), 4 address, 6 device ID,
 // 7 device port, 8 platform, 9 capabilities. Added as neighbors with proto "cdp", except where LLDP already shows the
 // same device on that port (devices that run both).
-function shortName(s) { return norm(String(s).replace(/\(.*\)\s*$/, '')).split('.')[0]; }
+// the device ID without the serial number NX-OS adds ("core-sw01.example.local(FDO21120U8N)")
+function cdpName(devId) {
+    var open = parenTail(devId, ')');
+    if (open < 0) { return devId; }
+    while (open > 0 && /\s/.test(devId.charAt(open - 1))) { open--; }
+    return devId.substring(0, open);
+}
 function cdpAddress(type, v) {
     if (!v) { return ''; }
     var s = strVal(v), b;
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) { return s === '0.0.0.0' ? '' : s; }
-    b = (v.type === 'Hex-STRING' || /^([0-9A-Fa-f]{1,2}[: ]){3,15}[0-9A-Fa-f]{1,2}$/.test(s)) ? hexBytes(s) : rawBytes(v);
+    // (the octets of a Hex-STRING as they are: strVal() reads them as a text when they are one)
+    b = v.type === 'Hex-STRING' ? hexBytes(v.raw)
+        : (/^([0-9A-Fa-f]{1,2}[: ]){3,15}[0-9A-Fa-f]{1,2}$/.test(s) ? hexBytes(s) : rawBytes(v));
     if (type === 1 && b.length === 4) { return b.join('.') === '0.0.0.0' ? '' : b.join('.'); }
     if (type === 20 && b.length === 16) {
         var h = [];
@@ -532,7 +636,7 @@ for (var ck = 0; ck < cdpKeys.length; ck++) {
     // cut first, as every text of a neighbor (cut()): no regular expression goes through a text of any length
     var devId = cut(strVal(cdpCol(6))), platform = cut(strVal(cdpCol(8)));
     var cn = {
-        sysname: devId.replace(/\s*\([^)]*\)\s*$/, ''),
+        sysname: cdpName(devId),
         chassis_id: '',
         chassis_subtype: null,
         port_id: strVal(cdpCol(7)),
@@ -543,14 +647,8 @@ for (var ck = 0; ck < cdpKeys.length; ck++) {
         mgmt_ip: cdpAddress(intVal(cdpCol(3)), cdpCol(4)),
         proto: 'cdp'
     };
-    var dup = false;
-    for (var cl = 0; cl < cp.nbrs.length; cl++) {
-        var ln2 = cp.nbrs[cl];
-        if ((cn.sysname && shortName(ln2.sysname) === shortName(cn.sysname)) || (cn.mgmt_ip && ln2.mgmt_ip === cn.mgmt_ip)) {
-            dup = true;
-            break;
-        }
-    }
+    var dup = (cn.sysname && nbrNames[cp.ifindex + '|' + shortName(cn.sysname)])
+        || (cn.mgmt_ip && nbrAddrs[cp.ifindex + '|' + cn.mgmt_ip]);
     if (!dup && (cn.sysname || cn.port_id)) { addNeighbor(cp, cn); }
 }
 
@@ -587,16 +685,27 @@ for (var pk in ports) {
 }
 list.sort(natCmp);
 
-// own chassis ID / LLDP system name: LLDP-MIB, else LLDP-V2-MIB
+// The result as Zabbix takes it: a character above U+FFFF as a surrogate pair (Duktape has the 4-byte character of a
+// value as one character, and Zabbix refuses that one from U+40000 on), no surrogate without its other half
+function zbxText(s) {
+    return s.replace(/[^\u0000-\uffff]/g, function (ch) {
+        var c = ch.charCodeAt(0) - 0x10000;
+        return String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
+    }).replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, function (m) {
+        return m.length === 2 ? m : '\ufffd';
+    });
+}
+// own chassis ID / LLDP system name: LLDP-MIB, else LLDP-V2-MIB; cut as those of a neighbor (a device may send more than
+// the 255 octets it is allowed, and part 0 of the port table carries them)
 var v1loc = vals.hasOwnProperty(OID.locChassis);
 var lcsub = intVal(vals[v1loc ? OID.locChassisSub : OID.locChassisSubV2]);
-return JSON.stringify({
+return zbxText(JSON.stringify({
     v: 1,
     local: {
-        chassis_id: decodeId(vals[v1loc ? OID.locChassis : OID.locChassisV2], lcsub, 4, 5),
-        sysname: strVal(vals[OID.locSysName]) || strVal(vals[OID.locSysNameV2]) || strVal(vals[OID.sysName]),
+        chassis_id: cut(decodeId(vals[v1loc ? OID.locChassis : OID.locChassisV2], lcsub, 4, 5)),
+        sysname: cut(strVal(vals[OID.locSysName]) || strVal(vals[OID.locSysNameV2]) || strVal(vals[OID.sysName])),
         vlans: vlanNames
     },
     lldp_unmapped: unmapped,
     ports: list
-});
+}));

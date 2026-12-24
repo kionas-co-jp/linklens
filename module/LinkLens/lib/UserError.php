@@ -12,6 +12,10 @@ use Exception, Throwable;
 
 class UserError extends Exception {
 
+	/** Codes of the errors a browser handles in a way of its own: not allowed to the user; changed by somebody else. */
+	public const FORBIDDEN = 403;
+	public const CONFLICT = 409;
+
 	/** Message for the browser: own messages as is, anything else generic (details go to the web server log). */
 	public static function publicMessage(Throwable $e): string {
 		if ($e instanceof self) {

@@ -37,11 +37,21 @@ def styles(*paths):
 
 
 JS = '../../module/LinkLens/assets/js/'
-MAP_PRO_JS = scripts(JS + 'linklens_map_pro.js', JS + 'linklens_workbook.js',
+MAP_PRO_JS = scripts(JS + 'linklens_map_pro.js', JS + 'linklens_xlsx.js', JS + 'linklens_workbook.js',
                      '../../module/LinkLensMapWidget/assets/js/linklens_map_overlays.js')
-PRO_JS = scripts(JS + 'linklens_pro.js')
+PRO_JS = scripts(*(JS + 'linklens_%s.js' % f for f in ('changes', 'pro_compare', 'pro_unused', 'pro_generate', 'pro')))
 PRO_CSS = styles('../../module/LinkLens/assets/css/linklens_pro.css')
 DEMO_PRO_JS = scripts('../demo_server_pro.js')
+# as in manifest.json. The translations, the front panel and its editor, the map (its parts, then linklens_map.js,
+# which makes them) and the editor of the map
+BASE_JS = scripts(*(JS + 'linklens_%s.js' % f for f in (
+    'i18n', 'panel', 'panel_def', 'panel_edit', 'map_base', 'map_geom', 'map_layout', 'map_arrange', 'map_style',
+    'map_scene', 'map_shapes', 'map_tips', 'map_gestures', 'map_toolbar', 'map',
+    'map_edit_style', 'map_edit_storage', 'map_edit_dialogs', 'map_edit_png',
+    'map_edit_panel', 'map_edit_pointer', 'map_edit_layouts', 'map_edit_toolbar', 'map_edit')))
+# the page: its parts, then linklens.js, which makes them (as in manifest.json)
+PAGE_JS = scripts(*(JS + f for f in ('linklens_util.js', 'linklens_table.js', 'linklens_face.js', 'linklens_list.js',
+                                     'linklens_find.js', 'linklens_tips.js', 'linklens.js')))
 
 
 def build(data_file, out_file, title, note, scope_label, groupids):
@@ -58,13 +68,7 @@ def build(data_file, out_file, title, note, scope_label, groupids):
 {PRO_CSS}<style>html[color-scheme=dark]{{color-scheme:dark}} body{{font-family:Arial,'Hiragino Sans','Meiryo',sans-serif;background:var(--ll-page);color:var(--ll-text);margin:0;padding:16px 24px}}
 h1{{font-size:20px;font-weight:normal;margin:0 0 8px}}</style></head>
 <body><h1>LinkLens <small style="color:#888;font-size:12px">({note})</small></h1><div id="app" class="pm-app"></div>
-<script src="../../module/LinkLens/assets/js/linklens_i18n.js"></script>
-<script src="../../module/LinkLens/assets/js/linklens_panel.js"></script>
-<script src="../../module/LinkLens/assets/js/linklens_panel_edit.js"></script>
-<script src="../../module/LinkLens/assets/js/linklens_map.js"></script>
-<script src="../../module/LinkLens/assets/js/linklens_map_edit.js"></script>
-{MAP_PRO_JS}{PRO_JS}<script src="../../module/LinkLens/assets/js/linklens.js"></script>
-<script src="../demo_server.js"></script>
+{BASE_JS}{MAP_PRO_JS}{PRO_JS}{PAGE_JS}<script src="../demo_server.js"></script>
 {DEMO_PRO_JS}<script>const DEMO={data};const I18N={i18n};const Q=new URLSearchParams(location.search);const LANG=Q.get('zbxlang')||'';LinkLens.init(document.getElementById('app'),{{demoData:DEMO,i18n:I18N,lang:LANG,edition:Q.get('edition')||'pro',demoGenerate:true,can_edit_layout:true,can_edit_panels:Q.get('panels')!=='0',scope_label:'{scope_label}',groupids:{json.dumps(groupids).replace('"', "'").replace(' ', '')}}});</script>
 </body></html>"""
     open(os.path.join(H, 'demo', out_file), 'w', encoding='utf-8').write(html)

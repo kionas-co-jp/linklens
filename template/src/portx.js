@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Kionas Inc.
-// LinkLens for Zabbix - SNMP walk of port details -> link aggregation, duplex, spanning tree state, PoE per port, the
-// ports of a built-in switch (Yamaha RTX)
+// LinkLens for Zabbix - SNMP walk of port details -> link aggregation, duplex, spanning tree state, PoE, MTU per port,
+// the ports of a built-in switch (Yamaha RTX), the PoE power sources of the device
 // Runs inside Zabbix preprocessing (Duktape, ES5). Do NOT use ES6 syntax here.
 //
 // Output (stored, read by the LinkLens frontend module and CLI, which add the fields to the ports of the port table):
 //   {"v": 1, "ports": {"<ifIndex>": {"lag": "Po1", "dx": 2, "stp": 2, "poe": [3, 4, 6.3]}, ...}, "half": <ports in
-//    half duplex>, "trunc": <ports left out for the size>}
+//    half duplex>, "trunc": <ports left out for the size>, "mtu": 1500, "pse": [[1, 370, 52, 1]], "poe_used": 52,
+//    "poe_pct": 14.1}
 //   lag: name of the link aggregation the port is a member of
 //        (IEEE8023-LAG-MIB dot3adAggPortAttachedAggID / SelectedAggID, CISCO-PAGP-MIB pagpGroupIfIndex, else
 //        IF-MIB ifStackStatus: the ports below an interface of ifType ieee8023adLag). An aggregator that is an
@@ -21,12 +22,22 @@
 //        6 other fault), class 0..4 or null, watts or null (CISCO-POWER-ETHERNET-EXT-MIB only)]
 //        The port of a PoE row (group.port): Cisco by cpeExtPsePortEntPhyIndex -> entAliasMappingIdentifier; else the
 //        port number when it is the ifIndex of an Ethernet port, else the one Ethernet port named <group>/.../<port>.
+//   mtu: IF-MIB ifMtu of an Ethernet port or link aggregation when it is not the "mtu" of the device (below); 0 when
+//        the device reports one outside 64..65535 there (0 on some ports): not known, so not the one of the device
 //   hub: the link states of the ports of a built-in switching hub that IF-MIB has as one interface (Yamaha RTX: LAN1
 //        and LAN2 of an RTX3510 are 4 ports each), in the order of their numbers: 1 up, 2 down, 0 unknown. From
 //        YAMAHA-RT-INTERFACES yrIfPhysicalPortTable (yrIfInterfaceNum, yrIfPortNumber, yrIfPortLinkState), walked by
 //        the item linklens.hub (template 7.0-13), which runs this script too; interface number n is the interface of
 //        ifIndex n (named "LANn", checked where the walk has the name). Only interfaces with 2 ports or more.
 // A field a device does not report is left out; a port without any field too.
+// The device (template 7.0-19):
+//   "mtu": the ifMtu most of its Ethernet ports and link aggregations have (a port with another one has its own "mtu"),
+//          left out without ifMtu. LinkLens compares the MTU of the two ends of a link.
+//   "pse": the power sources of PoE (POWER-ETHERNET-MIB pethMainPseTable, one per stack member or module):
+//          [[group, rated power (W), power used (W), status: 1 on, 2 off, 3 faulty], ...], those with a rated power
+//   "poe_used": the power used by all of them (W), "poe_pct": the highest share of its rated power that one of them uses
+//          (%, one decimal): the items "LinkLens: PoE power used" and "LinkLens: PoE budget utilization". Left out
+//          without a power source.
 var SIZE_MAX = 60000;      // Zabbix keeps at most 65,535 bytes of a text value
 
 var OID = {
@@ -36,18 +47,30 @@ var OID = {
     basePortIf: '1.3.6.1.2.1.17.1.4.1.2.', pagp: '1.3.6.1.4.1.9.9.98.1.1.1.1.8.',
     poeAdmin: '1.3.6.1.2.1.105.1.1.1.3.', poeStatus: '1.3.6.1.2.1.105.1.1.1.6.', poeClass: '1.3.6.1.2.1.105.1.1.1.10.',
     cpePower: '1.3.6.1.4.1.9.9.402.1.2.1.9.', cpeEnt: '1.3.6.1.4.1.9.9.402.1.2.1.11.',
-    entAlias: '1.3.6.1.2.1.47.1.3.2.1.2.',
+    entAlias: '1.3.6.1.2.1.47.1.3.2.1.2.', mtu: '1.3.6.1.2.1.2.2.1.4.',
+    psePower: '1.3.6.1.2.1.105.1.3.1.1.2.', pseStatus: '1.3.6.1.2.1.105.1.3.1.1.3.', pseUsed: '1.3.6.1.2.1.105.1.3.1.1.4.',
     yrIfNum: '1.3.6.1.4.1.1182.2.3.13.1.4.', yrPortNum: '1.3.6.1.4.1.1182.2.3.13.1.5.',
     yrLink: '1.3.6.1.4.1.1182.2.3.13.1.7.'
 };
 var HUB_MAX = 64;          // ports of one switching hub
 var LAG_TYPE = 161;        // ieee8023adLag
 var ETHERNET = { 6: true, 62: true, 69: true, 117: true };
+var MTU_MIN = 64, MTU_MAX = 65535;  // ifMtu taken: a device reports 0 or junk on some interfaces
 
 var vals = {}, types = {}, last = null;
+// a quoted text (walk[] of Zabbix escapes " and \ in it) is open until a line ends with an unescaped quote: its next
+// lines belong to it, also when they look like rows
+function quoteOpen(s) {
+    if (s.charAt(0) !== '"') { return false; }
+    if (s.length < 2 || s.charAt(s.length - 1) !== '"') { return true; }
+    var n = 0;
+    for (var q = s.length - 2; q > 0 && s.charAt(q) === '\\'; q--) { n++; }
+    return n % 2 === 1;
+}
 var lines = String(value).split(/\r?\n/);
 for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+    var m = last !== null && quoteOpen(vals[last]) ? null
+        : lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?([^\n]*)$/);
     if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; last = m[1]; }
     else if (last !== null) { vals[last] += '\n' + lines[i]; }
 }
@@ -68,7 +91,9 @@ function strVal(oid) {
         }
         return t;
     }
-    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') { s = s.substring(1, s.length - 1); }
+    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+        s = s.substring(1, s.length - 1).replace(/\\(["\\])/g, '$1');     // (walk[] escapes " and \)
+    }
     return s.replace(/^\s+|\s+$/g, '');
 }
 // the rows of a column: [[index, value], ...]
@@ -218,19 +243,63 @@ for (var hx in hubs) {
     for (r = 0; r < hp.length; r++) { port(hx).hub.push(hp[r][1]); }
 }
 
+// ---------- MTU: the one of most Ethernet ports and link aggregations, the others per port ----------
+var mtus = {}, mtuCount = {}, mtuDefault = null;
+c = column(OID.mtu);
+for (r = 0; r < c.length; r++) {
+    var mt = intVal(c[r][1]), ty = intVal(vals[OID.ifType + c[r][0]]);
+    if (mt === null || (!ETHERNET[ty] && ty !== LAG_TYPE)) { continue; }
+    if (mt < MTU_MIN || mt > MTU_MAX) { port(c[r][0]).mtu = 0; continue; }
+    mtus[c[r][0]] = mt;
+    mtuCount[mt] = (mtuCount[mt] || 0) + 1;
+    if (mtuDefault === null || mtuCount[mt] > mtuCount[mtuDefault] || (mtuCount[mt] === mtuCount[mtuDefault] && mt < mtuDefault)) {
+        mtuDefault = mt;
+    }
+}
+for (var mx in mtus) { if (mtus[mx] !== mtuDefault) { port(mx).mtu = mtus[mx]; } }
+
+// ---------- PoE power sources ----------
+var pse = [], poeUsed = 0, poePct = null;
+c = column(OID.psePower);
+for (r = 0; r < c.length; r++) {
+    var watts = intVal(c[r][1]), used = intVal(vals[OID.pseUsed + c[r][0]]), pst = intVal(vals[OID.pseStatus + c[r][0]]);
+    if (watts === null || watts <= 0 || !/^\d+$/.test(c[r][0])) { continue; }
+    used = used !== null && used >= 0 ? used : 0;
+    pse.push([parseInt(c[r][0], 10), watts, used, pst === 1 || pst === 2 || pst === 3 ? pst : 0]);
+    poeUsed += used;
+    var pct = Math.round(used * 1000 / watts) / 10;
+    if (poePct === null || pct > poePct) { poePct = pct; }
+}
+pse.sort(function (a, b) { return a[0] - b[0]; });
+
+// the size of a text as Zabbix stores it: its bytes in UTF-8
+function utf8Len(s) {
+    try { return unescape(encodeURIComponent(s)).length; } catch (e) { return s.length * 3; }
+}
+// The result as Zabbix takes it: a character above U+FFFF as a surrogate pair (Duktape has the 4-byte character of a
+// value as one character, and Zabbix refuses that one from U+40000 on), no surrogate without its other half
+function zbxText(s) {
+    return s.replace(/[^\u0000-\uffff]/g, function (ch) {
+        var c = ch.charCodeAt(0) - 0x10000;
+        return String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
+    }).replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, function (m) {
+        return m.length === 2 ? m : '\ufffd';
+    });
+}
 var res = { v: 1, ports: out, half: half, trunc: 0 };
-var json = JSON.stringify(res);
-if (json.length > SIZE_MAX) {
+if (mtuDefault !== null) { res.mtu = mtuDefault; }
+if (pse.length) { res.pse = pse; res.poe_used = poeUsed; res.poe_pct = poePct; }
+var json = JSON.stringify(res), size = utf8Len(json);
+if (size > SIZE_MAX) {
     // too large (a chassis with thousands of ports): the ports with the highest ifIndex are left out
     var keys = [];
     for (var p in out) { keys.push(p); }
     keys.sort(function (a, b) { return parseInt(b, 10) - parseInt(a, 10); });
-    var size = json.length;
     for (var x = 0; x < keys.length && size > SIZE_MAX; x++) {
-        size -= JSON.stringify(out[keys[x]]).length + keys[x].length + 4;
+        size -= utf8Len(JSON.stringify(out[keys[x]])) + keys[x].length + 4;
         delete out[keys[x]];
         res.trunc++;
     }
     json = JSON.stringify(res);
 }
-return json;
+return zbxText(json);

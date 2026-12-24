@@ -26,15 +26,15 @@ INDIRECT = {
     'Layered, top to bottom', 'Layered, left to right', 'Radial, core in the center', 'Grid',
 }
 LITERAL = r"'((?:[^'\\]|\\.)*)'"
+# where the code translates: (files, the call with the msgid as a string literal: its regular expression, "%s" where
+# the literal is); those of LinkLens Pro besides: PRO.SOURCES
 SOURCES = [
-    ('module/LinkLens/assets/js/*.js', r"\btr\(" + LITERAL),
+    # countHtml(): tr() with the number in bold (linklens_util.js)
+    ('module/LinkLens/assets/js/*.js', r"\b(?:tr|countHtml)\(%s"),
     # the demo page answers the views itself (its messages are those of the server)
-    ('tests/demo_server.js', r"\btr\(" + LITERAL),
-    ('tests/demo_server_pro.js', r"\btr\(" + LITERAL),
-    ('module/LinkLens/**/*.php', r"I18n::t\(" + LITERAL),
-    # dashboard widget: translated by the LinkLens module (WidgetForm::t() / self::t() when it is not enabled)
-    ('module/LinkLensMapWidget/**/*.php', r"\b(?:I18n|WidgetForm|self)::t\(" + LITERAL),
-    ('cli/*.py', r"\btr\(" + LITERAL),
+    ('tests/demo_server.js', r"\btr\(%s"),
+    ('module/LinkLens/**/*.php', r"I18n::t\(%s"),
+    ('cli/*.py', r"\btr\(%s"),
 ]
 
 
@@ -44,11 +44,11 @@ def unescape(s):
 
 def msgids():
     """(file, msgid) of every translated string literal in the code."""
-    for pattern, regex in SOURCES:
+    for pattern, call in SOURCES + (PRO.SOURCES if PRO else []):
         for f in sorted(glob.glob(os.path.join(ROOT, pattern), recursive=True)):
             with open(f, encoding='utf-8') as fp:
                 text = fp.read()
-            for m in re.finditer(regex, text):
+            for m in re.finditer(call % LITERAL, text):
                 yield os.path.relpath(f, ROOT), unescape(m.group(1))
 
 

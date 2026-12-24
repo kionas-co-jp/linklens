@@ -37,7 +37,7 @@ MESSAGES = [
 
     # ---------------------------------------------------------------- free edition (lib/Edition.php)
     "This feature is available in LinkLens Pro.",
-    "Zabbix map generation, JSON export and import of map layouts, CSV export of the port list, comparison with a previous CSV, the cabling change history and the unused port inventory are available in LinkLens Pro.",
+    "Zabbix map generation, JSON export and import of map layouts, CSV export of the port list, comparison with a previous CSV, the cabling change history, the unused port inventory and the detection of new devices are available in LinkLens Pro.",
     "Learn more about LinkLens Pro",
 
     # ---------------------------------------------------------------- summary / legend / status
@@ -90,6 +90,8 @@ MESSAGES = [
     "Connections ({n})",
     "Expand all connections",  # front panel: open the connection list of every device on the page
     "Collapse all connections",
+    "Expand all",  # the same, the text of the button (the longer one: its tooltip)
+    "Collapse all",
     # front panel: the definition a panel is drawn with, and the button of the editor of the definitions, for Super
     # admins
     "Edit front panel layout",
@@ -117,6 +119,7 @@ MESSAGES = [
     "One per stack member or slot",
     "Gap every N ports",  # column of a number: a gap after every so many ports of a group
     "Start a new chassis with this group",  # checkbox of the group selected in the layout editor
+    "Place this group below the group before",  # checkbox: the group is the bottom row under the group before it
     "Merge with the group before",
     "Hide this port",
     "Show this port",
@@ -130,7 +133,7 @@ MESSAGES = [
     "Neighbor port",
 
     # ---------------------------------------------------------------- port list; entries of its CSV menu (LinkLens Pro)
-    "Search (host / port / description / neighbor / IP)",
+    "Filter (host / port / description / neighbor / IP)",
     "Physical ports only",
     "With LLDP neighbor only",
     "Link down only",
@@ -150,8 +153,14 @@ MESSAGES = [
     # header of a CSV column (CLI: find)
     "Description (ifAlias)",
 
-    # ---------------------------------------------------------------- tabs of LinkLens Pro (the free edition shows them with the Pro notice)
-    "Change history",
+    # ---------------------------------------------------------------- tab Changes & inventory: its views (changes and unused ports:
+    # LinkLens Pro, the free edition shows them with the Pro notice) and the line below the name of each
+    "Changes & inventory",  # the tab: lists to look through and act on (what changed, what Zabbix misses, free ports)
+    "Change history",  # view of the tab Changes & inventory: the cabling changes and the new devices in one timeline
+    "Cabling changes and new devices, newest first",
+    "Switches and routers found by LLDP / CDP",
+    "Ports not used for a long time",
+    "Close",  # the results of the search of the toolbar (and the dialog of Zabbix map generation, Pro)
     "Unused ports",
 
     # ---------------------------------------------------------------- map: labels of the lines (display settings)
@@ -341,38 +350,20 @@ MESSAGES = [
     "Transceiver",
     "Details",
 
-    # ---------------------------------------------------------------- find tab: where a device is connected; the location history is LinkLens Pro
-    "Find",
+    # ---------------------------------------------------------------- search of the toolbar: where a device is connected; the location history is LinkLens Pro
     "Where is a device connected?",
     "MAC address, IP address or host name",
-    "Search",
     "Not found. Searched {tables} MAC address tables, {arp} ARP entries and {nbrs} LLDP / CDP neighbors.",
-    "LLDP / CDP neighbors",  # find tab: heading of the ports where the device found is an LLDP / CDP neighbor
+    "LLDP / CDP neighbors",  # search results: heading of the ports where the device found is an LLDP / CDP neighbor
     "Only the first {n} are shown.",
     "Seen through a neighbor device",
     "Location history",
     "IP address",
     "Addresses on the port",
     "Other ports",
+    "Protocol",  # search results: LLDP or CDP
 
-    # ---------------------------------------------------------------- find tab: path between two addresses
-    "Path between two addresses",
-    "Source IPv4 address",
-    "Destination IPv4 address",
-    "Trace",
-    "No monitored device has an interface in the network of {ip}.",
-    "{host} has no route to {ip}.",
-    "{host} has no routing table in Zabbix: the path cannot be followed past it.",
-    "The next hop {ip} is not a monitored device.",
-    "{host} discards the traffic to {ip} (reject / blackhole route).",
-    "The path loops.",
-    "{n} devices have an interface in the network of the source: the path starts at the one with the lowest address.",
-    "Enter two IPv4 addresses.",
-    "Next hop",
-    "Route",
-    "Protocol",
-
-    # ---------------------------------------------------------------- find tab: network devices not in Zabbix (LLDP / CDP)
+    # ---------------------------------------------------------------- tab Changes & inventory: network devices not in Zabbix (LLDP / CDP)
     "Network devices not in Zabbix",
     "Seen from",
     "Add to Zabbix",
@@ -401,6 +392,16 @@ MESSAGES = [
     "Right angle",
     "Right-angle lines",
 
+    # ---------------------------------------------------------------- maker of a device from its MAC address (OUI)
+    "Vendor",  # a column / row: the maker of the network interface, from the first part of the MAC address
+    "Locally administered",  # a MAC address set by the device or its software (no maker), e.g. a random address
+
+    # ---------------------------------------------------------------- the two ends of a link differ (speed, duplex, MTU)
+    "{n} mismatched links",
+    "The two ends differ in speed or duplex",
+    "{mark} = the two ends differ in speed or duplex",  # map legend; {mark} is a sample of the line label
+    "The two ends differ: a device between them that does not send LLDP, or auto-negotiation at one end only.",
+
     # ---------------------------------------------------------------- CLI
     "wrote {n} rows to {file}",
 ]
@@ -416,4 +417,5 @@ ONE = {
     "wrote {n} rows to {file}": "wrote {n} row to {file}",
     "Create {n} hosts in Zabbix?": "Create {n} host in Zabbix?",
     "Created {n} hosts.": "Created {n} host.",
+    "{n} mismatched links": "{n} mismatched link",
 }

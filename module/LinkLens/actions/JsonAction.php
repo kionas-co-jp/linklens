@@ -32,13 +32,19 @@ abstract class JsonAction extends CController {
 		return $this->getUserType() >= USER_TYPE_ZABBIX_USER;
 	}
 
+	/**
+	 * The answer $output as JSON ($flags: of json_encode()). "<", ">" and "&" are always written as \u003C, \u003E and
+	 * \u0026: text of the answer never forms markup, whatever a browser takes the answer for.
+	 */
 	protected function respondJson(array $output, int $flags = JSON_UNESCAPED_UNICODE): void {
-		$this->setResponse(new CControllerResponseData(['main_block' => json_encode($output, $flags)]));
+		$this->setResponse(new CControllerResponseData([
+			'main_block' => json_encode($output, $flags | JSON_HEX_TAG | JSON_HEX_AMP)
+		]));
 	}
 
 	/**
 	 * The answer of a data action: what $data() returns, with the time it was made ("generated"), or the error of the
-	 * exception it throws (errorOutput()). $data may also stream a file and end the request.
+	 * exception it throws (errorOutput()). $data may also end the request itself (an answer that is not JSON).
 	 */
 	protected function respondData(callable $data): void {
 		try {

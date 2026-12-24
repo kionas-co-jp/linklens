@@ -47,8 +47,8 @@ class LinkLensData extends JsonAction {
 	private function viewData(LinkLensViews $views, string $view, array $filter, ?string $sort, int $dir): array {
 		switch ($view) {
 			case 'face':
-				return $views->face($filter['q'], (int) $this->getInput('page', 0), (int) $this->getInput('size', 25),
-					$this->hasInput('focus') ? (string) $this->getInput('focus') : null,
+				return $views->face($filter['q'], (int) $this->getInput('page', 0),
+					(int) $this->getInput('size', LinkLensViews::FACE_PAGE_SIZE), $this->hasInput('focus') ? (string) $this->getInput('focus') : null,
 					// who may change the front panel definitions (linklens.panel.save): told which hosts they can
 					$this->checkAccess(CRoleHelper::ACTIONS_EDIT_MAPS)
 				);
@@ -56,7 +56,7 @@ class LinkLensData extends JsonAction {
 				return $views->port((string) $this->getInput('hostid', 0), (int) $this->getInput('ifindex', 0));
 			case 'list':
 				return $views->list($filter, $sort, $dir, (int) $this->getInput('page', 0),
-					(int) $this->getInput('size', 250)
+					(int) $this->getInput('size', LinkLensViews::LIST_PAGE_SIZE)
 				);
 			case 'graph':
 				// "<hostid>:<ifindex>" of the lines drawn by hand (at most as many as a layout holds)

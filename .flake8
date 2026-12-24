@@ -11,3 +11,4 @@ per-file-ignores =
     tests/test_edition.py: E501
     tests/test_i18n.py: E501
     tests/test_map_features.py: E501
+    tests/test_spacing.py: E501

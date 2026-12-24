@@ -7,11 +7,11 @@
  * Both editions are built from this source by tools/build_edition.py (the list of what is Pro: its PRO_ONLY). The
  * free edition differs in three ways:
  *  - The files of the Pro features are left out, with their actions and assets in manifest.json: the CSV export and
- *    comparison of the port list, Zabbix map generation, the cabling change history, the unused port inventory, the
- *    location history of the Find tab, the Excel workbook of the Map tab, the JSON / draw.io exports of the map
- *    (assets/js/linklens_pro.js, linklens_map_pro.js), the dashboard widget (module/LinkLensMapWidget) and
- *    cli/linklens_pro.py. A file of both editions must not use a class or define a function of these (the build checks
- *    it).
+ *    comparison of the port list, Zabbix map generation, the cabling change history, the new devices, the unused port
+ *    inventory, the location history of the search, the Excel workbook of the Map tab, the JSON / draw.io exports of
+ *    the map (assets/js/linklens_pro.js, linklens_map_pro.js), the dashboard widget (module/LinkLensMapWidget),
+ *    cli/linklens_pro.py and cli/linklens_newmac.py. A file of both editions must not use a class or define a function
+ *    of these (the build checks it).
  *  - PRO is false: the page settings of LinkLensView (edition, the token of Zabbix map generation).
  *  - The page (edition "free" from LinkLensView, or without linklens_pro.js) shows the entry points of the Pro
  *    features marked "Pro", without requesting their actions: isPro() of assets/js/linklens.js and

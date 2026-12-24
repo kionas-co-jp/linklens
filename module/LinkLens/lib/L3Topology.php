@@ -3,8 +3,8 @@
 // Copyright (c) 2026 Kionas Inc.
 /*
  * LinkLens for Zabbix - the L3 view: the IPv4 addresses of the interfaces (template 7.0-10, linklens.ipaddr) as
- * subnets, the routing neighbors (OSPF / BGP) and the routing tables (template 7.0-11, linklens.l3 /
- * linklens.routes[...]). Logic mirrors cli/linklens_cli.py (l3_graph(), routing_neighbors(), route_tables()).
+ * subnets and the routing neighbors (OSPF / BGP; template 7.0-11, linklens.l3). Logic mirrors cli/linklens_cli.py
+ * (l3_graph(), routing_neighbors()).
  */
 
 namespace Modules\LinkLens\Lib;
@@ -16,10 +16,8 @@ class L3Topology {
 	/** IPv4 addresses of the interfaces (template 7.0-10): the L3 view of the map */
 	public const IPADDR_KEY = 'linklens.ipaddr';
 
-	/** Routing neighbors (OSPF / BGP) and routing table of a router / L3 switch (template 7.0-11). */
+	/** Routing neighbors (OSPF / BGP) of a router / L3 switch (template 7.0-11). */
 	public const L3_KEY = 'linklens.l3';
-
-	public const ROUTES_KEY_PREFIX = 'linklens.routes[';
 
 	public const OSPF_STATES = [1 => 'down', 2 => 'attempt', 3 => 'init', 4 => 'two-way', 5 => 'exchange start',
 		6 => 'exchange', 7 => 'loading', 8 => 'full'
@@ -49,7 +47,7 @@ class L3Topology {
 				continue;
 			}
 			foreach ($json['a'] as $row) {
-				if (is_array($row) && count($row) === 3 && is_int($row[0]) && is_string($row[1]) && is_int($row[2])
+				if (self::isRow($row, 3) && is_int($row[0]) && is_string($row[1]) && is_int($row[2])
 						&& ip2long($row[1]) !== false && $row[2] >= 0 && $row[2] <= 32) {
 					$out[$item['hostid']][] = $row;
 				}
@@ -57,6 +55,11 @@ class L3Topology {
 		}
 
 		return $out;
+	}
+
+	/** A row of an item value: a list of $count values (not an object, whose keys are no places). */
+	private static function isRow($row, int $count): bool {
+		return is_array($row) && array_keys($row) === range(0, $count - 1);
 	}
 
 	/**
@@ -74,7 +77,7 @@ class L3Topology {
 
 	/**
 	 * Subnets ("<network>/<length>") of the L3 view of the hosts in $scope (graph(): those of their interface
-	 * addresses): the subnets that can appear on the map of these hosts (layouts: LayoutStore::redact()).
+	 * addresses): the subnets that can appear on the map of these hosts (layouts: LayoutAccess::redact()).
 	 *
 	 * @return array  subnet => true
 	 */
@@ -95,7 +98,7 @@ class L3Topology {
 	/** VLAN ID in the name of a VLAN interface (Vlan10, Vl10, Vlanif10, Vlan-interface10, irb.10, ve 10, BVI10), else null. */
 	public static function interfaceVlan(string $name): ?int {
 		return preg_match('/^(?:vlan(?:if|-interface)?|vl|irb|ve|bvi)[\s.\-]*(\d{1,4})$/i', trim($name), $m)
-				&& (int) $m[1] >= 1 && (int) $m[1] <= 4094
+				&& (int) $m[1] >= 1 && (int) $m[1] <= Vlans::MAX
 			? (int) $m[1]
 			: null;
 	}
@@ -131,9 +134,9 @@ class L3Topology {
 					$out_nodes[$id] ??= $nodes[$id] + ['routes' => ($count[$id] ?? 0) >= 2];
 				}
 				// the subnet of one place: "<network>/<length>", with "|<device>" when it is used in several places
-				self::addSubnet($cidr.$place, $cidr, $net['len'], $members, count($groups) > 1, $nodes, $out_nodes,
-					$out_links
-				);
+				self::addSubnet(['key' => $cidr.$place, 'cidr' => $cidr, 'len' => $net['len'], 'members' => $members,
+					'reused' => count($groups) > 1
+				], $nodes, $out_nodes, $out_links);
 			}
 		}
 		if ($routing) {
@@ -196,12 +199,12 @@ class L3Topology {
 	}
 
 	/**
-	 * The subnet $key ($cidr of one place) with its $members: a line between the two devices of a /30 or /31, else a
-	 * subnet node ("net:<key>", with the VLAN most of its VLAN interfaces are in; "reused" when $reused) and a line
-	 * from each member to it.
+	 * The subnet of one place ($subnet: 'key', its 'cidr', 'len', 'members', 'reused': it is used in several places):
+	 * a line between the two devices of a /30 or /31, else a subnet node ("net:<key>", with the VLAN most of its VLAN
+	 * interfaces are in; "reused") and a line from each member to it.
 	 */
-	private static function addSubnet(string $key, string $cidr, int $len, array $members, bool $reused, array $nodes,
-			array &$out_nodes, array &$out_links): void {
+	private static function addSubnet(array $subnet, array $nodes, array &$out_nodes, array &$out_links): void {
+		['key' => $key, 'cidr' => $cidr, 'len' => $len, 'members' => $members, 'reused' => $reused] = $subnet;
 		$end = static fn(string $id, array $m): array => [
 			'hostid' => $nodes[$id]['hostid'] ?? null, 'ifindex' => $m['ifindex'], 'port' => $m['port'],
 			'ip' => implode(', ', $m['ips'])
@@ -261,12 +264,12 @@ class L3Topology {
 			}
 			$rows = ['ospf' => [], 'bgp' => []];
 			foreach (is_array($json['ospf'] ?? null) ? $json['ospf'] : [] as $r) {
-				if (is_array($r) && count($r) === 3 && is_string($r[0]) && ip2long($r[0]) !== false && is_int($r[2])) {
+				if (self::isRow($r, 3) && is_string($r[0]) && ip2long($r[0]) !== false && is_int($r[2])) {
 					$rows['ospf'][] = [$r[0], is_string($r[1]) ? $r[1] : '', $r[2]];
 				}
 			}
 			foreach (is_array($json['bgp'] ?? null) ? $json['bgp'] : [] as $r) {
-				if (is_array($r) && count($r) === 4 && is_string($r[0]) && ip2long($r[0]) !== false && is_int($r[2])) {
+				if (self::isRow($r, 4) && is_string($r[0]) && ip2long($r[0]) !== false && is_int($r[2])) {
 					$rows['bgp'][] = [$r[0], is_int($r[1]) ? $r[1] : null, $r[2], is_string($r[3]) ? $r[3] : ''];
 				}
 			}
@@ -289,17 +292,7 @@ class L3Topology {
 	 */
 	private static function routingLinks(array $routing, array $addrs, array $nodes, array &$out_nodes,
 			array &$out_links): void {
-		$owner = [];
-		foreach ($addrs as $hostid => $rows) {
-			foreach ($rows as [, $ip]) {
-				$owner += [$ip => 'h:'.$hostid];
-			}
-		}
-		foreach ($nodes as $id => $node) {
-			if (($node['ip'] ?? '') !== '' && empty($node['inferred'])) {
-				$owner += [$node['ip'] => (string) $id];
-			}
-		}
+		$owner = self::addressOwners($addrs, $nodes);
 		$adj = [];
 		ksort($routing);
 		foreach ($routing as $hostid => $r) {
@@ -308,34 +301,13 @@ class L3Topology {
 				continue;
 			}
 			$peers = [];
-			foreach (['ospf' => self::OSPF_STATES, 'bgp' => self::BGP_STATES] as $proto => $states) {
-				foreach ($r[$proto] as $row) {
-					$state = $states[$row[2]] ?? 'unknown';
-					$up = $proto === 'ospf' ? in_array($row[2], [4, 8], true) : $row[2] === 6;
-					$b = $owner[$row[0]] ?? null;
-					if ($b === null || $b === $a || !array_key_exists($b, $nodes)) {
-						$peers[] = ['proto' => $proto, 'ip' => $row[0], 'state' => $state, 'up' => $up]
-							+ ($proto === 'bgp' ? ['as' => $row[1]] : ['rid' => $row[1]]);
-						continue;
-					}
-					$pair = [$a, $b];
-					sort($pair, SORT_STRING);
-					$key = 'rt|'.$proto.'|'.implode('|', $pair);
-					$link = &$adj[$key];
-					if ($link === null) {
-						$link = ['id' => $key, 'a' => $pair[0], 'b' => $pair[1], 'cidr' => '', 'proto' => $proto,
-							'state' => $state, 'up' => $up, 'a_ip' => '', 'b_ip' => '', 'a_port' => '', 'b_port' => '',
-							'a_ifindex' => null, 'b_ifindex' => null,
-							'a_hostid' => $nodes[$pair[0]]['hostid'] ?? null, 'b_hostid' => $nodes[$pair[1]]['hostid'] ?? null
-						];
-					}
-					elseif (!$up && $link['up']) {
-						[$link['up'], $link['state']] = [false, $state];
-					}
-					// the address of the neighbor is one of the other end
-					$link[$b === $pair[0] ? 'a_ip' : 'b_ip'] = $row[0];
-					unset($link);
+			foreach (self::routingRows($r) as $row) {
+				$b = $owner[$row['ip']] ?? null;
+				if ($b === null || $b === $a || !array_key_exists($b, $nodes)) {
+					$peers[] = $row;
+					continue;
 				}
+				self::addAdjacency($adj, $a, $b, $row, $nodes);
 			}
 			$out_nodes[$a] ??= $nodes[$a] + ['routes' => true];
 			$out_nodes[$a] += array_filter(['rid' => $r['rid'], 'as' => $r['as']], static fn($v): bool => $v !== null);
@@ -352,37 +324,61 @@ class L3Topology {
 	}
 
 	/**
-	 * Routing tables of the hosts (linklens.routes[*], template 7.0-11): hostid => ['r' => [[next hop ("" = directly
-	 * connected), ifIndex, protocol, type, [prefix, ...]], ...], 'trunc' => routes left out]. Hosts without the item
-	 * (no routing table, or more routes than {$LINKLENS.ROUTE.MAX}) are missing.
+	 * Which device of the map has an address: address => node id, by the interface addresses of the hosts ($addrs),
+	 * then by the addresses of the nodes (not of those inferred from the MAC address tables).
 	 */
-	public static function routeTables(array $hids): array {
-		$out = [];
-		if (!$hids) {
-			return $out;
+	private static function addressOwners(array $addrs, array $nodes): array {
+		$owner = [];
+		foreach ($addrs as $hostid => $rows) {
+			foreach ($rows as [, $ip]) {
+				$owner += [$ip => 'h:'.$hostid];
+			}
 		}
-		foreach (API::Item()->get([
-			'output' => ['hostid', 'key_', 'lastvalue', 'lastclock'],
-			'hostids' => $hids,
-			'search' => ['key_' => self::ROUTES_KEY_PREFIX],
-			'startSearch' => true,
-			'monitored' => true
-		]) as $item) {
-			$json = json_decode((string) $item['lastvalue'], true);
-			if (!is_array($json) || !is_array($json['r'] ?? null) || $item['lastclock'] <= 0) {
-				continue;
+		foreach ($nodes as $id => $node) {
+			if (($node['ip'] ?? '') !== '' && empty($node['inferred'])) {
+				$owner += [$node['ip'] => (string) $id];
 			}
-			$groups = [];
-			foreach ($json['r'] as $g) {
-				if (is_array($g) && count($g) === 5 && is_string($g[0]) && is_int($g[1]) && is_int($g[2]) && is_int($g[3])
-						&& is_array($g[4])) {
-					$groups[] = [$g[0], $g[1], $g[2], $g[3], array_values(array_filter($g[4], 'is_string'))];
-				}
-			}
-			$out[$item['hostid']] = ['r' => $groups, 'trunc' => is_int($json['trunc'] ?? null) ? $json['trunc'] : 0];
 		}
 
-		return $out;
+		return $owner;
+	}
+
+	/**
+	 * The routing neighbors of a device ($r of routingNeighbors()), OSPF first: [['proto' => 'ospf' | 'bgp', 'ip',
+	 * 'state' (its name), 'up' (full or two-way / established), 'rid' (OSPF) or 'as' (BGP)], ...].
+	 */
+	private static function routingRows(array $r): array {
+		$rows = [];
+		foreach (['ospf' => self::OSPF_STATES, 'bgp' => self::BGP_STATES] as $proto => $states) {
+			foreach ($r[$proto] as $row) {
+				$rows[] = ['proto' => $proto, 'ip' => $row[0], 'state' => $states[$row[2]] ?? 'unknown',
+					'up' => $proto === 'ospf' ? in_array($row[2], [4, 8], true) : $row[2] === 6
+				] + ($proto === 'bgp' ? ['as' => $row[1]] : ['rid' => $row[1]]);
+			}
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * The neighbor $row (routingRows()) that the device $a sees at the device $b, in the routing links ($adj: id =>
+	 * link): one link per protocol and pair of devices, not up as soon as one side says so.
+	 */
+	private static function addAdjacency(array &$adj, string $a, string $b, array $row, array $nodes): void {
+		$pair = [$a, $b];
+		sort($pair, SORT_STRING);
+		$key = 'rt|'.$row['proto'].'|'.implode('|', $pair);
+		$link = $adj[$key] ?? ['id' => $key, 'a' => $pair[0], 'b' => $pair[1], 'cidr' => '', 'proto' => $row['proto'],
+			'state' => $row['state'], 'up' => $row['up'], 'a_ip' => '', 'b_ip' => '', 'a_port' => '', 'b_port' => '',
+			'a_ifindex' => null, 'b_ifindex' => null,
+			'a_hostid' => $nodes[$pair[0]]['hostid'] ?? null, 'b_hostid' => $nodes[$pair[1]]['hostid'] ?? null
+		];
+		if (!$row['up'] && $link['up']) {
+			[$link['up'], $link['state']] = [false, $row['state']];
+		}
+		// the address of the neighbor is one of the other end
+		$link[$b === $pair[0] ? 'a_ip' : 'b_ip'] = $row['ip'];
+		$adj[$key] = $link;
 	}
 
 	/**

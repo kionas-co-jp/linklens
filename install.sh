@@ -14,7 +14,7 @@
 # one written by this script gets new mounts appended) and recreates the web container, if the compose file still gives
 # the configuration it runs with. An update keeps the layouts, the layout directory setting and the mounts.
 # With ZABBIX_URL and ZABBIX_TOKEN (Super admin) in the environment, the module is also registered and enabled, and the
-# template is imported, or updated when Zabbix has an older version (nothing deleted, macro values kept, a backup first).
+# template is imported, or updated when Zabbix has an older version (nothing deleted, its macros kept, a backup first).
 #
 #   sudo ./install.sh --external-scripts DIR
 #                                     on the Zabbix server (and each proxy): only copies the external check of the
@@ -79,7 +79,7 @@ Zabbixのフロントエンドを探して、LinkLensのモジュールをイン
   -h, --help          このヘルプ
 
 環境変数 ZABBIX_URL と ZABBIX_TOKEN(Super adminのAPIトークン)があれば、モジュールの登録と有効化もします。
-テンプレートもインポートし、古い版があれば更新します(削除はしません。テンプレートのマクロに設定した値は
+テンプレートもインポートし、古い版があれば更新します(削除はしません。テンプレートのマクロとその値は
 そのまま残し、更新前のテンプレートを /var/tmp に書き出します。名前を変えたテンプレートは更新しません)。
 ない場合は、管理 > 一般設定 > モジュール の「ディレクトリスキャン」で登録して有効にし、
 データ収集 > テンプレート の「インポート」でテンプレートを取り込んでください。
@@ -107,9 +107,9 @@ Finds the Zabbix frontend and installs (or updates) the LinkLens module.
   -h, --help          this help
 
 With ZABBIX_URL and ZABBIX_TOKEN (API token of a Super admin) in the environment, the module is also registered and
-enabled, and the template is imported, or updated when Zabbix has an older version (nothing is deleted, the values set
-on the template's macros stay, the template before the update is exported to /var/tmp; a renamed template is not
-updated). Otherwise use Administration > General > Modules > Scan directory and enable it, and import the template in
+enabled, and the template is imported, or updated when Zabbix has an older version (nothing is deleted, the macros
+of the template and their values stay, the template before the update is exported to /var/tmp; a renamed template
+is not updated). Otherwise use Administration > General > Modules > Scan directory and enable it, and import the template in
 Data collection > Templates > Import.
 EOF
     fi
@@ -139,8 +139,11 @@ check_path() {  # absolute, and safe to write into manifest.json / YAML / sed
         /*) ;;
         *) die "絶対パスを指定してください: $1" "not an absolute path: $1" ;;
     esac
+    # ("$" is a variable in a Compose file; a control character breaks manifest.json)
     case "$1" in
-        *[\"\\\|:,\&\ ]*) die "使えない文字(空白 \" \\ | : , &)を含むパスです: $1" "path with a character not supported (space \" \\ | : , &): $1" ;;
+        *[\"\\\|:,\&\ \$\`\']* | *[[:cntrl:]]*)
+            die "使えない文字(空白 \" \\ | : , & \$ \` ' 制御文字)を含むパスです: $1" \
+                "path with a character not supported (space \" \\ | : , & \$ \` ' control characters): $1" ;;
     esac
 }
 [ -z "$LAYOUT_DIR" ] || check_path "$LAYOUT_DIR"
@@ -198,9 +201,9 @@ install_module() {
     esac
     if [ "$name" = LinkLens ] && [ -d "$dest" ] && [ "$LAYOUT_SETTING" != "$old" ]; then
         from=${old:-$dest/data}
-        if ls "$from"/layout_* >/dev/null 2>&1; then
-            warn "保存済みのレイアウトは $from にあります。新しい保存先 $LAYOUT_SETTING に移してください(所有者とSELinuxのラベルも)" \
-                 "saved layouts are in $from: move them to the new layout directory $LAYOUT_SETTING (with owner and SELinux label)"
+        if has_file "$from"/layout_* "$from"/panel_* "$from"/newmacs.php; then
+            warn "保存済みのレイアウト(マップ、機器外観図)は $from にあります。新しい保存先 $LAYOUT_SETTING に移してください(所有者とSELinuxのラベルも)" \
+                 "saved layouts (maps, front panels) are in $from: move them to the new layout directory $LAYOUT_SETTING (with owner and SELinux label)"
         fi
     fi
     if [ "$DRY" = 1 ]; then
@@ -254,12 +257,22 @@ install_module() {
     STAGING='' REPLACING='' RETIRED=''
 }
 
+has_file() {  # FILE...: one of them is there (a pattern that matches nothing is no file)
+    for f in "$@"; do
+        [ ! -e "$f" ] || return 0
+    done
+    return 1
+}
+
 # check_new_layout_dir DIR: a directory that becomes the layout directory is given to the web server user
-# (prepare_layout_dir). One that exists must be empty or hold layouts only: not a directory in use for something else,
-# given by mistake (/var/lib/zabbix, /var/www), which would then be closed to its users.
+# (prepare_layout_dir). One that exists must be empty or hold only what the module keeps there (the layouts of the maps
+# and of the front panels, the new devices seen, their lock and temporary files): not a directory in use for something
+# else, given by mistake (/var/lib/zabbix, /var/www), which would then be closed to its users. "DIR/": a symbolic link
+# to a directory is looked into as well, since its target is what gets the new owner.
 check_new_layout_dir() {
     [ -d "$1" ] || return 0
-    other=$(find "$1" -mindepth 1 -maxdepth 1 ! -name 'layout_*' ! -name .lock ! -name .htaccess ! -name '.tmp_*' | head -n 3)
+    other=$(find "$1/" -mindepth 1 -maxdepth 1 ! -name 'layout_*' ! -name 'panel_*' ! -name newmacs.php \
+        ! -name .lock ! -name .newmacs.lock ! -name .htaccess ! -name '.tmp_*' | head -n 3)
     [ -z "$other" ] || die "$1 にはレイアウト以外のファイルがあります。レイアウトの保存先には、空のディレクトリか新しいディレクトリを指定してください(所有者とアクセス権を変更するため):
 $other" "$1 holds other files than layouts: give an empty or a new directory as the layout directory (its owner and permissions are changed):
 $other"
@@ -288,8 +301,8 @@ selinux_label() {  # DIR: the web server may write it (persistent with semanage)
 
 # setup_zabbix ID=RELATIVE_PATH...: by the API when ZABBIX_URL / ZABBIX_TOKEN are set, registers and enables the
 # modules, and imports the template, or updates it when Zabbix has an older version or the same version without items
-# of this package: nothing is deleted (items a new version no longer has stay, with their history), the values set on
-# the template's macros stay, and the template as it was is exported to /var/tmp first. A renamed template or a newer
+# of this package: nothing is deleted (items a new version no longer has stay, with their history), the macros of the
+# template and their values stay (update_macros()), and the template as it was is exported to /var/tmp first. A renamed template or a newer
 # one is not changed.
 setup_zabbix() {
     if [ -z "${ZABBIX_URL:-}" ] || [ -z "${ZABBIX_TOKEN:-}" ]; then
@@ -385,28 +398,131 @@ def missing_keys(tid, text):
     return keys
 
 
-def template(path):
+# The values the template's macros had in the packages before this one. A template that still has one of them was
+# never given a value of its own and takes the value of this package; any other value was set by an administrator and
+# stays (update_macros()). (A value that changes in tools/build_template.py is added here.)
+FORMER_DEFAULTS = {
+    '{$LINKLENS.IFNAME.NOT_MATCHES}': (
+        '^(Vl|Vlan|vlan|VLAN|Lo|lo|Null|Nu|Po|Port-channel|port-channel|Tunnel|Tu|StackPort|StackSub|CPU|Bluetooth'
+        '|bridge|Bridge)',
+        '^(Vl|Vlan|vlan|VLAN|Lo|lo|Null|Nu|Po|Port-channel|port-channel|Tunnel|Tu|StackPort|StackSub|CPU|Bluetooth'
+        '|bridge|Bridge|cmif[0-9]|enif[0-9]|swif[0-9])',
+        '^(Vl|Vlan|vlan|VLAN|Lo|lo|Null|Nu|Po[0-9]|Port-channel|Port-Channel|port-channel|Tunnel|Tu|StackPort|StackSub'
+        '|CPU|Bluetooth|bridge|Bridge|BRIDGE|cmif[0-9]|enif[0-9]|swif[0-9])',
+    ),
+    '{$LINKLENS.LLDPV2.OID}': ('1.3.111.2.802.1.1.13.1',),
+}
+
+
+# The macros of the template in the file of the package (written by tools/build_template.py): one line each for the
+# name, the value and the description
+MACROS_RE = re.compile(r"^    macros:\n((?:    - macro: .*\n(?:      (?:value|description): .*\n)*)+)(?=    \w+:)", re.M)
+IMPORT_KEYS = ('template_groups', 'templates', 'items', 'discoveryRules', 'triggers', 'graphs', 'httptests', 'valueMaps',
+               'templateDashboards')
+
+
+def yaml_scalar(text):
+    """A value of the template file on one line: plain, or in single quotes (a quote in it doubled)."""
+    text = text.strip()
+    if text[:1] == "'" and text[-1:] == "'" and len(text) > 1:
+        return text[1:-1].replace("''", "'")
+    if text[:1] in ('"', "'", '|', '>', '[', '{', '&', '*', '!'):
+        raise ValueError('テンプレートファイルの値が読めません' if ja else 'a value of the template file not read')
+    return text
+
+
+def package_macros(text):
+    """The macros of the template file: [{'macro', 'value', 'description'}, ...]."""
+    m = MACROS_RE.search(text)
+    if not m or len(MACROS_RE.findall(text)) != 1 or text.count('\n    macros:\n') != 1:
+        raise ValueError('テンプレートのマクロが読めません' if ja else 'macros of the template file not read')
+    macros = []
+    for line in m.group(1).splitlines():
+        key, value = line[6:].split(': ', 1) if ': ' in line else (line[6:].rstrip(':'), '')
+        if line.startswith('    - '):
+            macros.append({'macro': '', 'value': '', 'description': ''})
+        macros[-1][key] = yaml_scalar(value)
+    return macros
+
+
+def package_template(path):
+    """The template file of the package: its text, and what tells which template it is and in which version."""
     with open(path, encoding='utf-8') as f:
         text = f.read()
-    unquote = lambda m: m.group(1).strip().strip('\'"') if m else ''  # noqa: E731
-    uuid = unquote(re.search(r'^  templates:\n  - uuid: (.+)$', text, re.M))
-    name = unquote(re.search(r'^    template: (.+)$', text, re.M))
-    version = unquote(re.search(r'^    vendor:\n      name: .*\n      version: (.+)$', text, re.M))
-    if not uuid or not name or not version:
+    # the lines of the template itself, as tools/build_template.py writes them: a description elsewhere in the file
+    # (of an item, of a trigger) is not taken for that of the template
+    head = re.search(r'^  templates:\n  - uuid: (.+)\n    template: (.+)\n    name: .+\n    description: (.+)\n'
+                     r'    vendor:\n      name: (.+)\n      version: (.+)$', text, re.M)
+    if not head:
         raise ValueError('%s: %s' % (path, 'テンプレートの名前と版が読めません' if ja else 'template name and version not found'))
+    uuid, name, description, vendor, version = (yaml_scalar(value) for value in head.groups())
+    return {'text': text, 'uuid': uuid, 'name': name, 'description': description, 'vendor': vendor,
+            'version': version}
+
+
+def update_macros(tid, macros):
+    """The macros of the template (tid) for an update: the macros the template does not have yet are added, a macro
+    that still has the default of a former package gets the new one, and the descriptions are those of the package.
+    Nothing else is touched: not a value an administrator set (of a secret macro, the API does not even tell it),
+    not the macros added to the template (the SNMP community, a macro with a context)."""
+    have = {m['macro']: m for m in call('usermacro.get', {
+        'output': ['hostmacroid', 'macro', 'value', 'type', 'description'], 'hostids': [tid]})}
+    for m in macros:
+        old = have.get(m['macro'])
+        if old is None:
+            call('usermacro.create', dict(m, hostid=tid))
+            say('マクロ %s を追加しました' % m['macro'], 'macro %s added' % m['macro'])
+            continue
+        change = {}
+        # a secret macro has no value in the answer: never one of these
+        if old.get('value') in FORMER_DEFAULTS.get(m['macro'], ()):
+            change['value'] = m['value']
+        if old.get('description') != m['description']:
+            change['description'] = m['description']
+        if change:
+            call('usermacro.update', dict(change, hostmacroid=old['hostmacroid']))
+        if 'value' in change:
+            say('マクロ %s は新しい既定値になりました' % m['macro'], 'macro %s has its new default value' % m['macro'])
+
+
+def update_template(tid, package):
+    """Brings the template (tid) to the version of the package. The import updates what the template holds (items,
+    rules, triggers, graphs, value maps), not the template itself: of a template it updates, Zabbix replaces the
+    macros by those of the file, so that the macros an administrator added are deleted and the values set are
+    written over, of secret macros too, which cannot be read to be put back. The macros are brought up to date by
+    update_macros(), the description and the version by template.update; the version last, so that the next run
+    does all of it again when a call failed."""
+    macros = package_macros(package['text'])
+    # the template as it is, for going back (Data collection > Templates > Import)
+    backup = call('configuration.export', {'options': {'templates': [tid]}, 'format': 'yaml'})
+    fd, saved = tempfile.mkstemp(prefix='linklens-template-%s-' % time.strftime('%Y%m%d-%H%M%S'), suffix='.yaml',
+                                 dir='/var/tmp' if os.path.isdir('/var/tmp') else None)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(backup)
+    say('更新前のテンプレート: %s' % saved, 'the template before the update: %s' % saved)
+    update_macros(tid, macros)
+    # nothing is deleted: an item a new version no longer has stays, with its history, on the template and the hosts
+    rules = {key: {'createMissing': True, 'updateExisting': True} for key in IMPORT_KEYS}
+    rules['template_groups'] = rules['templates'] = {'createMissing': True}
+    call('configuration.import', {'format': 'yaml', 'source': package['text'], 'rules': rules}, timeout=300)
+    call('template.update', {'templateid': tid, 'description': package['description'],
+                             'vendor_name': package['vendor'], 'vendor_version': package['version']})
+
+
+def template(path):
+    package = package_template(path)
+    name, version = package['name'], package['version']
     output = ['templateid', 'host', 'vendor_version']
     # by name, then by uuid: the import finds a template by its uuid too
     found = call('template.get', {'output': output, 'filter': {'host': name}}) or \
-        call('template.get', {'output': output, 'filter': {'uuid': uuid}})
-    keys = ('template_groups', 'templates', 'items', 'discoveryRules', 'triggers', 'graphs', 'httptests', 'valueMaps',
-            'templateDashboards')
+        call('template.get', {'output': output, 'filter': {'uuid': package['uuid']}})
     if not found:
-        rules = {key: {'createMissing': True} for key in keys}
-        call('configuration.import', {'format': 'yaml', 'source': text, 'rules': rules}, timeout=300)
+        rules = {key: {'createMissing': True} for key in IMPORT_KEYS}
+        call('configuration.import', {'format': 'yaml', 'source': package['text'], 'rules': rules}, timeout=300)
         say('テンプレート %s %s をインポートしました' % (name, version), 'template %s %s imported' % (name, version))
         return
     tid, have = found[0]['templateid'], found[0].get('vendor_version') or ''
-    if found[0]['host'] != name:  # the import would give it back the name of the package
+    if found[0]['host'] != name:  # not the template as the package names it: left to the administrator
         say('テンプレート %s は名前が変更されているため、更新しません(このパッケージの版: %s)。更新するには、データ収集 > テンプレート の'
             '「インポート」で %s を取り込んでください' % (found[0]['host'], version, path),
             'template %s was renamed: not updated (version of this package: %s); to update it, import %s in Data '
@@ -415,7 +531,7 @@ def template(path):
     added = 0
     if have and version_key(have) == version_key(version):
         # the same version without items of this package (the template of another edition of LinkLens): they are added
-        added = len(missing_keys(tid, text))
+        added = len(missing_keys(tid, package['text']))
         if not added:
             say('テンプレート %s %s は最新です' % (name, have), 'template %s %s is up to date' % (name, have))
             return
@@ -423,33 +539,13 @@ def template(path):
         say('テンプレート %s はこのパッケージ(%s)より新しい版 %s です(変更しません)' % (name, version, have),
             'template %s is %s, newer than that of this package (%s): not changed' % (name, have, version))
         return
-    # the template as it is, for going back (Data collection > Templates > Import)
-    backup = call('configuration.export', {'options': {'templates': [tid]}, 'format': 'yaml'})
-    fd, saved = tempfile.mkstemp(prefix='linklens-template-%s-' % time.strftime('%Y%m%d-%H%M%S'), suffix='.yaml',
-                                 dir='/var/tmp' if os.path.isdir('/var/tmp') else None)
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(backup)
-    # values set on the template's macros stay: the import would give them the values of the package
-    before = call('usermacro.get', {'output': ['hostmacroid', 'macro', 'value', 'type'], 'hostids': [tid]})
-    # nothing is deleted: an item a new version no longer has stays, with its history, on the template and the hosts
-    rules = {key: {'createMissing': True, 'updateExisting': True} for key in keys}
-    rules['template_groups'] = {'createMissing': True}
-    call('configuration.import', {'format': 'yaml', 'source': text, 'rules': rules}, timeout=300)
+    update_template(tid, package)
     if added:
         say('テンプレート %s %s に、このパッケージのアイテム %d 個を追加しました' % (name, version, added),
             'template %s %s: %d items of this package added' % (name, version, added))
     else:
         say('テンプレート %s を %s から %s に更新しました' % (name, have or '(版は不明)', version),
             'template %s updated from %s to %s' % (name, have or '(version unknown)', version))
-    say('更新前のテンプレート: %s' % saved, 'the template before the update: %s' % saved)
-    after = {m['macro']: m for m in call('usermacro.get', {'output': ['hostmacroid', 'macro', 'value', 'type'],
-                                                             'hostids': [tid]})}
-    for m in before:
-        now = after.get(m['macro'])
-        if now and m['type'] == now['type'] and m.get('value') is not None and m['value'] != now.get('value'):
-            call('usermacro.update', {'hostmacroid': now['hostmacroid'], 'value': m['value']})
-            # not the value: a macro can hold SNMPv3 pass phrases ({$LINKLENS.CISCO.FDB.OPTIONS})
-            say('マクロ %s の値はそのままです' % m['macro'], 'macro %s keeps its value' % m['macro'])
 
 
 try:
@@ -645,6 +741,7 @@ $found"
     if [ -z "$HOST_DIR" ]; then  # next to the LinkLens module mounted already (adding the widget of LinkLens Pro)
         mount=$(mount_of "$CONTAINER" "$root/modules/LinkLens")
         case "$mount" in bind\|*) HOST_DIR=$(dirname "${mount#bind|}") ;; *) HOST_DIR=$DEFAULT_HOST_DIR ;; esac
+        check_path "$HOST_DIR"  # (of a mount made by hand: it goes into the YAML with the widget)
     fi
     # the layout directory is not mounted yet: the one that will be
     [ -n "$(mount_of "$CONTAINER" "$root/modules/LinkLens/data")" ] || check_new_layout_dir "${LAYOUT_DIR:-$DEFAULT_LAYOUT_DIR}"
@@ -789,9 +886,25 @@ show_mounts() {  # FILE: not ours, not changed
 
 write_mounts() {  # FILE APPEND: a new file with the service and its volumes, or the volumes appended to ours
     if [ -n "$2" ]; then
+        # only those the file does not have yet (a run before this one wrote them, the container is not recreated yet)
+        new=$(printf '%s\n' "$volumes" | grep -Fvx -f "$1") || new=''
+        if [ -z "$new" ]; then
+            info "$1 にはマウントが書かれています" "$1 has the mounts already"
+            return 0
+        fi
+        # A directory of the container the file mounts already, from another directory of the host (that run had
+        # another --host-dir / --layout-dir) or with other options: Compose takes no two volumes for one target
+        clash=$(printf '%s\n' "$new" | awk -F: '
+            { target = $2; sub(/"$/, "", target) }
+            NR == FNR { wanted[target] = 1; next }
+            target in wanted { sub(/^ *- /, ""); print; exit }' - "$1")
+        [ -z "$clash" ] || die "$1 には、コンテナの同じディレクトリへの別のマウントがすでに書かれています: $clash
+    それを書いたときと同じ --host-dir / --layout-dir で実行するか、その行を削除してから、もう一度実行してください" \
+            "$1 already has another mount for the same directory of the container: $clash
+    run again with the --host-dir / --layout-dir of the run that wrote it, or remove that line first"
         info "$1 にマウントを追加します:" "adding the mounts to $1:"
-        printf '%s\n' "$volumes" | sed 's/^/    | /'
-        [ "$DRY" = 1 ] || printf '%s\n' "$volumes" >>"$1"
+        printf '%s\n' "$new" | sed 's/^/    | /'
+        [ "$DRY" = 1 ] || printf '%s\n' "$new" >>"$1"
     else
         info "$1 を作ります:" "writing $1:"
         printf '%s\n%s\n%s\n%s\n%s\n' "$MARKER" 'services:' "  $service:" '    volumes:' "$volumes" | sed 's/^/    | /'

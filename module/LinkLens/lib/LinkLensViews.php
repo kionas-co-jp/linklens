@@ -14,8 +14,8 @@
  *  graph    the map: nodes and links (LinkLensRepository::graph)
  *  ports    the ports of one host (map editor: bind a line to a port)
  *
- * The rows mirror module/LinkLens/assets/js/linklens.js (local demo) and cli/linklens_cli.py. The CSV of the port list
- * and the comparison with a CSV (LinkLens Pro) use the rows of matchingRows().
+ * The rows mirror module/LinkLens/assets/js/linklens_list.js (local demo) and cli/linklens_cli.py. The CSV of the port
+ * list and the comparison with a CSV (LinkLens Pro) use the rows of matchingRows().
  */
 
 namespace Modules\LinkLens\Lib;
@@ -26,6 +26,9 @@ class LinkLensViews {
 
 	public const FACE_PAGE_SIZES = [10, 25, 50, 100];
 	public const LIST_PAGE_SIZES = [100, 250, 500, 1000];
+	/** The page sizes of a request without one (or with one not offered). */
+	public const FACE_PAGE_SIZE = 25;
+	public const LIST_PAGE_SIZE = 250;
 	/** Hosts on the map at most (the first ones in name order). */
 	public const GRAPH_LIMIT = 1000;
 	/** Sortable port list columns. */
@@ -89,7 +92,7 @@ class LinkLensViews {
 	 * is cleared when it hides that host).
 	 */
 	public function face(string $q, int $page, int $size, ?string $focus, bool $editable = false): array {
-		$size = Paging::size($size, self::FACE_PAGE_SIZES, 25);
+		$size = Paging::size($size, self::FACE_PAGE_SIZES, self::FACE_PAGE_SIZE);
 		$hosts = $this->filterHosts($q);
 		if ($focus !== null && array_key_exists($focus, $this->scope)) {
 			if (!array_key_exists($focus, $hosts)) {
@@ -122,6 +125,10 @@ class LinkLensViews {
 			}
 			if (array_key_exists((string) $hostid, $writable)) {
 				$entry['editable'] = true;
+			}
+			// when the port table was read last, as the other times of the page: in the time zone of the user
+			if ($entry['lastclock'] > 0) {
+				$entry['last_time'] = date('Y-m-d H:i:s', (int) $entry['lastclock']);
 			}
 		}
 		unset($entry);
@@ -161,6 +168,12 @@ class LinkLensViews {
 
 	/** Problems listed per host (tooltip of a device): the most severe, newest first. */
 	private const PROBLEM_LIST = 5;
+	/** Characters of the name of a problem listed, at most. */
+	private const PROBLEM_NAME_MAX = 200;
+	/** Hosts whose problems one problem.get reads. */
+	private const PROBLEM_HOSTS_BATCH = 500;
+	/** IDs one get by IDs asks for (triggers, hosts in maintenance). */
+	private const ID_BATCH = 1000;
 
 	/**
 	 * The map, with the Zabbix problems of its hosts ("problems": hostid => count per severity 0..5, hosts without
@@ -172,9 +185,7 @@ class LinkLensViews {
 	 *   l3         the L3 view ("l3": subnets and the devices in them, L3Topology::graph())
 	 */
 	public function graph(array $bind = [], array $options = []): array {
-		$graph = $this->repo->graph($this->scope, $this->stats(), self::GRAPH_LIMIT, $bind, !empty($options['mac']),
-			!empty($options['l3'])
-		);
+		$graph = $this->repo->graph($this->scope, $this->stats(), self::GRAPH_LIMIT, $bind, $options);
 		$hostids = self::graphHostids($graph);
 		[$counts, $lists] = self::hostProblems($hostids);
 		$graph['problems'] = (object) $counts;
@@ -205,34 +216,11 @@ class LinkLensViews {
 	 * [name, severity, acknowledged, suppressed, clock].
 	 */
 	public static function hostProblems(array $hostids, array $filters = ['suppressed' => false]): array {
-		$problems = [];
-		foreach (array_chunk($hostids, 500) as $chunk) {
-			$options = [
-				'output' => ['eventid', 'objectid', 'name', 'severity', 'acknowledged', 'suppressed', 'clock'],
-				'source' => EVENT_SOURCE_TRIGGERS,
-				'object' => EVENT_OBJECT_TRIGGER,
-				'hostids' => $chunk,
-				'symptom' => false
-			] + $filters;
-			foreach (API::Problem()->get($options) as $problem) {
-				$problems[$problem['eventid']] = $problem;
-			}
-		}
+		$problems = self::problems($hostids, $filters);
 		if (!$problems) {
 			return [[], []];
 		}
-
-		$triggers = [];
-		foreach (array_chunk(array_values(array_unique(array_column($problems, 'objectid'))), 1000) as $chunk) {
-			$triggers += API::Trigger()->get([
-				'output' => [],
-				'selectHosts' => ['hostid'],
-				'triggerids' => $chunk,
-				'monitored' => true,
-				'skipDependent' => true,
-				'preservekeys' => true
-			]);
-		}
+		$triggers = self::problemTriggers($problems);
 
 		$in_map = array_flip($hostids);
 		$counts = [];
@@ -245,8 +233,9 @@ class LinkLensViews {
 				}
 				$counts[$hostid] ??= array_fill(0, TRIGGER_SEVERITY_COUNT, 0);
 				$counts[$hostid][(int) $problem['severity']]++;
-				$lists[$hostid][] = [mb_substr((string) $problem['name'], 0, 200), (int) $problem['severity'],
-					$problem['acknowledged'] == 1, $problem['suppressed'] == 1, (int) $problem['clock']
+				$lists[$hostid][] = [mb_substr((string) $problem['name'], 0, self::PROBLEM_NAME_MAX),
+					(int) $problem['severity'], $problem['acknowledged'] == 1, $problem['suppressed'] == 1,
+					(int) $problem['clock']
 				];
 			}
 		}
@@ -259,10 +248,51 @@ class LinkLensViews {
 		return [$counts, $lists];
 	}
 
+	/** The problems of the hosts as hostProblems() takes them: eventid => problem. */
+	private static function problems(array $hostids, array $filters): array {
+		$problems = [];
+		foreach (array_chunk($hostids, self::PROBLEM_HOSTS_BATCH) as $chunk) {
+			$options = [
+				'output' => ['eventid', 'objectid', 'name', 'severity', 'acknowledged', 'suppressed', 'clock'],
+				'source' => EVENT_SOURCE_TRIGGERS,
+				'object' => EVENT_OBJECT_TRIGGER,
+				'hostids' => $chunk,
+				'symptom' => false
+			] + $filters;
+			// a call the API refuses (an option of $filters) returns false: no problems, the view still loads
+			foreach (API::Problem()->get($options) ?: [] as $problem) {
+				$problems[$problem['eventid']] = $problem;
+			}
+		}
+
+		return $problems;
+	}
+
+	/**
+	 * The triggers of the problems with their hosts, those monitored and not depending on a trigger in problem state:
+	 * triggerid => ['hosts' => [['hostid'], ...]].
+	 */
+	private static function problemTriggers(array $problems): array {
+		$triggers = [];
+		$triggerids = array_values(array_unique(array_column($problems, 'objectid')));
+		foreach (array_chunk($triggerids, self::ID_BATCH) as $chunk) {
+			$triggers += API::Trigger()->get([
+				'output' => [],
+				'selectHosts' => ['hostid'],
+				'triggerids' => $chunk,
+				'monitored' => true,
+				'skipDependent' => true,
+				'preservekeys' => true
+			]) ?: [];
+		}
+
+		return $triggers;
+	}
+
 	/** Hostids (of $hostids) in maintenance. */
 	private static function inMaintenance(array $hostids): array {
 		$out = [];
-		foreach (array_chunk($hostids, 1000) as $chunk) {
+		foreach (array_chunk($hostids, self::ID_BATCH) as $chunk) {
 			foreach (API::Host()->get([
 				'output' => ['hostid'],
 				'hostids' => $chunk,
@@ -290,7 +320,10 @@ class LinkLensViews {
 
 	/** Ports of one host (physical ports first: the map editor offers them for binding a line). */
 	public function ports(string $hostid): array {
-		$host = $this->repo->host($this->scope, $this->stats(), $hostid);
+		// the names of the ports: of the port table alone, no metric item is read
+		$host = array_key_exists($hostid, $this->scope)
+			? $this->repo->entries([$hostid => $this->scope[$hostid]], 'none')[$hostid]
+			: null;
 		$ports = [];
 		foreach ($host['ports'] ?? [] as $port) {
 			$ports[] = ['ifindex' => $port['ifindex'], 'name' => $port['name'], 'show' => (int) !empty($port['show'])];
@@ -321,7 +354,7 @@ class LinkLensViews {
 	 * @param array $f  ['q' => '', 'physical' => true, 'connected' => false, 'down' => false]
 	 */
 	public function list(array $f, ?string $sort, int $dir, int $page, int $size): array {
-		$size = Paging::size($size, self::LIST_PAGE_SIZES, 250);
+		$size = Paging::size($size, self::LIST_PAGE_SIZES, self::LIST_PAGE_SIZE);
 		$page = max(0, $page);
 		if (trim($f['q']) === '' && !$f['connected'] && !$f['down'] && $sort === null) {
 			return $this->plainPage($f['physical'], $page, $size);
@@ -446,8 +479,9 @@ class LinkLensViews {
 
 	/**
 	 * Port list rows of some hosts: hostid => rows, ports in natural order, one row per neighbor (at least one per
-	 * port). key = "host|port|n" (n-th row of that port), as the CSV comparison matches rows. $traffic: with traffic
-	 * and utilization (state and speed come from the port table either way).
+	 * port). key = "host|port|n" (n-th row of that port), the name of the row in the CSV comparison (which pairs the
+	 * rows of a port by their neighbor). $traffic: with traffic and utilization (state and speed come from the port
+	 * table either way).
 	 */
 	private function rowsOf(array $hosts, bool $physical, bool $traffic = true): array {
 		return self::entryRows($this->resolvedEntries($hosts, $traffic), $physical);
@@ -603,7 +637,7 @@ class LinkLensViews {
 	 * What the column "Details" of the port list shows of a row, as text (sorting): the link aggregation, half
 	 * duplex, a spanning tree state other than forwarding, a PoE fault, PoE that delivers (with the power when the
 	 * device reports it: "PoE 6.3W"), the light received.
-	 * As detailText() of linklens.js.
+	 * As detailText() of linklens_util.js.
 	 */
 	private static function detailText(array $r): string {
 		$poe = $r['poe']['status'] ?? '';
@@ -621,7 +655,7 @@ class LinkLensViews {
 	/**
 	 * Empty values first, then numbers numerically, then everything else in natural order. By class first, so that
 	 * the order is the same whatever values are compared ("1e3", "200", "5x" mixed): usort() and the merge of the
-	 * sorted CSV (LinkLens Pro) need one order. As cmpValues() of linklens.js.
+	 * sorted CSV (LinkLens Pro) need one order. As cmpValues() of linklens_list.js.
 	 */
 	public static function compareValues($a, $b): int {
 		$class = static fn($v): int => $v === null || $v === '' ? 0 : (is_numeric($v) ? 1 : 2);

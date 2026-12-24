@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Kionas Inc.
-"""The Find tab of the demo page gives what the CLI gives (the PHP module mirrors both): where a device is connected
-(find of tests/demo_server.js / find_endpoints()), the path between two addresses (tracePath() / trace_path(), also on
-routing tables made for the test: equal routes, a routing table cut off, a discarding route, a loop, no route, a
-device without a routing table), what a search text is (classifyQuery() / classify_query()) and the network
-devices not in Zabbix (discover / discover()). The page gets the data of
+"""The search of the demo page gives what the CLI gives (the PHP module mirrors both): where a device is connected
+(find of tests/demo_server.js / find_endpoints()), what a search text is (classifyQuery() / classify_query()) and the
+network devices not in Zabbix (discover / discover()). The page gets the data of
 the mock network of tests/mock_env.py (writes no files). With PHP also the model of a device and the port details as
 the module reads them (PortDetails::device() / device_fields(), PortDetails::fields() / detail_fields()).
 
 With PHP (the command "php", or the one in LINKLENS_PHP, e.g. "docker run --rm -i -v $PWD:/src -w /src php:8.3-cli php")
-the same cases also go through the PHP module (tests/php_logic.php: EndpointFinder::classify(), PathTrace::trace(),
-LinkLensViews::fmtNumber(), PortDetails::device(), PortDetails::fields(), EndpointFinder::macHasPart()).
+the same cases also go through the PHP module (tests/php_logic.php: EndpointFinder::classify(), LinkLensViews::fmtNumber(), PortDetails::device(), PortDetails::fields(), EndpointFinder::macHasPart()).
 
   python3 tests/build_demo.py && python3 tests/test_find.py
 """
@@ -45,34 +42,6 @@ MAC_PARTS = [['001122334455', '0011', True], ['001122334455', '1122', True], ['0
              ['a0011f223344', '0011', False], ['001122334455', '0112', False], ['0a0a0a0a0a0a', 'a0a0', False],
              ['0a0a0a0a0a0a', '0a0a', True], ['00112233aabb', '00112', True], ['000112233aab', '0011', False]]
 
-# routing tables made for the test: hostid => [[ifIndex, address, prefix length], ...] and
-# hostid => {'r': [[next hop, ifIndex, protocol, type, [prefix, ...]], ...], 'trunc': routes left out}
-ADDRS = {
-    '1': [[1, '10.1.0.1', 24], [2, '10.0.0.1', 30], [3, '10.0.0.5', 30], [4, '10.0.9.1', 24]],
-    '2': [[1, '10.0.0.2', 30], [2, '10.2.0.1', 24], [3, '10.0.1.1', 30], [4, '10.0.9.2', 24]],
-    '3': [[1, '10.0.0.6', 30], [2, '10.3.0.1', 24], [3, '10.0.1.2', 30]],
-    '4': [[1, '10.0.9.4', 24], [2, '10.4.0.1', 24], [3, '10.0.2.1', 30]],
-    '5': [[1, '10.0.2.2', 30], [2, '10.5.0.1', 24]],
-}
-ROUTES = {
-    '1': {'r': [['10.0.0.2', 2, 13, 4, ['10.2.0.0/24', '10.3.0.0/24', '10.6.0.0/16']],
-                ['10.0.0.6', 3, 13, 4, ['10.3.0.0/24', '10.7.0.0/24']], ['10.0.0.2', 0, 3, 4, ['10.8.0.0/24']],
-                ['', 0, 3, 2, ['10.66.0.0/16']], ['172.16.0.1', 2, 14, 4, ['0.0.0.0/0']],
-                ['10.0.9.4', 4, 3, 4, ['10.5.0.0/24']]], 'trunc': 0},
-    '2': {'r': [['10.0.0.1', 1, 13, 4, ['10.1.0.0/24', '10.7.0.0/24']], ['10.0.1.2', 3, 13, 4, ['10.3.0.0/24']],
-                ['10.0.0.1', 1, 8, 4, ['10.6.6.0/24']]], 'trunc': 12},
-    '3': {'r': [['10.0.0.5', 1, 13, 4, ['10.1.0.0/24']], ['10.0.1.1', 3, 13, 4, ['10.2.0.0/24', '10.7.0.0/24']],
-                ['', 2, 2, 3, ['10.3.0.0/24']]], 'trunc': 0},
-    '5': {'r': [['10.0.2.1', 1, 3, 4, ['0.0.0.0/0']]], 'trunc': 0},
-}
-PATHS = [
-    ('10.1.0.9', '10.2.0.9'), ('10.1.0.9', '10.3.0.9'), ('10.2.0.9', '10.1.0.9'), ('10.1.0.9', '10.7.0.1'),
-    ('10.1.0.9', '10.66.1.1'), ('10.1.0.9', '8.8.8.8'), ('10.2.0.9', '8.8.8.8'), ('10.1.0.9', '10.8.0.1'),
-    ('10.1.0.9', '10.5.0.9'), ('10.5.0.9', '10.1.0.9'), ('10.4.0.9', '10.5.0.9'), ('10.4.0.9', '10.3.0.9'),
-    ('10.0.9.9', '10.3.0.9'), ('10.1.0.1', '10.0.0.6'), ('10.1.0.9', '10.1.0.10'), ('10.2.0.9', '10.6.6.6'),
-    ('9.9.9.9', '10.1.0.9'), ('10.1.0.9', '10.6.1.1'), ('10.3.0.1', '10.3.0.1'), ('10.5.0.9', '10.9.9.9'),
-]
-
 
 # the template gives one decimal: no values half way between two of them (the languages round those differently)
 # LLDP / CDP capabilities of a neighbor -> a candidate of the network devices not in Zabbix (both editions): a bridge or
@@ -80,6 +49,11 @@ PATHS = [
 # stay
 CAPS = [(['bridge'], True), (['router'], True), (['bridge', 'router'], True), (['bridge', 'wlan'], True),
         (['bridge', 'phone'], False), (['router', 'station'], False), (['phone'], False), (['wlan'], False), ([], False)]
+# management addresses of neighbors: a candidate for a new host or not (Discovery::hostAddress())
+HOST_ADDRESSES = [('192.168.1.1', True), ('172.16.0.254', True), ('223.255.255.1', True), ('0.0.0.0', False),
+                  ('0.1.2.3', False), ('127.0.0.1', False), ('169.254.169.254', False), ('169.253.1.1', True),
+                  ('224.0.0.1', False), ('240.0.0.1', False), ('255.255.255.255', False), ('010.0.0.1', False),
+                  ('10.0.0.256', False), ('\u0661\u0660.0.0.1', False), ('10.0.0', False), (' 10.0.0.1', False)]
 NUMBERS = [0, 1, -1, 6.3, -3.2, -18.5, 12.44, 12.46, -0.04, 0.04, 100, '7.0', -2.0, 15.4, None, '']
 # ... as text: one decimal at most, without a trailing ".0" (fmtNum1() of the page, LinkLensViews::fmtNumber())
 NUMBER_TEXTS = ['0', '1', '-1', '6.3', '-3.2', '-18.5', '12.4', '12.5', '0', '0', '100', '7', '-2', '15.4', '', '']
@@ -100,7 +74,32 @@ PORT_FIELDS = [
      'tag': '10,20-30'},
     {'hub': [1, 2, 2, 2]}, {'hub': [2, 0, 1, 9, True, 'x']}, {'hub': [1]}, {'hub': [1] * 65}, {'hub': 'up'},
     {'dx': 1, 'stp': 1, 'poe': [9], 'rx': -70, 'x': ' \x01 ', 'pvid': 5000, 'tag': '1;2'}, {},
+    # the MTU of a port (template 7.0-19): 64..65535
+    {'mtu': 9216}, {'mtu': 64}, {'mtu': 63}, {'mtu': 65536}, {'mtu': 1500.5}, {'mtu': '1500'}, {'mtu': 0},
+    {'mtu': -1},
 ]
+
+# the ends of a link (LinkLensRepository::mismatch() / mismatch()): speed, duplex (an MTU is no mismatch: devices
+# report different things as it); only when both are up
+UP = {'oper': 1}
+MISMATCHES = [
+    [dict(UP, speed=1000000000), dict(UP, speed=100000000)], [dict(UP, speed=1e9), dict(UP, speed=1000000000)],
+    [dict(UP, speed=0), dict(UP, speed=1e8)], [dict(UP, speed=None), dict(UP, speed=1e8)],
+    [dict(UP, duplex='half'), dict(UP, duplex='full')], [dict(UP, duplex='full'), dict(UP)],
+    [dict(UP, mtu=1500), dict(UP, mtu=1522)], [dict(UP, mtu=1500), dict(UP, mtu=1523)],
+    [dict(UP, mtu=9000), dict(UP, mtu=9216)], [dict(UP, mtu=8999), dict(UP, mtu=9216)],
+    [dict(UP, mtu=0), dict(UP, mtu=9216)],
+    [dict(UP, speed=1e9, duplex='full', mtu=1500), dict(UP, speed=1e8, duplex='half', mtu=9216)],
+    [{'oper': 2, 'speed': 1e9}, dict(UP, speed=1e8)], [{'speed': 1e9}, {'speed': 1e8}],
+]
+# the PoE power sources of linklens.portx (PortDetails::poe() / poe_fields())
+POES = [
+    {'pse': [[1, 370, 52, 1], [2, 740, 703, 1]]}, {'pse': [[1, 3, 1, 3]]}, {'pse': [[1, 0, 0, 1], [2, 'x', 1]]},
+    {'pse': [[1, 1000, 1001, 9]]}, {'pse': [[1, 1000001, 1]]}, {'pse': 'x'}, {}, {'pse': [[1, 300, 1]]},
+]
+# MAC addresses in any notation: listed (MA-L, MA-M, MA-S / IAB), locally administered, group, not an address
+VENDOR_MACS = ['00:50:56:00:00:01', '0050.c200.1234', '3C-52-82-00-00-01', '02:42:ac:11:00:02', '01:00:5e:00:00:01',
+               'ff:ff:ff:ff:ff:ff', 'rt01-chassis', '', '70:b3:d5:00:10:01', 'fc:ff:ff:ff:ff:ff']
 
 # the counts of the summary with the ports of the switching hubs one by one (PortDetails::hubCounts()): LAN1 and LAN2
 # hubs of 4 ports, LAN5 a hub administratively down, WAN1 a hub not shown, LAN6 a "hub" of one port (the interface)
@@ -117,6 +116,32 @@ HUB_COUNTS = [
                                    '5': ['up', 'down'], '6': ['up'], '91': ['up', 'up']}},
      {'ports': 13, 'up': 5, 'down': 5, 'admin_down': 2}),
     ({'ports': HUB_PORTS, 'hubs': {}}, {'ports': 6, 'up': 4, 'down': 1, 'admin_down': 1})]
+
+# port tables as an item value may hold them (a trapper item, history.push, another template): what the CLI and the
+# module keep of them (clean_table() / LinkLensRepository::cleanTable())
+TABLE_PORTS = [
+    {'ifindex': '1e3', 'name': 'Gi\t1/0/1\r\n', 'alias': 'a\x00b', 'descr': True, 'mac': 5, 'tagged_vlans': '1-5\x7f',
+     'speed': '100', 'oper': True, 'note': 'x\x1fy' + 'z' * 300, 'num': ' 12 ', 'big': '1e400', 'f': 1.5, 'flag': False,
+     'list': [1], 'triggerid': '99', 'itemids': {'in.bps': '1'}, 'problem': True, 'fdb': {'n': 1}, 'in_bps': 5,
+     'util_in': 50, 'poe': [1, 0, 1], 'lag': 'Po1', 'stp': 'blocking', 'hub': [1, 2], 'xcvr': 'SFP', 'rx_dbm': -3,
+     'nbrs': [{'sysname': 's\x00w' + 'x' * 300, 'sys_desc': 'd' * 20000, 'proto': 'CDP', 'caps': ['bridge\x01', 5],
+               'n': '1e3', 'b': True, 'w': 'word', 'hostid': '5', 'node': 'h:5', 'f': 2.5},
+              {'proto': 'cdp', 'sys_desc': None}, {'proto': None}, {}]},
+    {'ifindex': 2, 'descr': None, 'tagged_vlans': None, 'nbrs': []},
+    {'ifindex': -1, 'name': 'gone'}, {'ifindex': '12abc'}, {'name': 'no ifindex'}]
+TABLES = [{'v': 1, 'lldp_unmapped': '3', 'ports': TABLE_PORTS,
+           'local': {'chassis_id': 'aa\x00bb', 'sysname': 'sw\t01', 'vlans': {'10': 'v\n10', '20': 7}}}]
+# the hosts of a map (LinkLensRepository::mapScope()): [hosts in name order, their port rows, the host limit], the
+# hosts kept: a host whose rows do not fit (its statistics are an item value) hides no host after it
+MAP_SCOPES = [
+    ([['1', 30000], ['2', 100], ['3', 100]], 10, ['2', '3']),
+    ([['1', 100], ['2', 1000000], ['3', 100]], 10, ['1', '3']),
+    ([['1', 15000], ['2', 10000], ['3', 5000]], 10, ['1', '3']),
+    ([['1', 30000], ['2', 30000]], 10, ['1']),
+    ([['1', 1], ['2', 1], ['3', 1]], 2, ['1', '2'])]
+# the addresses of a request to register (Discovery::requested()): the first 100 different texts, the number of the
+# others
+REQUESTED = ['a', 'b', 'a', 5, None] + ['10.0.0.%d' % i for i in range(105)]
 
 
 def php_logic(cases):
@@ -160,6 +185,15 @@ async def main():
         want = [list(pm.classify_query(q)) for q in TEXTS]
         assert got == want, [(q, g, w) for q, g, w in zip(TEXTS, got, want) if g != w]
 
+        # the ends of a link, the PoE power, the vendors (also of the PHP module below)
+        assert [bool(pm.mismatch(a, b)) for a, b in MISMATCHES] == [True, False, False, False, True, False, False,
+                                                                    False, False, False, False, True, False, False]
+        assert pm.mismatch(*MISMATCHES[11]) == {'speed': [1e9, 1e8], 'duplex': ['full', 'half']}
+        assert pm.poe_fields(POES[0])['pct'] == 95 and [pm.poe_fields(x) is None for x in POES] == [
+            False, False, True, False, True, True, True, False], [pm.poe_fields(x) for x in POES]
+        assert [bool(pm.Oui.vendor(m)) for m in VENDOR_MACS] == [True, True, True, False, False, False, False, False,
+                                                                 True, False], [pm.Oui.vendor(m) for m in VENDOR_MACS]
+
         # where a device is connected
         found = nbrs = 0
         for q in QUERIES:
@@ -178,37 +212,31 @@ async def main():
         nbr_want = [pm.neighbor_matches(n, kind, value, set(ips)) for n, kind, value, ips in nbr_cases]
         assert sum(nbr_want) > 40, sum(nbr_want)
 
-        # the path between two addresses: the routing tables of the mock network, then the tables above
-        demo = data['demo']
-        real = [('192.168.50.10', '192.168.60.20'), ('192.168.60.20', '192.168.50.10'), ('10.0.10.5', '8.8.8.8'),
-                ('10.0.10.5', '10.0.40.21'), ('10.0.0.1', '10.0.0.2'), ('1.2.3.4', '10.0.0.1'), ('10.0.1.11', '192.168.60.1')]
-        statuses = set()
-        php = []
-        for addrs, routes, pairs in ((demo['addrs'], demo['routes'], real), (ADDRS, ROUTES, PATHS)):
-            for src, dst in pairs:
-                got = await pg.evaluate(f"([a, r, s, d]) => {D}.tracePath(a, r, s, d)", [addrs, routes, src, dst])
-                want = norm(pm.trace_path(addrs, routes, src, dst))
-                assert got == want, (src, dst, got, want)
-                statuses.add(got['status'])
-            # the PHP module: the same paths, what a search text is, numbers as text
-            res = php_logic({'texts': TEXTS, 'addrs': addrs, 'routes': routes, 'paths': pairs, 'numbers': NUMBERS,
-                             'devices': DEVICES, 'fields': PORT_FIELDS,
-                             'mac_parts': [[m, part] for m, part, _ in MAC_PARTS],
-                             'hub_counts': [c for c, _ in HUB_COUNTS], 'nbr_matches': nbr_cases})
-            if res is not None:
-                want = [norm(pm.trace_path(addrs, routes, src, dst)) for src, dst in pairs]
-                assert res['paths'] == want, [(p, g, w) for p, g, w in zip(pairs, res['paths'], want) if g != w]
-                assert res['classify'] == [list(pm.classify_query(q)) for q in TEXTS], res['classify']
-                assert res['numbers'] == NUMBER_TEXTS, res['numbers']
-                assert res['devices'] == [pm.device_fields(d) for d in DEVICES], res['devices']
-                assert res['fields'] == [pm.detail_fields(f) for f in PORT_FIELDS], res['fields']
-                assert res['mac_parts'] == [x for _, _, x in MAC_PARTS], res['mac_parts']
-                assert res['hub_counts'] == [w for _, w in HUB_COUNTS], res['hub_counts']
-                assert res['nbr_matches'] == nbr_want, [c[:3] for c, g, w in zip(nbr_cases, res['nbr_matches'], nbr_want)
-                                                        if g != w][:5]
-                php.append(len(pairs))
-        assert statuses >= {'ok', 'no_source', 'no_route', 'no_table', 'unmonitored', 'blackhole', 'loop'}, statuses
-        print('PHP module: %s' % ('%d paths compared' % sum(php) if php else 'not compared (no php command)'))
+        # the PHP module: what a search text is, numbers as text, ...
+        res = php_logic({'texts': TEXTS, 'numbers': NUMBERS, 'devices': DEVICES, 'fields': PORT_FIELDS,
+                         'mac_parts': [[m, part] for m, part, _ in MAC_PARTS],
+                         'hub_counts': [c for c, _ in HUB_COUNTS], 'nbr_matches': nbr_cases,
+                         'mismatches': MISMATCHES, 'poes': POES, 'vendors': VENDOR_MACS, 'tables': TABLES,
+                         'map_scopes': [[{h: {'name': h} for h, _ in rows}, {h: {'rows_all': n} for h, n in rows}, limit]
+                                        for rows, limit, _ in MAP_SCOPES], 'requested': [REQUESTED]})
+        if res is not None:
+            assert res['tables'] == norm([pm.clean_table(t) for t in TABLES]), (res['tables'], [
+                pm.clean_table(t) for t in TABLES])
+            assert res['map_scopes'] == [w for _, _, w in MAP_SCOPES], res['map_scopes']
+            texts = list(dict.fromkeys(a for a in REQUESTED if isinstance(a, str)))
+            assert res['requested'] == [[texts[:100], len(texts) - 100]], res['requested']
+            assert res['classify'] == [list(pm.classify_query(q)) for q in TEXTS], res['classify']
+            assert res['numbers'] == NUMBER_TEXTS, res['numbers']
+            assert res['devices'] == [pm.device_fields(d) for d in DEVICES], res['devices']
+            assert res['fields'] == [pm.detail_fields(f) for f in PORT_FIELDS], res['fields']
+            assert res['mac_parts'] == [x for _, _, x in MAC_PARTS], res['mac_parts']
+            assert res['hub_counts'] == [w for _, w in HUB_COUNTS], res['hub_counts']
+            assert res['mismatches'] == norm([pm.mismatch(a, b) for a, b in MISMATCHES]), res['mismatches']
+            assert res['poes'] == norm([pm.poe_fields(x) for x in POES]), res['poes']
+            assert res['vendors'] == [pm.Oui.vendor(m) for m in VENDOR_MACS], res['vendors']
+            assert res['nbr_matches'] == nbr_want, [c[:3] for c, g, w in zip(nbr_cases, res['nbr_matches'], nbr_want)
+                                                    if g != w][:5]
+        print('PHP module: %s' % ('compared' if res is not None else 'not compared (no php command)'))
         numbers = await pg.evaluate(f"(vs) => vs.map((v) => {T}.fmtNum1(v))", NUMBERS)
         assert numbers == NUMBER_TEXTS, numbers
 
@@ -218,16 +246,20 @@ async def main():
         want = want['rows'] if isinstance(want, dict) else want
         assert got == want and len(got) == 4, (got, want)
         nbrs = [{'hostid': None, 'mgmt_ip': '10.0.0.%d' % i, 'caps': caps} for i, (caps, _) in enumerate(CAPS)]
-        assert [pm.is_candidate(n) for n in nbrs] == [x for _, x in CAPS]
+        # management addresses a host is not made with (any device can announce any address)
+        nbrs += [{'hostid': None, 'mgmt_ip': ip, 'caps': ['bridge']} for ip, _ in HOST_ADDRESSES]
+        want_cand = [x for _, x in CAPS] + [x for _, x in HOST_ADDRESSES]
+        assert [pm.is_candidate(n) for n in nbrs] == want_cand
         got = await pg.evaluate(f"""(nbrs) => {{
             const S = {T}.S, model = S.model;
             S.model = {{hosts: [{{hostid: 1, name: 'h', ports: [{{name: 'p', nbrs}}]}}]}};
             try {{ return {T}.demo().discover().rows.map((r) => r.ip); }} finally {{ S.model = model; }}
         }}""", nbrs)
-        assert got == [n['mgmt_ip'] for n, (_, x) in zip(nbrs, CAPS) if x], got
-        res = php_logic({'texts': [], 'addrs': {}, 'routes': {}, 'paths': [], 'numbers': [], 'neighbors': nbrs})
+        assert got == [n['mgmt_ip'] for n in sorted((n for n, x in zip(nbrs, want_cand) if x),
+                                                    key=lambda n: ('wlan' in n['caps'], pm.ip_num(n['mgmt_ip'])))], got
+        res = php_logic({'texts': [], 'numbers': [], 'neighbors': nbrs})
         if res is not None:
-            assert res['candidates'] == [x for _, x in CAPS], res['candidates']
+            assert res['candidates'] == want_cand, res['candidates']
         assert not errs, errs
         await b.close()
     print('FIND TESTS PASSED')

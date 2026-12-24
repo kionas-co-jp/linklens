@@ -29,8 +29,8 @@ docker compose up -d --wait     # 初回は数分かかります
 
 - **障害**: 最初のデータ収集のあと、6本のケーブルが自動で抜かれます(PC、IP電話、access-sw02 の冗長アップリンク)。
   **監視データ > 障害** に、障害「Link down」と「LLDP neighbor changed」が表示されます。高使用率のポート(core-sw01 Te1/1/1 など)は、15分後に障害「High bandwidth usage」が発生します。
-- **検索**: 「検索」タブで、MACアドレス(`00:aa:bb:00:02:03` など)やIPアドレスから、機器がつながっているポートを探せます。
-  「2つのアドレス間の経路」に `192.168.50.10` と `192.168.60.20` を入力すると、経路表をたどった経路が表示されます。
+- **検索欄**: 画面上部の検索欄にMACアドレス(`00:aa:bb:00:02:03` など)やIPアドレスを入力して「機器の接続先を探す」を押すと、
+  その機器がつながっているスイッチのポートが表示されます。
 - access-sw02 は、Cisco IOS と同じ応答をします(VLANをCiscoのMIBで返し、MACアドレス表をVLANごとに返します)。
 - 「Pro」の印が付いた機能(Zabbixマップの生成、ポート管理表のCSV出力、変更履歴、未使用ポート、位置の履歴など)は、**LinkLens Pro** で使えます。
 
@@ -51,8 +51,7 @@ docker compose exec switches demo reset --all                           # すべ
 ## CLIを試す
 
 ```bash
-docker compose exec -T switches demo cli find 00:aa:bb:00:02:03          # 機器がつながっているポート
-docker compose exec -T switches demo cli path 192.168.50.10 192.168.60.20 # 2つのアドレス間の経路
+docker compose exec -T switches demo cli find 00:aa:bb:00:02:03              # 機器がつながっているポート
 docker compose exec -T switches demo cli --lang ja discover > discovered.csv # Zabbix未登録のネットワーク機器(LLDP / CDP)
 ```
 

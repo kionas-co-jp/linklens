@@ -8,13 +8,17 @@ which is not in the free source tree: they run when cli/linklens_pro.py is prese
 When the folder of the demo page of the browser tests exists (tests/demo/, made by tests/build_demo.py), also writes
 the data of the page there: demo_data.json and big_data.json (the 2,304-port scale test switch).
 """
+import contextlib
 import copy
+import errno
+import io
 import json
 import os
 import random
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import types
 
@@ -25,7 +29,6 @@ DEMO = os.path.join(HERE, 'demo')
 if not os.path.isdir(DEMO):
     import atexit
     import shutil
-    import tempfile
     DEMO = tempfile.mkdtemp(prefix='linklens-mock-')
     atexit.register(shutil.rmtree, DEMO, True)
 ROOT = os.path.dirname(HERE)
@@ -55,6 +58,9 @@ class Dev:
         self.lags, self.lag_mib, self.half, self.stp_block, self.poe = {}, 'lag', set(), set(), None
         self.dom, self.dom_mib, self.vlan_mib, self.routing = {}, 'cisco', 'q-bridge', None
         self.device = None   # sysDescr and the chassis in ENTITY-MIB (linklens.device): device_walk_text()
+        # template 7.0-19: ifMtu of the ports other than 1500 {ifIndex: MTU}; PoE power sources (pethMainPseTable)
+        # [(group, rated W, used W)]
+        self.mtu, self.pse = {}, []
 
 
 def cisco_ports(n, te=4):
@@ -263,15 +269,14 @@ for dev, names in SHUTDOWN.items():
 #     (IF-MIB ifStackTable below an interface of ifType ieee8023adLag)
 #   half {ifIndex}: ports in half duplex; stp_block {ifIndex}: ports the spanning tree blocks
 #   poe None | 'std' (POWER-ETHERNET-MIB) | 'cisco' (+ CISCO-POWER-ETHERNET-EXT-MIB and ENTITY-MIB: watts)
+#   mtu {ifIndex: MTU} other than 1500; pse [(group, rated W, used W)] of POWER-ETHERNET-MIB pethMainPseTable
 #   dom {ifIndex: (receive dBm, transmit dBm)}, dom_mib 'cisco' (CISCO-ENTITY-SENSOR-MIB in dBm, the port by the
 #     entities; the port entity describes the transceiver "SFP-10GBase-SR", template 7.0-12) | 'entity'
 #     (ENTITY-SENSOR-MIB in mW, the port by the name in the sensor description; no transceiver in ENTITY-MIB)
 #   jacks {ifIndex: ifJackType} (MAU-MIB, template 7.0-12): 14 = fiberLC
 #   vlan_mib 'q-bridge' | 'cisco' (as Cisco IOS: no Q-BRIDGE-MIB; CISCO-VTP-MIB / CISCO-VLAN-MEMBERSHIP-MIB, and the
 #     MAC address table per VLAN only)
-#   routing None | {'rid', 'as', 'ospf': [(address, router ID, state)], 'bgp': [(address, AS, state)],
-#     'route_mib': 'ip' (ipCidrRouteTable) | 'inet' (inetCidrRouteTable),
-#     'routes': [(prefix, next hop, ifIndex, protocol, type)]} (the connected routes are added from l3ifs)
+#   routing None | {'rid', 'as', 'ospf': [(address, router ID, state)], 'bgp': [(address, AS, state)]}
 LAG_IF = 3001
 for dev, mib in (('core-sw01', 'lag'), ('core-sw02', 'stack')):   # the two 10G lines between the cores: Po1
     devs[dev].lags = {LAG_IF: ('Po1', [pi(dev, 'Te1/1/2'), pi(dev, 'Te1/1/3')])}
@@ -279,6 +284,13 @@ for dev, mib in (('core-sw01', 'lag'), ('core-sw02', 'stack')):   # the two 10G 
 devs['access-sw02'].half = {pi('access-sw02', 'Gi1/0/30')}             # the old PC: half duplex
 devs['access-sw01'].stp_block = {pi('access-sw01', 'port1.0.18')}      # standby uplink: blocked by the spanning tree
 devs['access-sw01'].poe, devs['access-sw02'].poe = 'std', 'cisco'      # APs and IP phones powered by the switch
+devs['access-sw01'].pse = [(1, 370, 52)]
+devs['access-sw02'].pse = [(1, 740, 703)]                              # 95 %: above {$LINKLENS.POE.WARN}
+# jumbo frames between the cores (9216 and 9198); towards the 2F switch core-sw01 has 9216 and access-sw02 1500 (the
+# MTUs of the ends are shown for reference, no mismatch). access-sw02 Gi1/0/48 to edge-sw01: half duplex at one end
+devs['core-sw01'].mtu = {pi('core-sw01', 'Te1/1/%d' % k): 9216 for k in (2, 3, 4)}
+devs['core-sw02'].mtu = {pi('core-sw02', 'Te1/1/%d' % k): 9198 for k in (2, 3)}
+devs['access-sw02'].half.add(pi('access-sw02', 'Gi1/0/48'))
 devs['core-sw01'].dom = {pi('core-sw01', 'Te1/1/%d' % k): v for k, v in
                          ((1, (-2.1, -1.8)), (2, (-3.4, -2.2)), (3, (-3.6, -2.3)), (4, (-4.0, -2.0)))}
 devs['core-sw02'].dom = {pi('core-sw02', 'Te1/1/%d' % k): v for k, v in
@@ -322,17 +334,13 @@ MODELS = {'core-sw01': 'C9300-24T', 'core-sw02': 'C9300-24T', 'access-sw01': 'AT
 # routing: OSPF between the core switches (transit VLAN 900) and with rt01, BGP from core-sw01 to the provider; the
 # adjacency of core-sw02 with rt01 is stuck in "init"
 devs['core-sw01'].routing = {
-    'rid': '10.255.0.1', 'as': 65010, 'route_mib': 'ip',
+    'rid': '10.255.0.1', 'as': 65010,
     'ospf': [('10.0.255.2', '10.255.0.2', 8), ('10.0.0.254', '10.0.0.254', 8)],
-    'bgp': [('203.0.113.2', 64500, 6)],
-    'routes': [('0.0.0.0/0', '203.0.113.2', pi('core-sw01', 'Gi1/0/21'), 14, 4),
-               ('192.168.60.0/24', '10.0.255.2', 1900, 13, 4)]}
+    'bgp': [('203.0.113.2', 64500, 6)]}
 devs['core-sw02'].routing = {
-    'rid': '10.255.0.2', 'as': None, 'route_mib': 'inet',
+    'rid': '10.255.0.2', 'as': None,
     'ospf': [('10.0.255.1', '10.255.0.1', 8), ('10.0.0.254', '10.0.0.254', 3)],
-    'bgp': [],
-    'routes': [('0.0.0.0/0', '10.0.255.1', 1900, 13, 4), ('192.168.50.0/24', '10.0.255.1', 1900, 13, 4),
-               ('203.0.113.0/30', '10.0.255.1', 1900, 13, 4)]}
+    'bgp': []}
 
 # ---- traffic hot spots (high utilization trigger after 15 min) and a port with CRC errors
 devs['core-sw01'].util[pi('core-sw01', 'Te1/1/1')] = (86, None)  # uplink to rt01
@@ -610,6 +618,7 @@ def detail_walk_text(d):
               '.1.3.6.1.2.1.2.2.1.8.%d = INTEGER: %d' % (idx, d.oper[idx]),
               '.1.3.6.1.2.1.31.1.1.1.1.%d = STRING: "%s"' % (idx, nm),
               '.1.3.6.1.2.1.2.2.1.2.%d = STRING: "%s"' % (idx, descr),
+              '.1.3.6.1.2.1.2.2.1.4.%d = INTEGER: %d' % (idx, getattr(d, 'mtu', {}).get(idx, 1500)),
               # half only where it is so; devices report "unknown" for ports without a link
               '.1.3.6.1.2.1.10.7.2.1.19.%d = INTEGER: %d' % (
                   idx, 1 if d.oper[idx] != 1 else 2 if idx in getattr(d, 'half', ()) else 3)]
@@ -644,6 +653,10 @@ def detail_walk_text(d):
             L += ['.1.3.6.1.4.1.9.9.402.1.2.1.9.1.%d = Gauge32: %d' % (n, mw or 0),
                   '.1.3.6.1.4.1.9.9.402.1.2.1.11.1.%d = INTEGER: %d' % (n, 1000 + idx),
                   '.1.3.6.1.2.1.47.1.3.2.1.2.%d.0 = OID: .1.3.6.1.2.1.2.2.1.1.%d' % (1000 + idx, idx)]
+    for group, watts, used in getattr(d, 'pse', []):
+        L += ['.1.3.6.1.2.1.105.1.3.1.1.2.%d = Gauge32: %d' % (group, watts),
+              '.1.3.6.1.2.1.105.1.3.1.1.3.%d = INTEGER: 1' % group,
+              '.1.3.6.1.2.1.105.1.3.1.1.4.%d = Gauge32: %d' % (group, used)]
     L.append('.1.3.6.1.2.1.1.3.0 = Timeticks: (123456) 0:20:34.56')
     return '\n'.join(L)
 
@@ -756,20 +769,8 @@ def cisco_walk_text(d):
     return '\n'.join(L)
 
 
-def connected_routes(d):
-    """The routes of the interface addresses: the network (connected) and the address itself (/32, local)."""
-    out = []
-    for idx, _nm, addrs in getattr(d, 'l3ifs', ()):
-        for ip, plen in addrs:
-            net = pm.num_ip(pm.ip_num(ip) & ((0xffffffff << (32 - plen)) & 0xffffffff))
-            if plen < 32 and ('%s/%d' % (net, plen), '0.0.0.0', idx, 2, 3) not in out:
-                out.append(('%s/%d' % (net, plen), '0.0.0.0', idx, 2, 3))
-            out.append((ip + '/32', '0.0.0.0', idx, 2, 3))
-    return out
-
-
 def l3_walk_text(d):
-    """Walk text of linklens.l3.walk: OSPF neighbors, BGP peers, the number of routes."""
+    """Walk text of linklens.l3.walk: OSPF neighbors, BGP peers."""
     L = ['.1.3.6.1.2.1.1.3.0 = Timeticks: (123456) 0:20:34.56']
     r = getattr(d, 'routing', None)
     if not r:
@@ -784,24 +785,6 @@ def l3_walk_text(d):
         L += ['.1.3.6.1.2.1.15.3.1.1.%s = IpAddress: %s' % (ip, ip),
               '.1.3.6.1.2.1.15.3.1.2.%s = INTEGER: %d' % (ip, state),
               '.1.3.6.1.2.1.15.3.1.9.%s = INTEGER: %d' % (ip, asn)]
-    n = len(r['routes']) + len(connected_routes(d))
-    L.append('.1.3.6.1.2.1.4.24.%d.0 = Gauge32: %d' % (3 if r['route_mib'] == 'ip' else 6, n))
-    return '\n'.join(L)
-
-
-def routes_walk_text(d):
-    """Walk text of linklens.routes[*]: ifIndex, type and protocol of ipCidrRouteTable or inetCidrRouteTable."""
-    r = d.routing
-    L = []
-    for prefix, hop, ifindex, proto, rtype in r['routes'] + connected_routes(d):
-        net, plen = prefix.split('/')
-        if r['route_mib'] == 'ip':
-            mask = pm.num_ip((0xffffffff << (32 - int(plen))) & 0xffffffff)
-            idx, base, cols = '%s.%s.0.%s' % (net, mask, hop), '.1.3.6.1.2.1.4.24.4.1', (5, 6, 7)
-        else:
-            idx, base, cols = '1.4.%s.%s.2.0.0.1.4.%s' % (net, plen, hop), '.1.3.6.1.2.1.4.24.7.1', (7, 8, 9)
-        L += ['%s.%d.%s = INTEGER: %d' % (base, c, idx, v) for c, v in zip(cols, (ifindex, rtype, proto))]
-    L.append('.1.3.6.1.2.1.1.3.0 = Timeticks: (123456) 0:20:34.56')
     return '\n'.join(L)
 
 
@@ -1019,18 +1002,15 @@ def template_of(templateid):
 
 class MockAPI:
     """The Zabbix API of the mock network: hosts with the items of the template (their values made by the preprocessing
-    scripts of the template from the walk text of tests/mock_env.py), link-down triggers, maps; the calls recorded."""
+    scripts of the template from the walk text of tests/mock_env.py), link-down triggers; the calls recorded."""
 
     def __init__(self, extra=()):
         """extra: further devices besides the network (e.g. [big_device()])."""
-        self.hosts, self.items, self.triggers, self.ifaces, self.maps = {}, [], [], [], {}
+        self.hosts, self.items, self.triggers, self.ifaces = {}, [], [], []
         self.groups = {'1': 'Network/Core', '2': 'Network/Access', '3': 'Network/Router', '4': 'Network/DataCenter'}
         self.host_groups = {}
-        self.images = [{'imageid': str(i), 'name': n} for i, n in enumerate(
-            ['Cloud_(64)', 'Hub_(48)', 'Network_adapter_(24)', 'Phone_(64)', 'Router_(64)', 'Server_(64)',
-             'Switch_(48)', 'Switch_(64)', 'Workstation_(64)', 'Wireless_(64)'], 1)]
         self.calls = []
-        self.host_macros, self.created, self.history = {}, [], []
+        self.host_macros, self.created = {}, []
         self.faults = set()
         for op in FAULTS:
             self.faults.update(apply_op(op))
@@ -1087,22 +1067,16 @@ class MockAPI:
 
     def _detail_items(self, d, h, iid):
         """Port details, Cisco VLANs, optical levels, routing, the device identity (template 7.0-11)."""
-        l3_walk = l3_walk_text(d)
         for k, (key, value) in enumerate((
                 ('linklens.portx', run_template_js('portx.js', detail_walk_text(d))),
                 ('linklens.dom', run_template_js('dom.js', dom_walk_text(d))),
                 ('linklens.cisco.vlan', run_template_js('cisco_vlan.js', cisco_walk_text(d))),
-                ('linklens.l3', run_template_js('l3.js', l3_walk)))):
+                ('linklens.l3', run_template_js('l3.js', l3_walk_text(d))))):
             self._item(h, iid + 870 + k, key, value)
         self._item(h, iid + 876, 'linklens.device', run_template_js('device.js', device_walk_text(d, DEVICE_ROOTS)))
         self._item(h, iid + 877, 'linklens.device.serial',
                    run_template_js('device.js', device_walk_text(d, SERIAL_ROOTS)))
         self._item(h, iid + 878, 'linklens.hub', run_template_js('portx.js', hub_walk_text(d)))
-        for row in json.loads(run_template_js('routes_discovery.js', l3_walk,
-                                              macros={'{$LINKLENS.ROUTE.MAX}': '2000'})):
-            assert row['{#RT}'] == d.routing['route_mib'], row
-            routes = run_template_js('routes.js', routes_walk_text(d))
-            self._item(h, iid + 874, 'linklens.routes[%s]' % row['{#RT}'], routes)
 
     def _metric_items(self, d, h, iid, js):
         """The per-port metric items (random traffic, or the hot spots / quiet devices of the network) and link-down
@@ -1148,9 +1122,6 @@ class MockAPI:
         if p.get('groupids'):
             ids &= {h for h, g in self.host_groups.items() if g in set(map(str, p['groupids']))}
         return ids
-
-    def apiinfo_version(self, p):  # the map builder: link triggers with an indicator type on 7.4+
-        return '7.0.0'
 
     def item_get(self, p):
         ids = self._hosts_in(p)
@@ -1222,18 +1193,12 @@ class MockAPI:
         return {'hostids': [hid]}
 
     def history_get(self, p):
-        """Float history (0): the last value of the metric items when it is in the time range. Text history (4) of
-        the MAC address tables (find --history): self.history rows {'itemid', 'clock', 'value'}."""
-        if p['history'] == 0:
-            ids = set(p['itemids'])
-            return [{'itemid': i['itemid'], 'clock': i['lastclock'], 'ns': '0', 'value': i['lastvalue']}
-                    for i in self.items if i['itemid'] in ids and i.get('value_type') == '0'
-                    and int(i['lastclock']) >= p['time_from']]
-        assert p['history'] == 4 and p['sortfield'] == 'clock', p
-        rows = [r for r in self.history if r['itemid'] in p['itemids'] and int(r['clock']) >= p['time_from']
-                and p['search']['value'] in r['value']]
-        rows.sort(key=lambda r: int(r['clock']), reverse=p['sortorder'] == 'DESC')
-        return copy.deepcopy(rows[:p['limit']])
+        """Float history (0): the last value of the metric items when it is in the time range."""
+        assert p['history'] == 0, p
+        ids = set(p['itemids'])
+        return [{'itemid': i['itemid'], 'clock': i['lastclock'], 'ns': '0', 'value': i['lastvalue']}
+                for i in self.items if i['itemid'] in ids and i.get('value_type') == '0'
+                and int(i['lastclock']) >= p['time_from']]
 
     def hostgroup_get(self, p):
         return [{'groupid': g, 'name': n} for g, n in self.groups.items() if n in p['filter']['name']]
@@ -1244,52 +1209,6 @@ class MockAPI:
     def trigger_get(self, p):
         ids = self._hosts_in(p)
         return [dict(t, hosts=[{'hostid': t['hostid']}]) for t in self.triggers if t['hostid'] in ids]
-
-    def image_get(self, p):
-        return self.images
-
-    def map_get(self, p):
-        res = list(self.maps.values())
-        if 'filter' in p:
-            res = [m for m in res if m['name'] == p['filter']['name']]
-        if 'sysmapids' in p:
-            res = [m for m in res if m['sysmapid'] in p['sysmapids']]
-        return copy.deepcopy(res)
-
-    def _validate(self, m):
-        img = {i['imageid'] for i in self.images}
-        xy = set()
-        for s in m.get('selements', []):
-            assert s['elementtype'] in (0, 2, 4), s
-            assert s['iconid_off'] in img
-            if s['elementtype'] == 0:
-                assert s['elements'][0]['hostid'] in self.hosts, s
-            if s['elementtype'] == 2:
-                assert any(t['triggerid'] == s['elements'][0]['triggerid'] for t in self.triggers)
-            assert 0 <= s['x'] <= m.get('width', 99999) and 0 <= s['y'] <= m.get('height', 99999), (s, m['width'])
-            assert (s['x'], s['y']) not in xy, 'duplicate position %s' % ((s['x'], s['y']),)
-            xy.add((s['x'], s['y']))
-
-    def map_create(self, p):
-        self._validate(p)
-        sid = str(len(self.maps) + 1)
-        for n, s in enumerate(p['selements'], 1):
-            s['selementid'] = '%s%03d' % (sid, n)
-        self.maps[sid] = dict(p, sysmapid=sid)
-        return {'sysmapids': [sid]}
-
-    def map_update(self, p):
-        m = self.maps[p['sysmapid']]
-        if 'selements' in p:
-            self._validate(dict(m, **p))
-            for n, s in enumerate(p['selements'], 1):
-                s['selementid'] = '%s9%03d' % (p['sysmapid'], n)
-        if 'links' in p:
-            ids = {s['selementid'] for s in p.get('selements', m['selements'])}
-            for lk in p['links']:
-                assert lk['selementid1'] in ids and lk['selementid2'] in ids
-        m.update(p)
-        return {'sysmapids': [p['sysmapid']]}
 
 
 def test_metric_last_values():
@@ -1333,19 +1252,23 @@ def test_metric_last_values():
 
 
 def demo_tables(api, model):
-    """What the Find tab of the demo page searches besides the model (the page has no Zabbix: find / path of
-    tests/demo_server.js): the ARP table, the Zabbix hosts by address, the interface addresses and routing tables of the
-    routers."""
+    """What the search of the demo page searches besides the model (the page has no Zabbix: find of
+    tests/demo_server.js): the ARP table, the Zabbix hosts by address, the vendors of the MAC addresses."""
     repo = pm.LinkLensRepository(api)
     hids = [h['hostid'] for h in model['hosts']]
     by_host = {}
     for i in api.ifaces:
         by_host.setdefault(i['hostid'], []).append(i['ip'])
+    # the vendors of the addresses (oui.txt: Oui::label() of the PHP module): of the MAC address tables and of the
+    # chassis IDs of the neighbors
+    macs = {m for h in model['hosts'] for p in h['ports'] for m in (p.get('fdb') or {}).get('macs', [])}
+    macs |= {pm.mac_hex(n.get('chassis_id') or '')
+             for h in model['hosts'] for p in h['ports'] for n in p.get('nbrs', [])}
+    vendors = {m: pm.Oui.label(m) for m in sorted(macs) if m and pm.Oui.label(m)}
     return {
-        'arp': repo._arp_table(hids),
+        'arp': repo._arp_table(hids), 'vendors': vendors,
         'zbx_hosts': [{'hostid': hid, 'name': api.hosts[hid]['name'], 'host': api.hosts[hid]['host'], 'ips': ips}
-                      for hid, ips in sorted(by_host.items(), key=lambda x: int(x[0]))],
-        'addrs': repo._ip_addresses(hids), 'routes': pm.route_tables(api, hids)}
+                      for hid, ips in sorted(by_host.items(), key=lambda x: int(x[0]))]}
 
 
 def check_network(model):
@@ -1535,7 +1458,7 @@ def check_cli(api, model, checks):
     a.output = os.path.join(DEMO, 'before.csv')
     a.all_interfaces = False
     checks.port_csv(api, a)
-    # CSV cells (also the -o CSV of find / path / discover): formulas, lone ranges, dates and times guarded with '
+    # CSV cells (also the -o CSV of find / discover): formulas, lone ranges, dates and times guarded with '
     for s in ('10-13', '1/1', '1/1/1', '12/31', '1:1', '1:01:30', '2024-01-31', '=1+1'):
         assert pm.csv_guard(s) == "'" + s, s
     for s in ('10, 20', '99', 'Gi1/0/1', '1/1:2', '1/2/3/4', '10.0.0.1', '1.5', '12345/1', '-5'):
@@ -1544,6 +1467,31 @@ def check_cli(api, model, checks):
                          ('nb_NO', 'nb'), ('de_DE', 'de'), ('ko_KR', 'ko')):
         assert pm.I18n.normalize(locale) == lang, (locale, pm.I18n.normalize(locale))
     pm.I18n.set_lang('ja')
+
+
+def check_mismatch_poe(model, H, mport):
+    """Template 7.0-19: the MTU of the ports (the device's most common one where a port has none of its own) and of
+    the ends of the links (for reference), the links whose ends differ (speed, duplex) and the PoE power of the
+    devices (pethMainPseTable)."""
+    assert [mport('core-sw01', n).get('mtu') for n in ('Gi1/0/1', 'Te1/1/2')] == [1500, 9216]
+    assert mport('core-sw02', 'Te1/1/2')['mtu'] == 9198 and mport('access-sw02', 'Te1/1/1')['mtu'] == 1500
+    names = {n['id']: n['label'] for n in model['nodes']}
+
+    def ends(key):
+        return {tuple(sorted([(names[lk['a']], lk['a_port'], 0), (names[lk['b']], lk['b_port'], 1)])): lk[key]
+                for lk in model['links'] if lk.get(key)}
+    mis = {tuple(e[:2] for e in k): v for k, v in ends('mismatch').items()}
+    assert mis == {(('access-sw02', 'Gi1/0/48'), ('edge-sw01', 'Gi0/8')): {'duplex': ['half', 'full']}}, mis
+    mtus = {tuple(e[:2] for e in k): v if k[0][2] == 0 else v[::-1] for k, v in ends('mtu').items()}
+    assert mtus[(('access-sw02', 'Te1/1/1'), ('core-sw01', 'Te1/1/4'))] == [1500, 9216], mtus
+    assert mtus[(('core-sw01', 'Te1/1/2'), ('core-sw02', 'Te1/1/2'))] == [9216, 9198], mtus
+    assert mtus[(('access-sw01', 'port1.0.17'), ('core-sw01', 'Gi1/0/1'))] == [1500, 1500], mtus
+    assert H['access-sw02']['poe'] == {'sources': [{'group': 1, 'power': 740, 'used': 703, 'status': 'on',
+                                                    'pct': 95}], 'power': 740, 'used': 703, 'pct': 95}
+    assert H['access-sw01']['poe']['pct'] == 14.1 and H['core-sw01']['poe'] is None
+    assert pm.mismatch({'oper': 1, 'speed': 1e9, 'mtu': 1500}, {'oper': 1, 'speed': 1e8, 'mtu': 1518}) == {
+        'speed': [1e9, 1e8]}
+    assert pm.mismatch({'oper': 1, 'speed': 1e9}, {'oper': 2, 'speed': 1e8}) == {}
 
 
 def check_port_details(api, model, checks):
@@ -1581,7 +1529,8 @@ def check_port_details(api, model, checks):
     assert extras('access-sw02', 'Gi1/0/3')['poe'] == {'status': 'delivering', 'class': 2, 'watts': 3.9}
     assert extras('access-sw02', 'Gi1/0/41') == {'poe': {'status': 'disabled', 'class': None, 'watts': None}}
     assert 'poe' not in extras('access-sw02', 'Te1/1/1') and 'poe' not in extras('core-sw01', 'Gi1/0/1')
-    assert json.loads(api.item('access-sw02', 'linklens.portx'))['half'] == 1
+    assert json.loads(api.item('access-sw02', 'linklens.portx'))['half'] == 2
+    check_mismatch_poe(model, H, mport)
     # Cisco IOS (no Q-BRIDGE-MIB): the VLANs of the ports and their names from the Cisco MIBs; the MAC address
     # table from the item read per VLAN (linklens.fdb alone has the addresses of VLAN 1 only)
     raw = pm.LinkLensRepository(api)._port_tables([H['access-sw02']['hostid']])[H['access-sw02']['hostid']]
@@ -1605,7 +1554,7 @@ def check_port_details(api, model, checks):
 
 
 def check_l3(api, model):
-    """OSPF / BGP neighbors as lines of the L3 view, the path between two addresses, the routing table items."""
+    """OSPF / BGP neighbors as lines of the L3 view, the routing neighbor item."""
     H = {h['name']: h for h in model['hosts']}
     l3 = model['l3']
     rt = {ln['id']: (ln['proto'], ln['state'], ln['up'], ln['a_ip'], ln['b_ip']) for ln in l3['links']
@@ -1626,59 +1575,6 @@ def check_l3(api, model):
     assert sn['peers'][0] == {'proto': 'ospf', 'ip': '10.0.255.2', 'state': 'full', 'up': True, 'rid': '10.255.0.2'} \
         and len(sn['peers']) == pm.PEERS_MAX and sn['peers_more'] == 31 - pm.PEERS_MAX \
         and sn['peers'][1]['state'] == 'active' and not sn['peers'][1]['up'], sn
-    hids = [h['hostid'] for h in model['hosts']]
-    addrs = pm.LinkLensRepository(api)._ip_addresses(hids)
-    routes = pm.route_tables(api, hids)
-    assert sorted(routes) == ['10101', '10102'] and routes['10101']['trunc'] == 0
-    c1, c2 = H['core-sw01']['hostid'], H['core-sw02']['hostid']
-
-    def hops(res):
-        return [(h['hostid'], h['in_ifindex'], h['out_ifindex'], h['next'], h['prefix'], h['proto'], h['via'])
-                for h in res['hops']]
-    # a client of VLAN 10 to the server network behind core-sw02 (both cores have an address in VLAN 10: the one
-    # with the lowest address is the first hop, "gateways" says the choice is a guess)
-    res = pm.trace_path(addrs, routes, '10.0.10.5', '192.168.60.7')
-    assert (res['status'], res['gateways']) == ('ok', 2) and hops(res) == [
-        (c1, 910, 1900, '10.0.255.2', '192.168.60.0/24', 'OSPF', 'route'),
-        (c2, 1900, 22, '', '192.168.60.0/24', 'connected', 'connected')], res
-    # to the Internet: over core-sw01 to the provider, which is not monitored
-    res = pm.trace_path(addrs, routes, '192.168.60.5', '8.8.8.8')
-    assert (res['status'], res['next'], res['gateways']) == ('unmonitored', '203.0.113.2', 1) and hops(res) == [
-        (c2, 22, 1900, '10.0.255.1', '0.0.0.0/0', 'OSPF', 'route'),
-        (c1, 1900, 21, '203.0.113.2', '0.0.0.0/0', 'BGP', 'route')], res
-    # to an address of a device (the destination is the device itself), from an unknown network
-    res = pm.trace_path(addrs, routes, '192.168.60.5', '10.255.0.1')
-    assert res['status'] == 'ok' and [h['via'] for h in res['hops']] == ['route', 'local'], res
-    assert pm.trace_path(addrs, routes, '172.16.0.1', '10.0.10.5')['status'] == 'no_source'
-    # a device without a routing table (older template, or more routes than {$LINKLENS.ROUTE.MAX}): the path stops
-    # there, no guess beyond it
-    res = pm.trace_path(addrs, {}, '192.168.50.9', '192.168.60.7')
-    assert res['status'] == 'no_table' and hops(res) == [(c1, 22, None, '', '', '', 'local')], res
-    res = pm.trace_path(addrs, {c2: routes[c2]}, '192.168.60.5', '8.8.8.8')
-    assert res['status'] == 'no_table' and [(h['hostid'], h['via']) for h in res['hops']] == [
-        (c2, 'route'), (c1, 'local')], res
-    assert pm.path_messages(res, {c1: {'name': 'core-sw01'}}, '192.168.60.5', '8.8.8.8') == [
-        'core-sw01 has no routing table in Zabbix: the path cannot be followed past it.'], res
-    # synthetic tables: the longest prefix wins, equal routes are counted, a reject route, a loop, no route
-    ta = {'1': [[1, '10.1.0.1', 24], [2, '10.9.0.1', 30]], '2': [[1, '10.9.0.2', 30], [2, '10.9.1.1', 30]],
-          '3': [[1, '10.9.1.2', 30], [2, '10.3.0.1', 24]]}
-    tr_ = {'1': {'r': [['10.9.0.2', 2, 3, 4, ['0.0.0.0/0', '10.3.0.0/16']], ['10.9.9.9', 2, 13, 4, ['10.3.0.0/24']],
-                       ['10.9.0.2', 2, 13, 4, ['10.3.0.0/24']], ['', 0, 3, 2, ['10.66.0.0/16']]], 'trunc': 5},
-           '2': {'r': [['10.9.1.2', 2, 13, 4, ['10.3.0.0/24']], ['10.9.0.1', 1, 3, 4, ['10.77.0.0/16']]], 'trunc': 0},
-           '3': {'r': [], 'trunc': 0}}
-    res = pm.trace_path(ta, tr_, '10.1.0.50', '10.3.0.9')
-    assert res['status'] == 'unmonitored' and res['hops'][0]['ecmp'] == 2 and res['hops'][0]['partial'], res
-    tr_['1']['r'][1][0] = '10.9.0.2'
-    res = pm.trace_path(ta, tr_, '10.1.0.50', '10.3.0.9')
-    assert res['status'] == 'ok' and [h['hostid'] for h in res['hops']] == ['1', '2', '3'] \
-        and res['hops'][1]['in_ip'] == '10.9.0.2' and res['hops'][2]['out_ifindex'] == 2, res
-    assert pm.trace_path(ta, tr_, '10.1.0.50', '10.66.1.1')['status'] == 'blackhole'
-    assert pm.trace_path(ta, tr_, '10.1.0.50', '10.77.1.1')['status'] == 'loop'
-    assert pm.trace_path(ta, tr_, '10.3.0.50', '10.1.0.9')['status'] == 'no_route'
-    # the routing table items: both table forms, the routes of the interface addresses as connected
-    g = json.loads(api.item('core-sw02', 'linklens.routes[inet]'))
-    assert g['n'] == len(g['r']) + sum(len(x[4]) - 1 for x in g['r']) and g['trunc'] == 0 \
-        and ['10.0.255.1', 1900, 13, 4, ['0.0.0.0/0', '192.168.50.0/24', '203.0.113.0/30']] in g['r'], g
     assert json.loads(api.item('core-sw01', 'linklens.l3')) == {
         'v': 1, 'rid': '10.255.0.1', 'as': 65010,
         'ospf': [['10.0.0.254', '10.0.0.254', 8], ['10.0.255.2', '10.255.0.2', 8]],
@@ -1686,7 +1582,7 @@ def check_l3(api, model):
 
 
 def check_find(api, model):
-    """Find: where a device is connected (MAC / IP address, host name), the CSV of the Find tab."""
+    """Find: where a device is connected (MAC / IP address, host name), the CSV of the search."""
     by_id = {h['hostid']: h for h in model['hosts']}
     assert [pm.classify_query(q) for q in ('00:AA:bb-00.01.02', '00aa.bb00', '10.0.10.21', '10.0.', 'file-srv', '')] \
         == [('mac', '00aabb000102'), ('mac', '00aabb00'), ('ip', '10.0.10.21'), ('ipprefix', '10.0.'),
@@ -1723,6 +1619,9 @@ def check_find(api, model):
         ('name', '10.0.2.50', {'hostid': f['host']['hostid'], 'name': 'file-srv01'}, 'core-sw01', 'Gi1/0/20'), res
     res = pm.find_endpoints(api, by_id, '10.0.2.50')
     assert [x['mac'] for x in res['results']] == ['00:25:90:00:00:50'] and res['kind'] == 'ip', res
+    # the vendor of the address (IEEE OUI of oui.txt), of the chassis ID of a neighbor
+    assert res['results'][0]['vendor'] == 'Super Micro Computer', res['results'][0]
+    assert [n['vendor'] for n in pm.find_endpoints(api, by_id, 'esxi01')['neighbors']] == ['VMware'] * 2
     res = pm.find_endpoints(api, by_id, '00aabb0002')           # a part of the address: the phones of access-sw02,
     assert len(res['results']) >= 5 and {x['switch'] for x in res['results']} == {'access-sw02'}, res  # read per VLAN
     # an address behind another switch: the port with the fewest addresses first, the uplinks as "other ports"
@@ -1742,24 +1641,15 @@ def check_find(api, model):
     assert pm.cmd_find(fa, api) == 0
     with open(fa.output, encoding='utf-8-sig') as fcsv:
         lines = fcsv.read().splitlines()
-    assert lines[0] == 'MAC,IP address,Zabbix host,Switch,Port,Description (ifAlias),PVID,Addresses on the port,' \
-        'Other ports,Neighbor' and lines[1].startswith('00:aa:bb:00:01:02,,,access-sw01,port1.0.2,'), lines[:2]
+    assert lines[0] == 'MAC,Vendor,IP address,Zabbix host,Switch,Port,Description (ifAlias),PVID,' \
+        'Addresses on the port,Other ports,Neighbor' \
+        and lines[1].startswith('00:aa:bb:00:01:02,,,,access-sw01,port1.0.2,'), lines[:2]
     # the phone is also the LLDP neighbor of its port: a row of its own, with its name and port in "Neighbor"
-    assert len(lines) == 3 and lines[2].startswith('00:aa:bb:00:01:02,,,access-sw01,port1.0.2,') \
+    assert len(lines) == 3 and lines[2].startswith('00:aa:bb:00:01:02,,,,access-sw01,port1.0.2,') \
         and lines[2].endswith(',SEP00AABB0102 (' + res_phone['neighbors'][0]['port_id'] + ')'), lines
     fa = pm.build_parser().parse_args(['find', 'ff:ff:ff:00:00:01'])
     assert pm.cmd_find(fa, api) == 3
-    pa = pm.build_parser().parse_args(['path', '192.168.60.5', '8.8.8.8', '-o', os.path.join(DEMO, 'path.csv')])
-    assert pm.cmd_path(pa, api) == 3
-    with open(pa.output, encoding='utf-8-sig') as fcsv:
-        lines = fcsv.read().splitlines()
-    assert lines[0] == '#,Host,In,Out,Next hop,Route,Protocol' \
-        and lines[1] == '1,core-sw02,Gi1/0/22,Vlan900,10.0.255.1,0.0.0.0/0,OSPF' \
-        and lines[2] == '2,core-sw01,Vlan900 (10.0.255.1),Gi1/0/21,203.0.113.2,0.0.0.0/0,BGP', lines
-    pa = pm.build_parser().parse_args(['path', '10.0.10.5', '192.168.60.7'])
-    assert pm.cmd_path(pa, api) == 0
-    for f in ('find.csv', 'path.csv'):
-        os.remove(os.path.join(DEMO, f))
+    os.remove(os.path.join(DEMO, 'find.csv'))
 
 
 def check_nested_template_macros(api, hostid):
@@ -1873,13 +1763,14 @@ class FreeChecks:
     2), whatever their arguments. Those of the Pro edition: ProChecks of tests/mock_env_pro.py (not in the free source
     tree), with the same methods."""
     note = ' (free edition)'
+    api = MockAPI  # the mock of the Zabbix API the checks run on
 
     def demo_data(self, model):
         """Data of the demo page besides the model: (keys of the page data, keys of its "demo" tables)."""
         return {}, {}
 
     def maps(self, api, model, a):
-        assert pm.pro_notice(a, api) == 2 and not api.maps
+        assert pm.pro_notice(a, api) == 2
 
     def port_csv(self, api, a):
         assert pm.pro_notice(a, api) == 2
@@ -1912,7 +1803,7 @@ def edition_checks():
 def check_scale(checks):
     """The scale test switch dc-n9516 (2,304 ports): port table stored in parts and read back; data of the large demo
     page; its front panel map within the Zabbix limits (checks of the edition)."""
-    bapi = MockAPI(extra=[big_device()])
+    bapi = checks.api(extra=[big_device()])
     bmodel = pm.LinkLensRepository(bapi).load(groupids=['4'])
     bh = bmodel['hosts'][0]
     nparts = sum(1 for i in bapi.items if i['hostid'] == bh['hostid'] and i['key_'].startswith('linklens.ports.part['))
@@ -1980,12 +1871,226 @@ def check_hub_ports():
     assert json.loads(run_template_js('portx.js', hub_walk_text(none)))['ports'] == {}
 
 
+def check_clean_input():
+    """What an item value or a file cannot do to the CLI: an ARP address that is no address finds no host (a host
+    with a DNS name only has the address ''), the keys the loader sets on a port are not taken from the item value,
+    no control character stays in a text of a port or a neighbor and no NUL in a CSV cell, the protocol of a neighbor
+    is "lldp" or "cdp", a broken catalog is skipped with a warning."""
+    class API:
+        def call(self, method, params):
+            return [{'hostid': '1', 'key_': 'linklens.arp[1]', 'lastvalue': json.dumps({'m': {
+                '0000000000a1': '', '0000000000a2': '010.0.0.2', '0000000000a3': 5, '0000000000a4': '10.0.0.4',
+                '0000000000a5': '10.0.0.4 ', '0000000000a6': '10.0.0.256'}})}]
+    assert pm.LinkLensRepository(API())._arp_table(['1']) == {'0000000000a4': '10.0.0.4'}
+    # a group of two devices on a port: neither is a host of Zabbix (one has no ARP address)
+    sw = {'hostid': '1', 'name': 'sw'}
+    port = {'ifindex': 3, 'name': 'Gi3'}
+    places = [(sw, port, ['0000000000b1', '0000000000b2'], 2)]
+    owners = pm.mac_owners(places, {'0000000000b2': '10.0.0.9'}, {'': '7', '10.0.0.8': '7'}, {'7': {
+        'hostid': '7', 'host': 'dns-only', 'name': 'dns-only'}})
+    nodes, links = {}, {}
+    pm.add_mac_devices(places, nodes, links, owners)
+    assert sorted(nodes) == ['g:1:3'] and [m['host'] for m in nodes['g:1:3']['members']] == ['', ''], nodes
+    table = pm.clean_table({'ports': [{
+        'ifindex': '1e3', 'name': 'Gi\t1/0/1\r\n', 'alias': 'a\x00b', 'note': 'x\x1fy', 'num': ' 12 ', 'big': '1e400',
+        'triggerid': '99', 'itemids': {'in.bps': '1'}, 'problem': True, 'fdb': {'n': 1}, 'in_bps': 5, 'poe': [1, 0, 1],
+        'lag': 'Po1', 'hub': [1, 2],
+        'nbrs': [{'sysname': 's\x00w' + 'x' * 300, 'proto': 'CDP', 'caps': ['bridge\x01'], 'n': '1e3', 'b': True,
+                  'w': 'word', 'hostid': '5'},
+                 {'proto': 'cdp', 'sys_desc': None}, {}]}]})
+    p = table['ports'][0]
+    assert {k: p[k] for k in ('ifindex', 'name', 'alias', 'note', 'num', 'big')} == {
+        'ifindex': 1000, 'name': 'Gi1/0/1', 'alias': 'ab', 'note': 'xy', 'num': 12, 'big': None}, p
+    assert not set(p) & set(pm.PORT_LOADED), p
+    n = p['nbrs'][0]
+    assert n == {'sysname': 'sw' + 'x' * 253, 'proto': 'lldp', 'caps': ['bridge'], 'n': 1000}, n
+    assert [x.get('proto') for x in p['nbrs']] == ['lldp', 'cdp', None], p['nbrs']
+    assert pm._php_int('1e3') == 1000 and pm._php_int(' 12abc') == 12 and pm._php_int('-1e400') == 0
+    assert pm.csv_guard('a\x00b') == 'ab' and pm.csv_guard('\x00=1') == "'=1"
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, raw in (('aa.json', b'{"lang": "aa", "messages": {'), ('ab.json', b'\xff\xfe{}'),
+                          ('ac.json', b'[1]'), ('ad.json', b'{"messages": []}'),
+                          ('ae.json', b'{"lang": "ae", "messages": {"Port": "P"}}')):
+            with open(os.path.join(tmp, name), 'wb') as f:
+                f.write(raw)
+        saved, err = pm.I18n.catalogs, io.StringIO()
+        pm.I18n.catalogs = {}
+        try:
+            with contextlib.redirect_stderr(err):
+                pm.I18n._load_dir(tmp)
+            assert list(pm.I18n.catalogs) == ['ae'], pm.I18n.catalogs
+        finally:
+            pm.I18n.catalogs = saved
+        assert err.getvalue().count('skipped') == 4, err.getvalue()
+
+
+def check_insecure():
+    """--insecure is said with every request: requests does not look at Session.verify when REQUESTS_CA_BUNDLE or
+    CURL_CA_BUNDLE is set."""
+    try:
+        import requests
+    except ImportError:
+        return
+    sent = []
+
+    class Answer:
+        status_code, headers = 200, {}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {'jsonrpc': '2.0', 'result': [], 'id': 1}
+
+    class Session:
+        def __init__(self):
+            self.verify = True
+
+        def post(self, url, **kw):
+            sent.append(kw.get('verify'))
+            return Answer()
+    real = requests.Session
+    requests.Session = Session
+    try:
+        for verify in (True, False):
+            pm.ZabbixAPI('https://zabbix.example.com', 't', verify=verify).call('host.get', {})
+    finally:
+        requests.Session = real
+    assert sent == [True, False], sent
+
+
+def check_free_load():
+    """find and discover load only what they read: no metric items, history, triggers, MAC address tables for the
+    map, ARP tables or addresses for the map; the same answers as from a whole model."""
+    api = MockAPI()
+    whole = {h['hostid']: h for h in pm.LinkLensRepository(api).load()['hosts']}
+    api.calls = []
+    model = pm.LinkLensRepository(api).load(metrics=False, neighbors=False, graph=False)
+    assert not {'history.get', 'trigger.get', 'usermacro.get', 'hostinterface.get'} & set(api.calls), api.calls
+    assert set(model) == {'generated', 'hosts', 'truncated', 'limit'}, set(model)
+    hosts = {h['hostid']: h for h in model['hosts']}
+    for q in ('00:AA:BB:00:01:02', '10.0.2.21', 'esxi', 'core'):
+        assert pm.find_endpoints(api, hosts, q) == pm.find_endpoints(api, whole, q), q
+    model = pm.LinkLensRepository(api).load(metrics=False, graph=False)
+    assert pm.discover(model) == pm.discover({'hosts': list(whole.values())})
+
+
+def check_output_files():
+    """The mode of a file the CLI writes (write_text_file): a new one is for its owner and group, less by the umask;
+    a file that exists keeps the mode and the group it was given; a link is replaced by a new file, what it points
+    at stays. Written in place: only what the system has in /dev for the open files, a device and a pipe."""
+    if os.name != 'posix':
+        return
+    def mode(path):  # noqa: E306
+        return os.stat(path).st_mode & 0o777
+    def write(path, text):  # noqa: E306
+        pm.write_text_file(path, lambda f: f.write(text))
+    with tempfile.TemporaryDirectory() as tmp:
+        out, kept, target, link = (os.path.join(tmp, n) for n in ('new.csv', 'kept.csv', 'target', 'link.csv'))
+        for umask, expected in ((0o022, 0o640), (0o077, 0o600), (0o002, 0o640)):
+            old = os.umask(umask)
+            try:
+                write(out, 'a')
+            finally:
+                os.umask(old)
+            assert mode(out) == expected, (oct(umask), oct(mode(out)))
+            os.remove(out)
+        for given in (0o644, 0o600):
+            with open(kept, 'w') as f:
+                f.write('old')
+            os.chmod(kept, given)
+            write(kept, 'new')
+            assert mode(kept) == given, oct(mode(kept))
+            with open(kept, encoding='utf-8-sig') as f:
+                assert f.read() == 'new'
+        # the group an administrator gave the file for its readers (root:www-data 0640 written by a job of root)
+        for group in [g for g in os.getgroups() if g != os.stat(kept).st_gid][:1]:
+            os.chown(kept, -1, group)
+            write(kept, 'newer')
+            assert os.stat(kept).st_gid == group, 'group of the file not kept'
+            assert mode(kept) == 0o600, oct(mode(kept))
+        with open(target, 'w') as f:
+            f.write('theirs')
+        os.chmod(target, 0o666)
+        os.symlink(target, link)
+        write(link, 'mine')
+        with open(target) as f:
+            assert f.read() == 'theirs' and not os.path.islink(link)
+        assert mode(link) & 0o007 == 0, oct(mode(link))
+        fifo = os.path.join(tmp, 'fifo')
+        os.mkfifo(fifo)
+        in_place = {p: pm._is_device(p) for p in ('/dev/stdout', '/dev/stderr', '/dev/null', '/dev/fd/1', fifo,
+                                                  '/dev//stdout', '/dev/./fd/2', '/proc/self/fd/1',
+                                                  '/dev/shm/ports.csv', '/dev/fd/x', '/dev/stdout/x', out, link)}
+        assert [p for p, device in in_place.items() if device] == [
+            '/dev/stdout', '/dev/stderr', '/dev/null', '/dev/fd/1', fifo, '/dev//stdout', '/dev/./fd/2',
+            '/proc/self/fd/1'], in_place
+        # an open file of the process is written as it was opened: "-o /dev/stdout >> log" appends to the log
+        log = os.path.join(tmp, 'log')
+        with open(log, 'w') as f:
+            f.write('before\n')
+        with open(log, 'a') as f:
+            write('/dev/fd/%d' % f.fileno(), 'after\n')
+        with open(log, encoding='utf-8') as f:
+            assert f.read() == 'before\nafter\n', 'log emptied'  # (no BOM in the middle of a file)
+        check_output_odd(tmp, write)
+
+
+def check_output_odd(tmp, write):
+    """Writing a file where the system is not as expected: a link put where a pipe was seen a moment before is not
+    followed; a system without os.fchown (Windows) writes a file a second time; a file that cannot be replaced (a
+    file mounted alone into a container) is written in place."""
+    target, raced, again, mounted = (os.path.join(tmp, n) for n in ('theirs', 'raced.csv', 'again.csv', 'mounted'))
+    with open(target, 'w') as f:
+        f.write('theirs')
+    os.symlink(target, raced)
+    lstat, fifo_stat = os.lstat, os.lstat(os.path.join(tmp, 'fifo'))
+    os.lstat = lambda path, **kw: fifo_stat if path == raced else lstat(path, **kw)
+    try:
+        try:
+            write(raced, 'mine')
+            followed = True
+        except OSError:
+            followed = False
+    finally:
+        os.lstat = lstat
+    with open(target) as f:
+        assert f.read() == 'theirs' and not followed, 'written through a link put in place of a pipe'
+    fchown = os.fchown
+    del os.fchown
+    try:
+        write(again, 'one')
+        write(again, 'two')
+    finally:
+        os.fchown = fchown
+    with open(again, encoding='utf-8-sig') as f:
+        assert f.read() == 'two'
+    with open(mounted, 'w') as f:
+        f.write('old')
+    os.chmod(mounted, 0o644)
+    replace = os.replace
+
+    def busy(src, dst):
+        raise OSError(errno.EBUSY, 'Device or resource busy', dst)
+    os.replace = busy
+    try:
+        write(mounted, 'new')
+    finally:
+        os.replace = replace
+    with open(mounted, encoding='utf-8-sig') as f:
+        assert f.read() == 'new'
+    assert sorted(n for n in os.listdir(tmp) if n.startswith('.')) == [], 'temporary file left'
+
+
 def main(checks=None):
     checks = checks or edition_checks()
     test_metric_last_values()
     check_device_serial()
     check_hub_ports()
-    api = MockAPI()
+    check_output_files()
+    check_clean_input()
+    check_insecure()
+    api = checks.api()
     model = pm.LinkLensRepository(api).load()
     assert 'history.get' in api.calls and api.calls.count('item.get') < 30, 'metric values from the history'
     data, tables = checks.demo_data(model)
@@ -1997,12 +2102,13 @@ def main(checks=None):
     check_cli(api, model, checks)
     # the checks below on a new mock (the CLI commands above changed it), in English
     pm.I18n.set_lang('en')
-    api = MockAPI()
+    api = checks.api()
     model = pm.LinkLensRepository(api).load()
     check_port_details(api, model, checks)
     check_l3(api, model)
     check_find(api, model)
     check_discovery(api, model)
+    check_free_load()
     checks.features(api, model)
     pm.I18n.set_lang('ja')
     check_scale(checks)

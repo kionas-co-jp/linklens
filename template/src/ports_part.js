@@ -7,9 +7,26 @@
 // '{#PART}' in the part item prototype (returns that part). Both split the same value the same way.
 var PART = __PART__;
 var BUDGET = 48000; // UTF-8 bytes of port entries per part: leaves room for the wrapper and the host data
+var LABEL_MAX = 1000; // characters of the neighbor label of a port that does not fit into a part (then "...")
 
 function utf8Len(s) {
     try { return unescape(encodeURIComponent(s)).length; } catch (e) { return s.length * 3; }
+}
+
+// the first n characters of a text; a character above U+FFFF is two (a surrogate pair), never cut in the middle
+function head(s, n) {
+    var c = s.charCodeAt(n - 1);
+    return s.substring(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
+}
+// The result as Zabbix takes it: a character above U+FFFF as a surrogate pair (Duktape has the 4-byte character of a
+// value as one character, and Zabbix refuses that one from U+40000 on), no surrogate without its other half
+function zbxText(s) {
+    return s.replace(/[^\u0000-\uffff]/g, function (ch) {
+        var c = ch.charCodeAt(0) - 0x10000;
+        return String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
+    }).replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, function (m) {
+        return m.length === 2 ? m : '\ufffd';
+    });
 }
 
 // a port that does not fit into a part by itself (many or long LLDP / CDP neighbors): its last neighbors are left out
@@ -17,7 +34,9 @@ function utf8Len(s) {
 function fitted(p) {
     var s = JSON.stringify(p);
     if (utf8Len(s) + 1 <= BUDGET) { return s; }
-    if (typeof p.nbr_label === 'string' && p.nbr_label.length > 1000) { p.nbr_label = p.nbr_label.substring(0, 1000) + '...'; }
+    if (typeof p.nbr_label === 'string' && p.nbr_label.length > LABEL_MAX) {
+        p.nbr_label = head(p.nbr_label, LABEL_MAX) + '...';
+    }
     while (p.nbrs && p.nbrs.length > 0 && utf8Len(s = JSON.stringify(p)) + 1 > BUDGET) {
         p.nbrs.pop();
         p.nbrs_more = (p.nbrs_more || 0) + 1;
@@ -48,4 +67,4 @@ var out = '{"v":1,"part":' + k + ',"parts":' + parts.length;
 if (k === 0) {
     out += ',"local":' + JSON.stringify(d.local || {}) + ',"lldp_unmapped":' + (d.lldp_unmapped || 0);
 }
-return out + ',"ports":[' + (k < parts.length ? parts[k].join(',') : '') + ']}';
+return zbxText(out + ',"ports":[' + (k < parts.length ? parts[k].join(',') : '') + ']}');

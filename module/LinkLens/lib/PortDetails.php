@@ -4,7 +4,8 @@
 /*
  * LinkLens for Zabbix - port details (template 7.0-11).
  *
- * Link aggregation, duplex, spanning tree state, PoE and optical levels per port, and the VLANs of Cisco IOS (no
+ * Link aggregation, duplex, spanning tree state, PoE, MTU and optical levels per port, the PoE power sources of the
+ * device (template 7.0-19), and the VLANs of Cisco IOS (no
  * Q-BRIDGE-MIB), from the JSON items the template fills with walks of their own: "linklens.portx", "linklens.hub"
  * (the ports of the switching hubs of Yamaha RTX, template 7.0-13), "linklens.dom" and "linklens.cisco.vlan" (each
  * {"ports": {"<ifIndex>": {...}}}). LinkLensRepository adds them to the ports of
@@ -33,6 +34,15 @@ final class PortDetails {
 	public const STP = [2 => 'blocking', 3 => 'listening', 4 => 'learning', 5 => 'forwarding', 6 => 'broken'];
 	public const POE = [1 => 'disabled', 2 => 'searching', 3 => 'delivering', 4 => 'fault', 5 => 'test', 6 => 'fault'];
 	public const HUB = [0 => 'unknown', 1 => 'up', 2 => 'down'];
+	/** pethMainPseOperStatus of a PoE power source (template 7.0-19). */
+	public const PSE = [0 => 'unknown', 1 => 'on', 2 => 'off', 3 => 'faulty'];
+	/** ifMtu taken (template/src/portx.js MTU_MIN / MTU_MAX). */
+	public const MTU_MIN = 64;
+	public const MTU_MAX = 65535;
+	/** PoE power sources of a device at most (one per stack member or module). */
+	public const PSE_MAX = 64;
+	/** ifType of the ports that the MTU of the device ("mtu" of linklens.portx) is of: Ethernet, link aggregation. */
+	public const MTU_TYPES = [6, 62, 69, 117, 161];
 
 	/** Ports of a built-in switching hub (template/src/portx.js HUB_MAX). */
 	public const HUB_MAX = 64;
@@ -46,64 +56,82 @@ final class PortDetails {
 	 */
 	public const TAG_MAX = 16384;
 
+	/** Characters at most of the name of a link aggregation, of a transceiver and of a VLAN. */
+	public const LAG_MAX = 64;
+	public const XCVR_MAX = 40;
+	public const VLAN_NAME_MAX = 32;
+	/** Characters at most of the texts of the device: model and software version; product name; serial number and
+	 * description. */
+	public const MODEL_MAX = 64;
+	public const PRODUCT_MAX = 80;
+	public const DESCR_MAX = 200;
+	/** Chassis of a stack counted at most. */
+	public const MEMBERS_MAX = 999;
+	/** Watts of a PoE power source at most: more is no power a device has. */
+	public const PSE_WATTS_MAX = 1000000;
+
 	/**
 	 * The details of the hosts' ports.
 	 *
 	 * @return array  hostid => ['ports' => [ifIndex => fields (see fields())], 'vlans' => [VLAN ID => name],
-	 *                 'device' => device() (when the host has it)]
+	 *                 'device' => device() (when the host has it), 'mtu' => the MTU of most of its Ethernet ports and
+	 *                 link aggregations (those with another one have their own "mtu"), 'poe' => poe() (both from
+	 *                 linklens.portx, template 7.0-19, when it has them)]
 	 */
 	public static function tables(array $hids): array {
-		$out = [];
 		if (!$hids) {
-			return $out;
+			return [];
 		}
-		$order = array_flip(self::KEYS);
 		$items = API::Item()->get([
 			'output' => ['hostid', 'key_', 'lastvalue', 'lastclock'],
 			'hostids' => $hids,
 			'filter' => ['key_' => array_merge(self::KEYS, [self::DEVICE_KEY, self::SERIAL_KEY])],
 			'monitored' => true
 		]);
-		usort($items, static fn(array $a, array $b): int => ($order[$a['key_']] ?? -1) <=> ($order[$b['key_']] ?? -1));
-		$serials = [];
+		$out = self::devices($items);
+		$order = array_flip(self::KEYS);
+		$items = array_filter($items, static fn(array $item): bool => array_key_exists($item['key_'], $order));
+		usort($items, static fn(array $a, array $b): int => $order[$a['key_']] <=> $order[$b['key_']]);
 		foreach ($items as $item) {
 			$json = json_decode((string) $item['lastvalue'], true);
+			if (is_array($json) && is_array($json['ports'] ?? null) && $item['lastclock'] > 0) {
+				$out[$item['hostid']] = self::withItem($out[$item['hostid']] ?? ['ports' => [], 'vlans' => []],
+					$item['key_'], $json
+				);
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The devices of the hosts from the items DEVICE_KEY and SERIAL_KEY: hostid => ['ports' => [], 'vlans' => [],
+	 * 'device' => device()]. The serial number of its own item, else the one of linklens.device (a template before
+	 * 7.0-13).
+	 */
+	private static function devices(array $items): array {
+		$out = [];
+		$serials = [];
+		foreach ($items as $item) {
+			if ($item['key_'] !== self::DEVICE_KEY && $item['key_'] !== self::SERIAL_KEY) {
+				continue;
+			}
+			$json = json_decode((string) $item['lastvalue'], true);
+			if (!is_array($json) || $item['lastclock'] <= 0) {
+				continue;
+			}
 			if ($item['key_'] === self::SERIAL_KEY) {
-				$serial = is_array($json) && $item['lastclock'] > 0 && is_string($json['serial'] ?? null)
-					? mb_substr(trim($json['serial']), 0, 200)
-					: '';
+				$serial = self::text($json, 'serial', self::DESCR_MAX);
 				if ($serial !== '') {
 					$serials[$item['hostid']] = $serial;
 				}
 				continue;
 			}
-			if ($item['key_'] === self::DEVICE_KEY) {
-				$device = is_array($json) && $item['lastclock'] > 0 ? self::device($json) : null;
-				if ($device !== null) {
-					$out[$item['hostid']] = ($out[$item['hostid']] ?? ['ports' => [], 'vlans' => []])
-						+ ['device' => $device];
-				}
-				continue;
+			$device = self::device($json);
+			if ($device !== null) {
+				$out[$item['hostid']] = ($out[$item['hostid']] ?? ['ports' => [], 'vlans' => []]) + ['device' => $device];
 			}
-			if (!is_array($json) || !is_array($json['ports'] ?? null) || $item['lastclock'] <= 0) {
-				continue;
-			}
-			$host = &$out[$item['hostid']];
-			$host = $host ?? ['ports' => [], 'vlans' => []];
-			foreach ($json['ports'] as $ifindex => $raw) {
-				if (is_array($raw) && ctype_digit((string) $ifindex)) {
-					$host['ports'][(int) $ifindex] = self::fields($raw) + ($host['ports'][(int) $ifindex] ?? []);
-				}
-			}
-			foreach (is_array($json['vlans'] ?? null) ? $json['vlans'] : [] as $vid => $name) {
-				if (ctype_digit((string) $vid) && is_string($name) && $name !== '') {
-					$host['vlans'][(string) $vid] = mb_substr($name, 0, 32);
-				}
-			}
-			unset($host);
 		}
-
-		// the serial number of its own item, else the one of linklens.device (a template before 7.0-13)
 		foreach ($serials as $hostid => $serial) {
 			if (isset($out[$hostid]['device'])) {
 				$out[$hostid]['device']['serial'] = $serial;
@@ -111,6 +139,46 @@ final class PortDetails {
 		}
 
 		return $out;
+	}
+
+	/**
+	 * The details of a host ($host: 'ports', 'vlans', ...) with those of one item ($key, its value $json): the fields
+	 * of the item win over those the host has, field by field; the MTU of the device and its PoE power sources from
+	 * linklens.portx.
+	 */
+	private static function withItem(array $host, string $key, array $json): array {
+		if ($key === 'linklens.portx') {
+			if (is_int($json['mtu'] ?? null) && $json['mtu'] >= self::MTU_MIN && $json['mtu'] <= self::MTU_MAX) {
+				$host['mtu'] = $json['mtu'];
+			}
+			$poe = self::poe($json);
+			if ($poe !== null) {
+				$host['poe'] = $poe;
+			}
+		}
+		foreach ($json['ports'] as $ifindex => $raw) {
+			if (is_array($raw) && ctype_digit((string) $ifindex)) {
+				$host['ports'][(int) $ifindex] = self::fields($raw) + ($host['ports'][(int) $ifindex] ?? []);
+			}
+		}
+		foreach (is_array($json['vlans'] ?? null) ? $json['vlans'] : [] as $vid => $name) {
+			$name = ctype_digit((string) $vid) && is_string($name) ? self::cut($name, self::VLAN_NAME_MAX) : '';
+			if ($name !== '') {
+				$host['vlans'][(string) $vid] = $name;
+			}
+		}
+
+		return $host;
+	}
+
+	/** A text of an item value without control characters, at most $max characters. */
+	private static function cut(string $text, int $max): string {
+		return mb_substr(LinkLensRepository::text($text), 0, $max, 'UTF-8');
+	}
+
+	/** The text $raw[$key] without control characters and blanks around it, at most $max characters; '' without one. */
+	private static function text(array $raw, string $key, int $max): string {
+		return is_string($raw[$key] ?? null) ? self::cut(trim(LinkLensRepository::text($raw[$key])), $max) : '';
 	}
 
 	/**
@@ -126,12 +194,14 @@ final class PortDetails {
 	 *   hub       the link states of the ports of a built-in switching hub that is this one interface (Yamaha RTX,
 	 *             template 7.0-13), in the order of their numbers: 'up' | 'down' | 'unknown'; 2 to HUB_MAX ports
 	 *   pvid, tagged_vlans  as in the port table (Cisco); tagged_vlans: VLAN IDs and ranges only, at most TAG_MAX
- *             characters
+	 *             characters
+	 *   mtu       IF-MIB ifMtu when it is not the MTU of the device (template 7.0-19)
 	 */
 	public static function fields(array $raw): array {
 		$out = [];
-		if (is_string($raw['lag'] ?? null) && $raw['lag'] !== '') {
-			$out['lag'] = mb_substr($raw['lag'], 0, 64);
+		$lag = is_string($raw['lag'] ?? null) ? self::cut($raw['lag'], self::LAG_MAX) : '';
+		if ($lag !== '') {
+			$out['lag'] = $lag;
 		}
 		if (is_int($raw['dx'] ?? null) && array_key_exists($raw['dx'], self::DUPLEX)) {
 			$out['duplex'] = self::DUPLEX[$raw['dx']];
@@ -139,15 +209,9 @@ final class PortDetails {
 		if (is_int($raw['stp'] ?? null) && array_key_exists($raw['stp'], self::STP)) {
 			$out['stp'] = self::STP[$raw['stp']];
 		}
-		$poe = $raw['poe'] ?? null;
-		if (is_array($poe) && is_int($poe[0] ?? null) && array_key_exists($poe[0], self::POE)) {
-			$class = $poe[1] ?? null;
-			$watts = $poe[2] ?? null;
-			$out['poe'] = [
-				'status' => self::POE[$poe[0]],
-				'class' => is_int($class) && $class >= 0 && $class <= 8 ? $class : null,
-				'watts' => (is_int($watts) || is_float($watts)) && $watts > 0 && $watts < 1000 ? round($watts, 1) : null
-			];
+		$poe = self::portPoe($raw['poe'] ?? null);
+		if ($poe !== null) {
+			$out['poe'] = $poe;
 		}
 		foreach (['rx' => 'rx_dbm', 'tx' => 'tx_dbm'] as $from => $to) {
 			$v = $raw[$from] ?? null;
@@ -156,18 +220,20 @@ final class PortDetails {
 			}
 		}
 		if (is_string($raw['x'] ?? null)) {
-			$x = trim(mb_substr(preg_replace('/[\x00-\x1f\x7f]+/u', ' ', $raw['x']) ?? '', 0, 40));
+			$x = trim(mb_substr(preg_replace('/[\x00-\x1f\x7f]+/u', ' ', $raw['x']) ?? '', 0, self::XCVR_MAX));
 			if ($x !== '') {
 				$out['xcvr'] = $x;
 			}
 		}
 		$hub = $raw['hub'] ?? null;
 		if (is_array($hub) && $hub === array_values($hub) && count($hub) >= 2 && count($hub) <= self::HUB_MAX) {
-			$states = [];
-			foreach ($hub as $state) {
-				$states[] = self::HUB[is_int($state) && array_key_exists($state, self::HUB) ? $state : 0];
-			}
-			$out['hub'] = $states;
+			$out['hub'] = array_map(
+				static fn($state): string => self::HUB[is_int($state) && array_key_exists($state, self::HUB) ? $state : 0],
+				$hub
+			);
+		}
+		if (is_int($raw['mtu'] ?? null) && ($raw['mtu'] === 0 || ($raw['mtu'] >= self::MTU_MIN && $raw['mtu'] <= self::MTU_MAX))) {
+			$out['mtu'] = $raw['mtu']; // 0: the device reports junk there
 		}
 		if (is_int($raw['pvid'] ?? null) && $raw['pvid'] >= 1 && $raw['pvid'] <= Vlans::MAX) {
 			$out['pvid'] = $raw['pvid'];
@@ -178,6 +244,51 @@ final class PortDetails {
 		}
 
 		return $out;
+	}
+
+	/** The PoE state of a port ("poe" of a port of linklens.portx: [status, class, watts]), null without a status. */
+	private static function portPoe($poe): ?array {
+		if (!is_array($poe) || !is_int($poe[0] ?? null) || !array_key_exists($poe[0], self::POE)) {
+			return null;
+		}
+		$class = $poe[1] ?? null;
+		$watts = $poe[2] ?? null;
+
+		return [
+			'status' => self::POE[$poe[0]],
+			'class' => is_int($class) && $class >= 0 && $class <= 8 ? $class : null,
+			'watts' => (is_int($watts) || is_float($watts)) && $watts > 0 && $watts < 1000 ? round($watts, 1) : null
+		];
+	}
+
+	/**
+	 * The PoE power sources of linklens.portx (template 7.0-19), null without one:
+	 *   sources  [['group' => pethMainPseGroupIndex, 'power' => rated power (W), 'used' => power used (W), 'status' =>
+	 *            'on' | 'off' | 'faulty' | 'unknown', 'pct' => the share of the rated power used (%, one decimal)], ...]
+	 *   power, used  the sums of the sources (W)
+	 *   pct      the highest share of a source (%): a stack member whose power source is full refuses power to its
+	 *            ports while the others still have some
+	 */
+	public static function poe(array $json): ?array {
+		$sources = [];
+		foreach (is_array($json['pse'] ?? null) ? array_slice($json['pse'], 0, self::PSE_MAX) : [] as $row) {
+			if (!is_array($row) || !is_int($row[0] ?? null) || !is_int($row[1] ?? null) || $row[1] <= 0
+					|| $row[1] > self::PSE_WATTS_MAX || !is_int($row[2] ?? null) || $row[2] < 0
+					|| $row[2] > self::PSE_WATTS_MAX) {
+				continue;
+			}
+			$sources[] = ['group' => $row[0], 'power' => $row[1], 'used' => $row[2],
+				'status' => self::PSE[is_int($row[3] ?? null) && array_key_exists($row[3], self::PSE) ? $row[3] : 0],
+				'pct' => round($row[2] * 100 / $row[1], 1)
+			];
+		}
+		if (!$sources) {
+			return null;
+		}
+
+		return ['sources' => $sources, 'power' => array_sum(array_column($sources, 'power')),
+			'used' => array_sum(array_column($sources, 'used')), 'pct' => max(array_column($sources, 'pct'))
+		];
 	}
 
 	/**
@@ -225,16 +336,15 @@ final class PortDetails {
 	 *   descr    the first line of sysDescr
 	 */
 	public static function device(array $raw): ?array {
-		$text = static fn(string $key, int $max): string => is_string($raw[$key] ?? null)
-			? mb_substr(trim($raw[$key]), 0, $max)
-			: '';
 		$out = [
-			'model' => $text('model', 64),
-			'name' => $text('name', 80),
-			'members' => is_int($raw['members'] ?? null) && $raw['members'] > 1 ? min($raw['members'], 999) : 1,
-			'serial' => $text('serial', 200),
-			'version' => $text('version', 64),
-			'descr' => $text('descr', 200)
+			'model' => self::text($raw, 'model', self::MODEL_MAX),
+			'name' => self::text($raw, 'name', self::PRODUCT_MAX),
+			'members' => is_int($raw['members'] ?? null) && $raw['members'] > 1
+				? min($raw['members'], self::MEMBERS_MAX)
+				: 1,
+			'serial' => self::text($raw, 'serial', self::DESCR_MAX),
+			'version' => self::text($raw, 'version', self::MODEL_MAX),
+			'descr' => self::text($raw, 'descr', self::DESCR_MAX)
 		];
 
 		return $out['model'] === '' && $out['descr'] === '' ? null : $out;

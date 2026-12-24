@@ -16,7 +16,8 @@ window.LinkLensI18n = (function () {
 	'use strict';
 
 	const OLD_OVERRIDE_KEY = 'linklens.lang';  // per-browser language override of earlier versions
-	const catalogs = {en: {lang: 'en', name: 'English', messages: {}}};
+	// by language code; without a prototype: a code such as "constructor" is no catalog
+	const catalogs = Object.assign(Object.create(null), {en: {lang: 'en', name: 'English', messages: {}}});
 	let current = 'en';
 
 	function load(list) {
@@ -75,10 +76,8 @@ window.LinkLensI18n = (function () {
 	}
 
 	return {
-		load, init, tr, normalize, detect,
+		load, init, tr, normalize,
 		get lang() { return current; },
-		set lang(v) { current = normalize(v) || 'en'; },
-		/** BCP 47 tag for Intl / toLocale*String */
-		get bcp47() { return current.replace('_', '-'); }
+		set lang(v) { current = normalize(v) || 'en'; }
 	};
 })();

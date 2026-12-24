@@ -41,8 +41,6 @@ CISCO_VLAN_JS = read_js('cisco_vlan.js')
 CISCO_FDB_DISCOVERY_JS = read_js('cisco_fdb_discovery.js')
 DOM_JS = read_js('dom.js')
 L3_JS = read_js('l3.js')
-ROUTES_JS = read_js('routes.js')
-ROUTES_DISCOVERY_JS = read_js('routes_discovery.js')
 DEVICE_JS = read_js('device.js')
 ARP_PARTS = 4  # PARTS of arp.js
 
@@ -148,7 +146,8 @@ items = [
         'type': 'DEPENDENT', 'key': 'linklens.ports.live', 'delay': '0', 'history': '0',
         'value_type': 'TEXT', 'trends': '0',
         'description': 'Normalized port / LLDP neighbor table, produced on every poll. Not stored: feeds '
-                       'linklens.ports (stored when changed) and the per-port LLDP neighbor items.',
+                       'linklens.ports (passed on when changed), the port discovery, the parts of the port table '
+                       'and the per-port LLDP neighbor items.',
         'preprocessing': [
             {'type': 'JAVASCRIPT', 'parameters': [Lit(JS)]},
         ],
@@ -160,7 +159,7 @@ items = [
         'type': 'DEPENDENT', 'key': 'linklens.ports', 'delay': '0', 'history': '0',
         'value_type': 'TEXT', 'trends': '0',
         'description': 'Normalized port / LLDP neighbor table, passed on only when changed (heartbeat 1h): feeds '
-                       'the port discovery and the neighbor counters. Not stored: Zabbix keeps at most 65,535 '
+                       'the statistics and the neighbor counters. Not stored: Zabbix keeps at most 65,535 '
                        'bytes of a text value (about 200 ports), so the table is stored in parts '
                        '(linklens.ports.part[*]), which the LinkLens frontend module and CLI read.',
         'preprocessing': [
@@ -247,8 +246,8 @@ items += [
         'type': 'SNMP_AGENT', 'snmp_oid': 'walk[' + ','.join(FDB_OIDS) + ']',
         'key': 'linklens.fdb', 'delay': '{$LINKLENS.MAC.INTERVAL}', 'history': '{$LINKLENS.MAC.HISTORY}',
         'value_type': 'TEXT', 'trends': '0',
-        'description': 'MAC addresses learned per port (Q-BRIDGE-MIB / BRIDGE-MIB): the address on ports with at most '
-                       '8, else their number. The LinkLens map shows devices without LLDP / CDP from it (display '
+        'description': 'MAC addresses learned per port (Q-BRIDGE-MIB / BRIDGE-MIB): the addresses on ports with at '
+                       'most 64, else their number. The LinkLens map shows devices without LLDP / CDP from it (display '
                        'setting). Empty on Cisco IOS (MAC address table per VLAN only) and devices with the table in '
                        'a vendor MIB only.',
         'preprocessing': [
@@ -311,11 +310,14 @@ PORTX_OIDS = [
     '1.3.6.1.2.1.10.7.2.1.19',           # dot3StatsDuplexStatus
     '1.3.6.1.2.1.17.2.15.1.3',           # dot1dStpPortState
     '1.3.6.1.2.1.17.1.4.1.2',            # dot1dBasePortIfIndex
-    '1.3.6.1.2.1.105.1.1.1',             # pethPsePortEntry (PoE)
+    # POWER-ETHERNET-MIB pethObjects: pethPsePortTable (PoE per port) and pethMainPseTable (the power sources: rated
+    # power, power used; template 7.0-19)
+    '1.3.6.1.2.1.105.1',
     '1.3.6.1.4.1.9.9.98.1.1.1.1.8',      # pagpGroupIfIndex (Cisco EtherChannel)
     '1.3.6.1.4.1.9.9.402.1.2.1.9',       # cpeExtPsePortPwrConsumption (Cisco PoE, mW)
     '1.3.6.1.4.1.9.9.402.1.2.1.11',      # cpeExtPsePortEntPhyIndex
     '1.3.6.1.2.1.47.1.3.2.1.2',          # entAliasMappingIdentifier: entity -> ifIndex
+    '1.3.6.1.2.1.2.2.1.4',               # ifMtu: compared at the two ends of a link (template 7.0-19)
     SYSUPTIME,
 ]
 # The ports of the built-in switching hubs of Yamaha RTX (template 7.0-13), in an item of their own: polled as often as
@@ -367,8 +369,6 @@ L3_OIDS = [
     '1.3.6.1.2.1.15.3.1.1',              # bgpPeerIdentifier
     '1.3.6.1.2.1.15.3.1.2',              # bgpPeerState
     '1.3.6.1.2.1.15.3.1.9',              # bgpPeerRemoteAs
-    '1.3.6.1.2.1.4.24.3',                # ipCidrRouteNumber
-    '1.3.6.1.2.1.4.24.6',                # inetCidrRouteNumber
     SYSUPTIME,
 ]
 # The model, serial number and software version of the device (template 7.0-11), every hour: they change only when
@@ -446,9 +446,10 @@ def walk_item(uuid, name, key, oids, description):
 
 items += [
     json_item('item:portx', 'LinkLens: port details (JSON)', 'linklens.portx', PORTX_JS,
-              'Link aggregation, duplex, spanning tree state and PoE per port (IEEE8023-LAG-MIB, IF-MIB ifStackTable, '
-              'EtherLike-MIB, BRIDGE-MIB, POWER-ETHERNET-MIB; Cisco: CISCO-PAGP-MIB, CISCO-POWER-ETHERNET-EXT-MIB). '
-              'Shown in the port details, the port list and on the map of LinkLens.', 'detail', oids=PORTX_OIDS),
+              'Link aggregation, duplex, spanning tree state, PoE and MTU per port (IEEE8023-LAG-MIB, IF-MIB '
+              'ifStackTable / ifMtu, EtherLike-MIB, BRIDGE-MIB, POWER-ETHERNET-MIB; Cisco: CISCO-PAGP-MIB, '
+              'CISCO-POWER-ETHERNET-EXT-MIB) and the PoE power sources of the device (pethMainPseTable). Shown in the '
+              'port details, the port list and on the map of LinkLens.', 'detail', oids=PORTX_OIDS),
     dict(json_item('item:hub', 'LinkLens: switching hub ports (JSON)', 'linklens.hub', PORTX_JS,
                    'Link state of the ports of the built-in switching hubs of Yamaha RTX routers (YAMAHA-RT-INTERFACES '
                    'yrIfPhysicalPortTable), which IF-MIB has as one interface each (LAN1). The front panel of LinkLens '
@@ -473,6 +474,42 @@ items += [
             'tags': [{'tag': 'scope', 'value': 'notice'}],
         }],
     },
+    {
+        'uuid': uid('item:poeused'), 'name': 'LinkLens: PoE power used',
+        'type': 'DEPENDENT', 'key': 'linklens.poe.used', 'delay': '0', 'history': '30d', 'value_type': 'FLOAT',
+        'units': 'W',
+        'description': 'Power that the PoE power sources of the device supply (POWER-ETHERNET-MIB '
+                       'pethMainPseConsumptionPower, all of them). No value on devices without PoE.',
+        'preprocessing': [{'type': 'JSONPATH', 'parameters': ['$.poe_used'], 'error_handler': 'DISCARD_VALUE',
+                           'error_handler_params': ''}, dict(UNCHANGED_1H)],
+        'master_item': {'key': 'linklens.portx'},
+        'tags': [dict(TAG_PM), {'tag': 'linklens', 'value': 'poe'}],
+    },
+    {
+        'uuid': uid('item:poepct'), 'name': 'LinkLens: PoE budget utilization',
+        'type': 'DEPENDENT', 'key': 'linklens.poe.util', 'delay': '0', 'history': '30d', 'value_type': 'FLOAT',
+        'units': '%',
+        'description': 'Share of its rated power (pethMainPsePower) that a PoE power source of the device uses: the '
+                       'highest one (a stack has one per member). Devices refuse power to new ports near 100 %. No '
+                       'value on devices without PoE.',
+        'preprocessing': [{'type': 'JSONPATH', 'parameters': ['$.poe_pct'], 'error_handler': 'DISCARD_VALUE',
+                           'error_handler_params': ''}, dict(UNCHANGED_1H)],
+        'master_item': {'key': 'linklens.portx'},
+        'tags': [dict(TAG_PM), {'tag': 'linklens', 'value': 'poe'}],
+        'triggers': [{
+            'uuid': uid('trg:poebudget'),
+            'expression': '{$LINKLENS.POE.ENABLED}=1 and last(' + T('linklens.poe.util') + ')>{$LINKLENS.POE.WARN}',
+            'recovery_mode': 'RECOVERY_EXPRESSION',
+            'recovery_expression': 'last(' + T('linklens.poe.util') + ')<{$LINKLENS.POE.WARN}-5 or '
+                                   '{$LINKLENS.POE.ENABLED}=0',
+            'name': 'LinkLens: PoE budget above {$LINKLENS.POE.WARN}% ({ITEM.LASTVALUE1})',
+            'priority': 'WARNING', 'manual_close': 'YES',
+            'description': 'A PoE power source of the device uses more than {$LINKLENS.POE.WARN} % of its rated '
+                           'power: a device plugged in next may get no power. Resolves below '
+                           '{$LINKLENS.POE.WARN} % - 5. Disable with {$LINKLENS.POE.ENABLED}=0.',
+            'tags': [{'tag': 'scope', 'value': 'capacity'}],
+        }],
+    },
     walk_item('item:ciscowalk', 'LinkLens: SNMP walk (Cisco VLANs)', 'linklens.cisco.walk', CISCO_OIDS,
               'Master item: CISCO-VTP-MIB / CISCO-VLAN-MEMBERSHIP-MIB (Cisco IOS has no Q-BRIDGE-MIB). Not stored. '
               'Empty on other devices.'),
@@ -486,7 +523,7 @@ items += [
               '(ENTITY-MIB; else the fiber connector in MAU-MIB). Disable the item on devices where the walk of the '
               'entity tables is too heavy.', 'detail', oids=DOM_OIDS),
     walk_item('item:l3walk', 'LinkLens: SNMP walk (routing neighbors)', 'linklens.l3.walk', L3_OIDS,
-              'Master item: OSPF neighbors, BGP peers and the number of routes (OSPF-MIB, BGP4-MIB, IP-FORWARD-MIB). '
+              'Master item: OSPF neighbors and BGP peers (OSPF-MIB, BGP4-MIB). '
               'Not stored.'),
     json_item('item:l3', 'LinkLens: routing neighbors (JSON)', 'linklens.l3', L3_JS,
               'OSPF neighbors and BGP peers with their state. The L3 view of the LinkLens map draws them between the '
@@ -522,7 +559,8 @@ item_prototypes = [
         'uuid': uid('ip:speed'), 'name': 'Port {#IFNAME}: Speed', 'type': 'DEPENDENT',
         'key': 'linklens.if.speed[{#IFINDEX}]', 'delay': '0', 'history': '7d', 'units': 'bps',
         'description': 'ifHighSpeed (Mbps); ifSpeed when the port has no ifHighSpeed (no ifXTable, old '
-                       'devices). Chosen per port by the discovery ({#SPEEDOID}, {#SPEEDMULT}); 0 when missing, and '
+                       'devices), or has 0 there and a speed in ifSpeed. '
+                       'Chosen per port by the discovery ({#SPEEDOID}, {#SPEEDMULT}); 0 when missing, and '
                        'when ifSpeed is at its maximum 4294967295 ("see ifHighSpeed") on a port without ifHighSpeed.',
         'preprocessing': [dict(walkval('{#SPEEDOID}'), error_handler='CUSTOM_VALUE', error_handler_params='0'),
                           {'type': 'IN_RANGE', 'parameters': ['0', '4294967294'], 'error_handler': 'CUSTOM_VALUE',
@@ -584,17 +622,25 @@ item_prototypes.append({
 })
 
 oper = T('linklens.if.oper[{#IFINDEX}]')
+admin_up = 'last(' + T('linklens.if.admin[{#IFINDEX}]') + ')'
 ctrl = '{$LINKLENS.LINKDOWN.ENABLED:"{#IFNAME}"}'
+# ifOperStatus without a link: down(2), notPresent(6: the module or transceiver was taken out), lowerLayerDown(7)
+NO_LINK = '2,6,7'
 trigger_prototypes = [
     {
         'uuid': uid('tp:linkdown'),
-        'expression': (ctrl + '=1 and last(' + oper + ')=2 and last(' + T('linklens.if.admin[{#IFINDEX}]') + ')=1'
-                       ' and (last(' + oper + ',#1)<>last(' + oper + ',#2))'),
+        # a port that had a link (the value before was none of the three) and has none: a change among the three (a
+        # transceiver put into a port without a cable: notPresent -> down) is no new loss of the link
+        'expression': (ctrl + '=1 and in(last(' + oper + '),' + NO_LINK + ')=1 and ' + admin_up + '=1'
+                       ' and in(last(' + oper + ',#2),' + NO_LINK + ')=0'),
         'recovery_mode': 'RECOVERY_EXPRESSION',
-        'recovery_expression': 'last(' + oper + ')<>2 or ' + ctrl + '=0',
+        # also when the port was shut down: its status then stays "down", and the shutdown can reach Zabbix one value
+        # after the status
+        'recovery_expression': 'in(last(' + oper + '),' + NO_LINK + ')=0 or ' + admin_up + '<>1 or ' + ctrl + '=0',
         'name': 'Port {#IFNAME}: Link down',
         'priority': 'AVERAGE', 'manual_close': 'YES',
-        'description': 'Port went down while admin status is up. Disable per port with '
+        'description': 'The port lost its link (down, notPresent or lowerLayerDown) while its admin status is up. '
+                       'Resolved when the link is back or the port is shut down. Disable per port with '
                        '{$LINKLENS.LINKDOWN.ENABLED:"<ifName>"}=0.',
         'tags': [dict(TAG_PM), {'tag': 'linklens', 'value': 'linkdown'}, {'tag': 'ifindex', 'value': '{#IFINDEX}'},
                  {'tag': 'port', 'value': '{#IFNAME}'}],
@@ -624,7 +670,9 @@ trigger_prototypes = [
 ]
 
 graph_prototypes = [{
-    'uuid': uid('gp:traffic'), 'name': 'Port {#IFNAME}: Traffic',
+    # {#IFLABEL}: the name of the port, with its ifIndex when several ports have the name (Zabbix takes one graph of a
+    # name per host, and would make none for the second such port)
+    'uuid': uid('gp:traffic'), 'name': 'Port {#IFLABEL}: Traffic',
     'graph_items': [
         {'color': '1A7C11', 'item': {'host': TPL, 'key': 'linklens.if.in.bps[{#IFINDEX}]'}},
         {'sortorder': '1', 'color': '2774A4', 'item': {'host': TPL, 'key': 'linklens.if.out.bps[{#IFINDEX}]'}},
@@ -634,15 +682,22 @@ graph_prototypes = [{
 discovery = [{
     'uuid': uid('lld:ports'), 'name': 'LinkLens: physical port discovery', 'type': 'DEPENDENT',
     'key': 'linklens.port.discovery', 'delay': '0', 'lifetime': '7d',
-    'description': 'Ports from linklens.ports filtered by {$LINKLENS.IFTYPE.MATCHES} / {$LINKLENS.IFNAME.*}.',
+    'description': 'Ports of the port table (linklens.ports.live) filtered by {$LINKLENS.IFTYPE.MATCHES} / '
+                   '{$LINKLENS.IFNAME.*}. Runs when the rows change (a port added, renamed or of another speed), '
+                   'else once an hour.',
     'filter': {'conditions': [{'macro': '{#SHOW}', 'value': '^1$', 'formulaid': 'A'}]},
     'item_prototypes': item_prototypes,
     'trigger_prototypes': trigger_prototypes,
     'graph_prototypes': graph_prototypes,
-    'master_item': {'key': 'linklens.ports'},
+    # The table of every poll, not linklens.ports: that item passes the table on only when it changes, and would keep
+    # the rows of a new rule script from this rule for up to an hour after a template update. A discovery that ran
+    # with the rows of the former script and the prototypes of the new template (an LLD macro they do not have yet)
+    # is put right at the next poll.
+    'master_item': {'key': 'linklens.ports.live'},
     'lld_macro_paths': [
         {'lld_macro': '{#IFINDEX}', 'path': '$.ifindex'},
         {'lld_macro': '{#IFNAME}', 'path': '$.name'},
+        {'lld_macro': '{#IFLABEL}', 'path': '$.label'},
         {'lld_macro': '{#IFDESCR}', 'path': '$.descr'},
         {'lld_macro': '{#IFALIAS}', 'path': '$.alias'},
         {'lld_macro': '{#IFTYPE}', 'path': '$.type'},
@@ -653,8 +708,8 @@ discovery = [{
         {'lld_macro': '{#SPEEDMULT}', 'path': '$.speed_mult'},
         {'lld_macro': '{#MAXBPS}', 'path': '$.max_bps'},
     ],
-    # rows with the OIDs of the per-port items (see the script); the rule runs again only when they change (a port
-    # added, renamed or of another speed), not on every link up / down of linklens.ports, as the other rules
+    # rows with the OIDs of the per-port items (see the script); the script runs on every poll, the discovery only
+    # when the rows change (a port added, renamed or of another speed) or once an hour, not on every link up / down
     'preprocessing': [{'type': 'JAVASCRIPT', 'parameters': [Lit(DISCOVERY_JS)]}, dict(UNCHANGED_1H)],
 }, {
     'uuid': uid('lld:parts'), 'name': 'LinkLens: port table parts', 'type': 'DEPENDENT',
@@ -675,27 +730,6 @@ discovery = [{
                           {'type': 'DISCARD_UNCHANGED_HEARTBEAT', 'parameters': ['1h']}],
         'master_item': {'key': 'linklens.ports.live'},
         'tags': [dict(TAG_PM), {'tag': 'linklens', 'value': 'ports'}],
-    }],
-}, {
-    'uuid': uid('lld:routes'), 'name': 'LinkLens: routing table', 'type': 'DEPENDENT',
-    'key': 'linklens.routes.discovery', 'delay': '0', 'lifetime': '1d',
-    'description': 'The routing table item of a router / L3 switch, when the device has at most '
-                   '{$LINKLENS.ROUTE.MAX} routes (a full BGP table is not walked).',
-    'master_item': {'key': 'linklens.l3.walk'},
-    'lld_macro_paths': [{'lld_macro': '{#RT}', 'path': "$['{#RT}']"},
-                        {'lld_macro': '{#RTIF}', 'path': "$['{#RTIF}']"},
-                        {'lld_macro': '{#RTTYPE}', 'path': "$['{#RTTYPE}']"},
-                        {'lld_macro': '{#RTPROTO}', 'path': "$['{#RTPROTO}']"}],
-    'preprocessing': [{'type': 'JAVASCRIPT', 'parameters': [Lit(ROUTES_DISCOVERY_JS)]}, dict(UNCHANGED_1H)],
-    'item_prototypes': [{
-        'uuid': uid('ip:routes'), 'name': 'LinkLens: routing table, {#RT} (JSON)', 'type': 'SNMP_AGENT',
-        'snmp_oid': 'walk[{#RTIF},{#RTTYPE},{#RTPROTO},' + SYSUPTIME + ']',
-        'key': 'linklens.routes[{#RT}]', 'delay': DETAIL, 'history': '{$LINKLENS.MAC.HISTORY}',
-        'value_type': 'TEXT', 'trends': '0',
-        'description': 'IPv4 routes by next hop (IP-FORWARD-MIB ipCidrRouteTable or inetCidrRouteTable). LinkLens '
-                       'follows them for the path between two addresses.',
-        'preprocessing': [{'type': 'JAVASCRIPT', 'parameters': [Lit(ROUTES_JS)]}, dict(UNCHANGED_1H)],
-        'tags': [dict(TAG_PM), {'tag': 'linklens', 'value': 'l3'}],
     }],
 }, {
     'uuid': uid('lld:ciscofdb'), 'name': 'LinkLens: Cisco MAC address table (per VLAN)', 'type': 'DEPENDENT',
@@ -732,11 +766,15 @@ macros = [
     ('{$LINKLENS.HISTORY}', '90d', 'History of port/neighbor JSON (wiring change log).'),
     ('{$LINKLENS.IFTYPE.MATCHES}', '^(6|62|69|117)$', 'ifType regex of physical ports. No backslashes.'),
     ('{$LINKLENS.IFNAME.MATCHES}', '.*', 'ifName regex to include. No backslashes or quotes.'),
+    # When this value changes, add the value it had to FORMER_DEFAULTS of install.sh: an installation that still has a
+    # former default then gets the new one at the update, and one with a value of its own keeps it.
     ('{$LINKLENS.IFNAME.NOT_MATCHES}',
-     '^(Vl|Vlan|vlan|VLAN|Lo|lo|Null|Nu|Po[0-9]|Port-channel|Port-Channel|port-channel|Tunnel|Tu|StackPort|StackSub'
-     '|CPU|Bluetooth|bridge|Bridge|BRIDGE|cmif[0-9]|enif[0-9]|swif[0-9])',
-     'ifName regex to exclude (Po[0-9]: port channels such as Po1, not ports named "Port 1" (Buffalo); cmif / enif / '
-     'swif: internal interfaces of ZyXEL ZyNOS; BRIDGE: bridge interfaces of Yamaha RTX). No backslashes or quotes.'),
+     '^(Vl[0-9]|Vlan|vlan|VLAN|Lo[0-9]|Loop|lo[0-9]|lo$|loop|Null|Nu[0-9]|Po[0-9]|Port-channel|Port-Channel'
+     '|port-channel|Tunnel|Tu[0-9]|StackPort|StackSub|CPU|Bluetooth|bridge|Bridge|BRIDGE|cmif[0-9]|enif[0-9]'
+     '|swif[0-9])',
+     'ifName regex to exclude (Vl / Lo / lo / Nu / Tu / Po with a number: Vl10, Lo0, Nu0, Tu1, Po1, not ports named '
+     '"Lobby-AP" or "Port 1"; cmif / enif / swif: internal interfaces of ZyXEL ZyNOS; BRIDGE: bridge interfaces of '
+     'Yamaha RTX). No backslashes or quotes.'),
     (LLDPV2_MACRO, LLDPV2_OID,
      'LLDP-V2-MIB subtree walked by linklens.walk (lldpV2RemoteSystemsData). 1.3.6.1.2.1.1.5 (sysName, walked '
      'anyway): no LLDP-V2-MIB, for a host where its walk is slow.'),
@@ -749,24 +787,24 @@ macros = [
     ('{$LINKLENS.MAC.INTERVAL}', '10m',
      'MAC address table / ARP table / IP address walk interval (devices without LLDP and the L3 view on the map).'),
     ('{$LINKLENS.MAC.HISTORY}', '7d',
-     'History of the MAC address table / ARP table / IP address / port detail / routing JSON.'),
+     'History of the MAC address table / ARP table / IP address / port detail / routing neighbor JSON.'),
     ('{$LINKLENS.DETAIL.INTERVAL}', '10m',
-     'Walk interval of the port details (link aggregation, duplex, spanning tree, PoE), optical levels, Cisco VLANs, '
-     'routing neighbors and routing table.'),
+     'Walk interval of the port details (link aggregation, duplex, spanning tree, PoE, MTU), optical levels, Cisco '
+     'VLANs and routing neighbors.'),
     (SNMP_TIMEOUT, '15s',
      'Timeout of the SNMP walks of LinkLens (1s-600s): the time for the whole walk of an item, not for each request. '
      'Raise it on a host whose walks fail with "only partial data received ... timed out" (slow devices, many ports).'),
     ('{$LINKLENS.HALFDUPLEX.ENABLED}', '1', 'Half duplex trigger.'),
-    ('{$LINKLENS.ROUTE.MAX}', '2000',
-     'Routing table: read when the device has at most this many routes (0: never). Keeps a full BGP table from '
-     'being walked.'),
+    ('{$LINKLENS.POE.ENABLED}', '1', 'PoE budget trigger.'),
+    ('{$LINKLENS.POE.WARN}', '90', 'PoE budget trigger: utilization of a power source above this (%).'),
     ('{$LINKLENS.CISCO.FDB}', '0',
      'Cisco IOS / IOS XE: 1 = read the MAC address table per VLAN with the external check linklens_ciscofdb.sh '
      '(install it in ExternalScripts first).'),
     ('{$LINKLENS.CISCO.FDB.OPTIONS}', '',
      'Cisco MAC address table: Net-SNMP options instead of SNMPv2c with {$SNMP_COMMUNITY}, e.g. '
-     '"-v3 -l authPriv -u user -a SHA -A pass -x AES -X pass" (no spaces inside a value); "port=1161" for another '
-     'port.'),
+     '"-v3 -l authPriv -u user -a SHA -A pass -x AES -X pass" (no spaces inside a value), or "profile=<name>": '
+     'SNMPv3 with the settings in /etc/zabbix/linklens/snmp/<name>/snmp.conf on the Zabbix server or proxy (the pass '
+     'phrases are then in no macro and on no command line); "port=1161" for another port.'),
     ('{$LINKLENS.CISCO.FDB.TIMEOUT}', '60s', 'Cisco MAC address table: timeout of the external check.'),
 ]
 
@@ -789,10 +827,11 @@ export = {'zabbix_export': {
                        '(SNMPv2c/v3) and builds the port management table / front-panel map / topology. '
                        'MAC address table and ARP table: devices without LLDP / CDP on the map. '
                        'IP addresses of the interfaces: L3 view (subnets and routers) of the map. '
-                       'Port details (link aggregation, duplex, spanning tree, PoE, optical levels), Cisco VLANs, '
-                       'OSPF / BGP neighbors and the routing table with walks of their own. '
+                       'Port details (link aggregation, duplex, spanning tree, PoE, MTU, optical levels), the PoE '
+                       'budget, Cisco VLANs, '
+                       'OSPF / BGP neighbors with walks of their own. '
                        'Requires Zabbix 7.0+ (walk[] item).',
-        'vendor': {'name': 'Kionas Inc.', 'version': '7.0-17'},
+        'vendor': {'name': 'Kionas Inc.', 'version': '7.0-20'},
         'groups': [{'name': 'Templates/LinkLens'}],
         'items': items,
         'discovery_rules': discovery,
@@ -808,19 +847,11 @@ with open(out, 'w', encoding='utf-8') as f:
 print('written', out)
 
 
-# Subtrees the dump walks besides those of the template: tables the template does not read (yet), to see whether a
-# device has them. The routing table of RFC 1213 (ipRouteTable: destination, ifIndex, next hop, type, protocol, mask)
-# of devices without IP-FORWARD-MIB (Yamaha RTX).
-DUMP_EXTRA_OIDS = ['1.3.6.1.2.1.4.21.1.1', '1.3.6.1.2.1.4.21.1.2', '1.3.6.1.2.1.4.21.1.7', '1.3.6.1.2.1.4.21.1.8',
-                   '1.3.6.1.2.1.4.21.1.9', '1.3.6.1.2.1.4.21.1.11']
-
-
 def dump_oids():
-    """The subtrees cli/linklens_snmpdump.sh walks for a report: every OID of the SNMP items of the template (the
-    routing tables as their discovery fills the item prototype in) and DUMP_EXTRA_OIDS, whole entries where the
-    template reads some of their columns (system, ifEntry, ifXEntry, entPhysicalEntry, LLDP-V2-MIB), none inside
-    another."""
-    oids = set(DUMP_EXTRA_OIDS)
+    """The subtrees cli/linklens_snmpdump.sh walks for a report: every OID of the SNMP items of the template, whole
+    entries where the template reads some of their columns (system, ifEntry, ifXEntry, entPhysicalEntry,
+    LLDP-V2-MIB), none inside another."""
+    oids = set()
 
     def collect(node):
         if isinstance(node, dict):
@@ -835,8 +866,6 @@ def dump_oids():
     collect(export)
     oids.discard(LLDPV2_MACRO)
     oids.add(LLDPV2_OID)  # (the default of the macro; walked whole below)
-    for prefix, cols in re.findall(r"row\('\w+', '([\d.]+)', \[([\d, ]+)\]\)", ROUTES_DISCOVERY_JS):
-        oids.update(prefix + c.strip() for c in cols.split(','))
     whole = ['1.3.6.1.2.1.1', '1.3.6.1.2.1.2.2.1', '1.3.6.1.2.1.31.1.1.1', '1.3.6.1.2.1.47.1.1.1.1',
              '1.3.111.2.802.1.1.13.1']
     oids = {next((w for w in whole if o == w or o.startswith(w + '.')), o) for o in oids}
@@ -847,7 +876,7 @@ def dump_oids():
 dump = os.path.join(ROOT, 'cli/linklens_snmpdump.sh')
 with open(dump, encoding='utf-8') as f:
     text = f.read()
-begin, end = '# BEGIN OIDS (the OIDs the template reads, and DUMP_EXTRA_OIDS)\nOIDS="\n', '"\n# END OIDS'
+begin, end = '# BEGIN OIDS (the OIDs the template reads)\nOIDS="\n', '"\n# END OIDS'
 assert text.count(begin) == 1 and text.count(end) == 1, 'markers of the OID list in ' + dump
 text = text[:text.index(begin) + len(begin)] + ''.join(o + '\n' for o in dump_oids()) + text[text.index(end):]
 with open(dump, 'w', encoding='utf-8') as f:

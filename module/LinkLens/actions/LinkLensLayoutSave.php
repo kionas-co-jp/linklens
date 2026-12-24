@@ -4,47 +4,42 @@
 
 namespace Modules\LinkLens\Actions;
 
-use CRoleHelper;
-use Modules\LinkLens\Lib\{Access, LayoutStore, UserError};
+use Modules\LinkLens\Lib\{Access, LayoutAccess, LayoutStore, UserError};
 
 /**
  * POST (CSRF protected): save a shared layout. Requires "Create and edit maps";
  * an existing layout can only be overwritten by its owner or a Super admin.
+ * "base_updated": the version the browser loaded, "seen": the ids of the entries it was sent of that version (the
+ * layout it saves is the one it loaded). The entries of the stored version it was not sent stay as they are, and
+ * "skipped" in the answer names the entries sent that were not saved (LayoutStore::save()).
  */
-class LinkLensLayoutSave extends JsonAction {
+class LinkLensLayoutSave extends LayoutChangeAction {
 
 	protected function checkInput(): bool {
 		return $this->validateJsonInput([
 			'name' =>			'required|string|not_empty',
 			'layout' =>			'required|string|not_empty',
 			'base_updated' =>	'int32',
-			'force' =>			'in 0,1'
+			'force' =>			'in 0,1',
+			'seen' =>			'string'
 		]);
-	}
-
-	protected function checkPermissions(): bool {
-		return parent::checkPermissions()
-			&& $this->checkAccess(CRoleHelper::ACTIONS_EDIT_MAPS);
 	}
 
 	protected function doAction(): void {
 		try {
-			$output = (new LayoutStore())->save(
-				trim($this->getInput('name')),
-				$this->getInput('layout'),
-				Access::user(),
-				(int) $this->getInput('base_updated', 0),
-				$this->getInput('force', 0) == 1,
-				[Access::class, 'readableHosts'],
-				static fn(array $scope, bool $mac): array =>
-					Access::visibleNeighbors($scope['groupids'], $scope['hostids'], $mac),
-				static fn(array $scope): array => Access::visibleSubnets($scope['groupids'], $scope['hostids'])
-			);
+			$output = (new LayoutStore())->save([
+				'name' => trim($this->getInput('name')),
+				'layout' => $this->getInput('layout'),
+				'base_updated' => (int) $this->getInput('base_updated', 0),
+				'force' => $this->getInput('force', 0) == 1,
+				'seen' => $this->hasInput('seen') ? $this->getInput('seen') : null
+			], Access::user(), LayoutAccess::viewer());
+			$output['skipped'] = (object) $output['skipped'];
 		}
 		catch (UserError $e) {
-			$output = $e->getCode() == 409
+			$output = $e->getCode() === UserError::CONFLICT
 				? ['error' => ['code' => 'conflict', 'updated_by' => $e->getMessage(), 'messages' => ['conflict']]]
-				: ['error' => ['code' => $e->getCode() == 403 ? 'forbidden' : 'error', 'messages' => [$e->getMessage()]]];
+				: ['error' => ['code' => self::errorCode($e), 'messages' => [$e->getMessage()]]];
 		}
 		catch (\Throwable $e) {
 			$output = self::errorOutput($e);

@@ -8,6 +8,7 @@
 		"wrote {n} rows to {file}": "wrote {n} row to {file}",
 		"{n} LLDP connections": "{n} LLDP connection",
 		"{n} devices": "{n} device",
+		"{n} mismatched links": "{n} mismatched link",
 		"{n} neighbors not in Zabbix": "{n} neighbor not in Zabbix",
 		"{n} ports": "{n} port",
 		"{n} problems": "{n} problem",

@@ -7,7 +7,8 @@
 // (linklens.arp[0..PARTS-1], __PART__ is replaced by the part number), each at most SIZE_MAX bytes:
 //   {"v": 1, "part": k, "parts": PARTS, "m": {"001122334455": "10.0.0.1", ...}, "trunc": <left out for the size>}
 // ipNetToPhysicalTable (RFC 4293; index ifIndex.type.length.address, IPv4 only) and the older ipNetToMediaTable
-// (index ifIndex.a.b.c.d), entries of type invalid left out; multicast / broadcast / empty MAC addresses left out.
+// (index ifIndex.a.b.c.d; its entries of type invalid left out: the type of the newer table is not in the walk);
+// multicast / broadcast / empty MAC addresses left out.
 var PART = parseInt(__PART__, 10);
 var PARTS = 4;
 var SIZE_MAX = 60000;
@@ -19,7 +20,7 @@ var OID = {
 var vals = {}, types = {};
 var lines = String(value).split(/\r?\n/);
 for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?(.*)$/);
+    var m = lines[i].match(/^\s*\.?((?:\d+\.)+\d+)\s*=\s*(?:([A-Za-z0-9\-]+):\s?)?([^\n]*)$/);
     if (m) { vals[m[1]] = m[3]; types[m[1]] = m[2] || 'STRING'; }
 }
 

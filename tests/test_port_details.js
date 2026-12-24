@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Kionas Inc.
 // Runs the preprocessing scripts of the port details (link aggregation, duplex, spanning tree, PoE, optical levels),
-// the Cisco VLAN MIBs, the routing neighbors, the routing table and the device (model) under Node, with ES5 syntax
+// the Cisco VLAN MIBs, the routing neighbors and the device (model) under Node, with ES5 syntax
 // check (Duktape compatibility). Every script of template/src is checked for ES5.
 const fs = require('fs');
 const path = require('path');
@@ -54,6 +54,32 @@ assert.deepStrictEqual(r.ports['6'], {poe: [4, null, null]}, 'duplex unknown and
 assert.strictEqual(r.ports['100'], undefined, 'the aggregation itself has no fields of its own');
 assert.strictEqual(r.half, 1);
 assert.strictEqual(r.trunc, 0);
+
+// ---- MTU (template 7.0-19): the one of most Ethernet ports / link aggregations for the device, the others per port;
+// other interfaces left out, junk values 0 (not known). PoE power sources: the rated power and the power used per source, the
+// sum and the highest share
+const mtu = (i, v) => `.1.3.6.1.2.1.2.2.1.4.${i} = INTEGER: ${v}`;
+const pse = (g, watts, status, used) => [`.1.3.6.1.2.1.105.1.3.1.1.2.${g} = Gauge32: ${watts}`,
+    `.1.3.6.1.2.1.105.1.3.1.1.3.${g} = INTEGER: ${status}`, `.1.3.6.1.2.1.105.1.3.1.1.4.${g} = Gauge32: ${used}`];
+r = run('portx.js', [].concat(
+    eth(1, 'Gi1/0/1', 1, 3), eth(2, 'Gi1/0/2', 1, 3), eth(3, 'Gi1/0/3', 1, 3), eth(4, 'Te1/1/1', 1, 3), lagIf(100, 'Po1'),
+    ['.1.3.6.1.2.1.2.2.1.3.900 = INTEGER: 53', '.1.3.6.1.2.1.2.2.1.3.5 = INTEGER: 6'],
+    mtu(1, 1500), mtu(2, 1500), mtu(3, 1500), mtu(4, 9216), mtu(100, 9216), mtu(900, 1400), mtu(5, 0),
+    pse(1, 370, 1, 52), pse(2, 740, 1, 703), pse(3, 0, 2, 0), [UPTIME]).join('\n'));
+assert.strictEqual(r.mtu, 1500, 'the MTU of most ports');
+assert.deepStrictEqual(r.ports['4'], {dx: 3, mtu: 9216}, 'another MTU: on the port');
+assert.deepStrictEqual(r.ports['100'], {mtu: 9216}, 'link aggregation');
+assert.strictEqual(r.ports['900'], undefined, 'not an Ethernet port or link aggregation');
+assert.deepStrictEqual(r.ports['5'], {mtu: 0}, 'ifMtu 0: not known (not the MTU of the device)');
+assert.deepStrictEqual(r.pse, [[1, 370, 52, 1], [2, 740, 703, 1]], 'a source without rated power left out');
+assert.strictEqual(r.poe_used, 755);
+assert.strictEqual(r.poe_pct, 95, 'the highest share: 703 of 740 W');
+// a tie: the smaller MTU; no ifMtu and no power source: the fields are left out
+r = run('portx.js', [].concat(eth(1, 'ge-0/0/0', 1, 3), eth(2, 'ge-0/0/1', 1, 3), mtu(1, 1514), mtu(2, 9192), [UPTIME]).join('\n'));
+assert.strictEqual(r.mtu, 1514);
+assert.deepStrictEqual(r.ports['2'], {dx: 3, mtu: 9192});
+r = run('portx.js', [].concat(eth(1, 'Gi0/1', 1, 3), [UPTIME]).join('\n'));
+assert.deepStrictEqual([r.mtu, r.pse, r.poe_used, r.poe_pct], [undefined, undefined, undefined, undefined]);
 
 // ---- no LAG MIB: the ports below an interface of type ieee8023adLag (ifStackStatus); Cisco PoE: the port by
 // cpeExtPsePortEntPhyIndex -> entAliasMappingIdentifier, the power in milliwatts
@@ -291,6 +317,16 @@ assert.strictEqual(r.n, 7);
 r = run('cisco_vlan.js', UPTIME);
 assert.deepStrictEqual(r.ports, {});
 assert.strictEqual(r.n, 0);
+// octets that are valid UTF-8 come as text from Zabbix 7.0: the allowed VLANs C2 80 (VLANs 0, 1, 6 and 8) as the one
+// character U+0080, a VLAN name with other letters than ASCII as those letters (left out, as from a Hex-STRING)
+const utf8Trunk = (enabled, name) => run('cisco_vlan.js', [].concat(vlan(1, 'default'), vlan(6, name), vlan(8, 'LAB'),
+    ['.1.3.6.1.4.1.9.9.46.1.6.1.1.14.1 = INTEGER: 1', '.1.3.6.1.4.1.9.9.46.1.6.1.1.5.1 = INTEGER: 1',
+        '.1.3.6.1.4.1.9.9.46.1.6.1.1.4.1 = ' + enabled, UPTIME]).join('\n'));
+assert.deepStrictEqual(utf8Trunk('Hex-STRING: C2 80 ', 'DATA').ports['1'], {pvid: 1, tag: '6,8'});
+assert.deepStrictEqual(utf8Trunk('STRING: "\u0080"', 'DATA').ports['1'], {pvid: 1, tag: '6,8'});
+assert.strictEqual(utf8Trunk('STRING: "\u0080"', '\u55b6\u696d-LAN').vlans['6'], '-LAN');
+r = run('cisco_vlan.js', [].concat(vlan(6, 'x'), ['.1.3.6.1.4.1.9.9.46.1.3.1.1.4.1.6 = Hex-STRING: E5 96 B6 E6 A5 AD 2D 4C 41 4E ', UPTIME]).join('\n'));
+assert.strictEqual(r.vlans['6'], '-LAN');
 
 // the MAC address table per VLAN (external check): only with the VLANs of CISCO-VTP-MIB and the macro set to 1
 const vtp = vlan(1, 'default').concat([UPTIME]).join('\n');
@@ -313,47 +349,10 @@ assert.deepStrictEqual(r.ospf.slice().sort(), [['10.0.0.254', '10.255.0.9', 3], 
 assert.deepStrictEqual(r.bgp.slice().sort(), [['203.0.113.2', 64500, 6, '198.51.100.1'], ['203.0.113.6', 4200000001, 3, '0.0.0.0']]);
 r = run('l3.js', UPTIME);
 assert.deepStrictEqual([r.rid, r.as, r.ospf, r.bgp, r.trunc], [null, null, [], [], 0]);
-
-// ------------------------------------------------------------------ routing table
-// ipCidrRouteTable: ifIndex, type, protocol by destination.mask.TOS.next hop
-const ipRoute = (dest, mask, hop, ifIndex, type, proto) => [5, 6, 7].map((c, k) =>
-    `.1.3.6.1.2.1.4.24.4.1.${c}.${dest}.${mask}.0.${hop} = INTEGER: ${[ifIndex, type, proto][k]}`);
-const groups = (res) => res.r.map((g) => [g[0], g[1], g[2], g[3], g[4].slice().sort()])
-    .sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
-r = run('routes.js', [].concat(
-    ipRoute('0.0.0.0', '0.0.0.0', '203.0.113.2', 21, 4, 14), ipRoute('192.168.60.0', '255.255.255.0', '10.0.255.2', 1900, 4, 13),
-    ipRoute('192.168.61.0', '255.255.255.128', '10.0.255.2', 1900, 4, 13), ipRoute('10.0.10.0', '255.255.255.0', '0.0.0.0', 910, 3, 2),
-    ipRoute('10.0.10.1', '255.255.255.255', '0.0.0.0', 910, 3, 2), ipRoute('10.66.0.0', '255.255.0.0', '0.0.0.0', 0, 2, 3),
-    ipRoute('127.0.0.0', '255.0.0.0', '0.0.0.0', 1, 3, 2), ipRoute('224.0.0.0', '240.0.0.0', '0.0.0.0', 0, 3, 2),
-    ipRoute('10.9.0.0', '255.0.255.0', '10.0.255.2', 1900, 4, 3), [UPTIME]).join('\n'));
-assert.deepStrictEqual(groups(r), [
-    ['', 0, 3, 2, ['10.66.0.0/16']], ['', 910, 2, 3, ['10.0.10.0/24']],
-    ['10.0.255.2', 1900, 13, 4, ['192.168.60.0/24', '192.168.61.0/25']], ['203.0.113.2', 21, 14, 4, ['0.0.0.0/0']]],
-'loopback, multicast, the own address and a mask with a gap are left out');
-assert.strictEqual(r.n, 4 + 1);
-assert.strictEqual(r.trunc, 0);
-
-// inetCidrRouteTable: destination type, length, destination, prefix length, policy (an OID), next hop type, length,
-// next hop; IPv6 rows are left out
-const inetRoute = (dest, len, hop, ifIndex, type, proto) => [7, 8, 9].map((c, k) =>
-    `.1.3.6.1.2.1.4.24.7.1.${c}.1.4.${dest}.${len}.2.0.0.1.4.${hop} = INTEGER: ${[ifIndex, type, proto][k]}`);
-r = run('routes.js', [].concat(
-    inetRoute('0.0.0.0', 0, '10.0.255.1', 1900, 4, 3), inetRoute('192.168.50.0', 24, '10.0.255.1', 1900, 4, 13),
-    inetRoute('192.168.60.0', 24, '0.0.0.0', 22, 3, 2), inetRoute('192.168.60.1', 32, '0.0.0.0', 22, 3, 2),
-    ['.1.3.6.1.2.1.4.24.7.1.7.2.16.32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.0.32.2.0.0.2.16.254.128.0.0.0.0.0.0.0.0.0.0.0.0.0.1 = INTEGER: 5',
-        UPTIME]).join('\n'));
-assert.deepStrictEqual(groups(r), [
-    ['', 22, 2, 3, ['192.168.60.0/24']], ['10.0.255.1', 1900, 13, 4, ['192.168.50.0/24']], ['10.0.255.1', 1900, 3, 4, ['0.0.0.0/0']]]);
-
-// the routing table item: the table the device fills, only up to {$LINKLENS.ROUTE.MAX} routes
-const disc = (text, max) => run('routes_discovery.js', text + '\n' + UPTIME, {'{$LINKLENS.ROUTE.MAX}': String(max)});
-assert.deepStrictEqual(disc('.1.3.6.1.2.1.4.24.3.0 = Gauge32: 120', 5000), [{'{#RT}': 'ip', '{#RTIF}': '1.3.6.1.2.1.4.24.4.1.5',
-    '{#RTTYPE}': '1.3.6.1.2.1.4.24.4.1.6', '{#RTPROTO}': '1.3.6.1.2.1.4.24.4.1.7'}]);
-assert.deepStrictEqual(disc('.1.3.6.1.2.1.4.24.3.0 = Gauge32: 0\n.1.3.6.1.2.1.4.24.6.0 = Gauge32: 40', 5000).map((x) => x['{#RT}']), ['inet']);
-assert.deepStrictEqual(disc('.1.3.6.1.2.1.4.24.3.0 = Gauge32: 900000\n.1.3.6.1.2.1.4.24.6.0 = Gauge32: 40', 5000), [], 'a full table is not walked');
-assert.deepStrictEqual(disc('.1.3.6.1.2.1.4.24.6.0 = Gauge32: 5001', 5000), []);
-assert.deepStrictEqual(disc('.1.3.6.1.2.1.4.24.3.0 = Gauge32: 120', 0), [], 'macro 0: off');
-assert.deepStrictEqual(disc('', 5000), []);
+// a 4-byte AS number given as a signed INTEGER
+r = run('l3.js', ['.1.3.6.1.2.1.15.2.0 = INTEGER: -94967295', '.1.3.6.1.2.1.15.3.1.2.203.0.113.6 = INTEGER: 6',
+    '.1.3.6.1.2.1.15.3.1.9.203.0.113.6 = INTEGER: -94967294', UPTIME].join('\n'));
+assert.deepStrictEqual([r.as, r.bgp], [4200000001, [['203.0.113.6', 4200000002, 6, '']]]);
 
 // ------------------------------------------------------------------ the device: model, serial number, software version
 const sys = (descr, name) => [`.1.3.6.1.2.1.1.1.0 = STRING: "${descr}"`, `.1.3.6.1.2.1.1.5.0 = STRING: "${name || 'sw1'}"`];
@@ -503,7 +502,7 @@ assert.strictEqual(device([sys('Hitachi Cable Ethernet Switch Apresia3424GT-SS V
 r = device([['.1.3.6.1.2.1.1.1.0 = STRING: "S5720-28X-LI-AC', 'Huawei Versatile Routing Platform Software"']]);
 assert.deepStrictEqual([r.model, r.descr], ['S5720-28X-LI-AC', 'S5720-28X-LI-AC']);
 // the model on a later line of sysDescr (Comware): the first line stays the description
-const lines = (...l) => device([[`.1.3.6.1.2.1.1.1.0 = STRING: "${l.join('\n')}"`, '.1.3.6.1.2.1.1.5.0 = STRING: "Core-L3SW"']]);
+const lines = (...l) => device([[`.1.3.6.1.2.1.1.1.0 = STRING: "${l.join('\n')}"`, '.1.3.6.1.2.1.1.5.0 = STRING: "sw-core01"']]);
 r = lines('Comware Platform Software, Software Version 7.3.24', ', NEC QX-S5628GT-4X2Q', '');
 assert.deepStrictEqual([r.model, r.descr], ['QX-S5628GT-4X2Q', 'Comware Platform Software, Software Version 7.3.24']);
 assert.strictEqual(lines('H3C Comware Platform Software, Software Version 7.1.070, Release 6616', 'H3C S5130-28S-HI',
@@ -623,5 +622,35 @@ assert.deepStrictEqual([r.model, r.version], ['ECS4100-28T', '1.2.40.200']);
 // a version is no model (Cumulus); the chassis' model over the series in sysDescr (Alcatel-Lucent OmniStack)
 assert.strictEqual(device([sys('Cumulus Linux 5.9.1 (Linux Kernel 6.1.94)'), ent(1, 3, 0, 'Cumulus Networks  VX Chassis', '5.9.1')]).model, '');
 assert.strictEqual(device([sys('OmniStack LS 6200'), ent(1, 3, 0, 'OmniStack LS 6224P')]).model, 'OmniStack LS 6224P');
+
+// ------------------------------------------------------------------ texts as Zabbix gives them
+// walk[] escapes " and \ in a text
+r = device([sys('ACME \\"FastSwitch\\" FS-2400 C:\\\\fw v1.2.3')]);
+assert.strictEqual(r.descr, 'ACME "FastSwitch" FS-2400 C:\\fw v1.2.3');
+r = run('portx.js', [].concat(eth(1, 'Gi0/1', 1, 3), lagIf(100, 'LAG \\"core\\" a\\\\b'),
+    ['.1.2.840.10006.300.43.1.2.1.1.13.1 = INTEGER: 100']).join('\n'));
+assert.strictEqual(r.ports['1'].lag, 'LAG "core" a\\b');
+const xcvrOf = (descr) => run('dom.js', [`.1.3.6.1.2.1.47.1.1.1.1.2.5 = STRING: "${descr}"`,
+    '.1.3.6.1.2.1.47.1.1.1.1.4.5 = INTEGER: 0', '.1.3.6.1.2.1.47.1.3.2.1.2.5.0 = OID: .1.3.6.1.2.1.2.2.1.1.7'].join('\n')).ports['7'].x;
+assert.strictEqual(xcvrOf('1000BaseLX \\"SFP\\"'), '1000BaseLX "SFP"');
+// a CR alone in a text is no line end: the row is read (the control character left out), the rows after it too
+r = device([sys('RTX3510 Rev.23.01.03\rbuild 7', 'rt1')]);
+assert.deepStrictEqual([r.model, r.descr], ['RTX3510', 'RTX3510 Rev.23.01.03build 7']);
+// a text cut where a character above U+FFFF (a surrogate pair) is: without that character, not with half of it
+const cutHex = Array(199).fill('41').concat(['F0', '9F', '98', '80', '61', '00']).join(' ');   // 199 x "A", U+1F600, "a"
+r = device([['.1.3.6.1.2.1.1.1.0 = Hex-STRING: ' + cutHex]]);
+assert.strictEqual(r.descr, 'A'.repeat(199));
+assert.strictEqual(xcvrOf('1000BaseLX-SFP-' + 'x'.repeat(24) + '\u{1F600}yyyy'), '1000BaseLX-SFP-' + 'x'.repeat(24));
+// the size of the value in bytes: names that are not ASCII (3 bytes a character) take the place of more ports
+const manyLag = [];
+for (let i = 1; i <= 3000; i++) {
+    manyLag.push(`.1.3.6.1.2.1.2.2.1.3.${i} = INTEGER: 6`,
+        `.1.2.840.10006.300.43.1.2.1.1.13.${i} = INTEGER: ${5000 + i % 50}`);
+}
+for (let a = 0; a < 50; a++) manyLag.push(...lagIf(5000 + a, '集約リンク'.repeat(4) + a));
+const lagText = new Function('value', read('portx.js'))(manyLag.join('\n'));
+r = JSON.parse(lagText);
+assert.ok(Buffer.byteLength(lagText, 'utf8') <= 60000 && r.trunc > 0 && r.trunc + Object.keys(r.ports).length === 3000,
+    Buffer.byteLength(lagText, 'utf8') + ' bytes');
 
 console.log('PORT DETAIL / CISCO VLAN / ROUTING / DEVICE TESTS PASSED');

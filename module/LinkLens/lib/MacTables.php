@@ -4,7 +4,8 @@
 /*
  * LinkLens for Zabbix - the MAC address tables (template 7.0-9, linklens.fdb; Cisco IOS per VLAN by the external
  * check linklens_ciscofdb.sh) and the ARP tables (linklens.arp[N]): the devices without LLDP on the ports, and the
- * nodes and links of the map for them. Logic mirrors cli/linklens_cli.py (fdb_tables(), arp_table(), mac_devices()).
+ * nodes and links of the map for them. Logic mirrors cli/linklens_cli.py (fdb_tables(),
+ * LinkLensRepository._arp_table(), mac_candidates(), add_mac_devices()).
  */
 
 namespace Modules\LinkLens\Lib;
@@ -143,7 +144,8 @@ class MacTables {
 			}
 			$json = json_decode((string) $item['lastvalue'], true);
 			foreach (is_array($json) && is_array($json['m'] ?? null) ? $json['m'] : [] as $mac => $ip) {
-				if (is_string($ip)) {
+				// an IPv4 address in its usual form: no other text (an empty one) is an address to find a host by
+				if (is_string($ip) && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
 					$out += [strtolower((string) $mac) => $ip];
 				}
 			}
@@ -217,70 +219,90 @@ class MacTables {
 	 */
 	public static function devices(array $hosts, array &$nodes, array &$links, array $arp): void {
 		$places = self::candidates($hosts);
-		[$by_ip, $names] = self::addressHosts($places, $hosts, $arp);
-
-		// the node of the device with an address: [node id, its hostid or null]
-		$device = static function (string $m) use ($arp, $by_ip, $names, &$nodes): array {
-			$ip = $arp[$m] ?? '';
-			$hid = $ip !== '' ? ($by_ip[$ip] ?? null) : null;
-			if ($hid !== null && array_key_exists((string) $hid, $names)) {
-				$nid = 'h:'.$hid;
-				$nodes[$nid] ??= ['id' => $nid, 'kind' => 'host', 'hostid' => (string) $hid,
-					'host' => $names[(string) $hid]['host'], 'label' => $names[(string) $hid]['name'], 'ip' => $ip,
-					'in_scope' => false, 'inferred' => true
-				];
-
-				return [$nid, (string) $hid];
-			}
-			$nid = 'm:'.$m;
-			$nodes[$nid] ??= ['id' => $nid, 'kind' => 'mac', 'label' => $ip !== '' ? $ip : self::fmtMac($m), 'ip' => $ip,
-				'mac' => self::fmtMac($m), 'inferred' => true
-			];
-
-			return [$nid, null];
-		};
-		// a line once (by its two ends)
-		$link = static function (string $a, string $a_end, string $b, string $b_end, ?array $host, ?array $port,
-				?string $b_hostid) use (&$links): void {
-			$pair = [$a.'/'.$a_end, $b.'/'.$b_end];
-			sort($pair, SORT_STRING);
-			$key = implode('|', $pair);
-			$links[$key] ??= self::inferredLink($key, $a, $b, $host, $port ?? [], $b_hostid);
-		};
-
+		$owners = self::owners($places, $hosts, $arp);
 		foreach ($places as [$host, $port, $macs, $n]) {
-			$sw = 'h:'.$host['hostid'];
-			$port_end = 'i'.$port['ifindex'];
+			// where the lines of the port start (addLink())
+			$at_port = ['node' => 'h:'.$host['hostid'], 'end' => 'i'.$port['ifindex'], 'switch' => $host['hostid'],
+				'port' => $port
+			];
 			if ($n === 1 && count($macs) === 1) {
-				[$nid, $hid] = $device($macs[0]);
-				if ($hid !== (string) $host['hostid']) {
-					$link($sw, $port_end, $nid, 'm'.$macs[0], $host, $port, $hid);
-				}
+				self::addDevice($nodes, $links, $at_port, $macs[0], $owners[$macs[0]]);
 				continue;
 			}
 			$gid = 'g:'.$host['hostid'].':'.$port['ifindex'];
-			$members = [];
-			foreach ($macs as $m) {
-				$ip = $arp[$m] ?? '';
-				$hid = $ip !== '' ? ($by_ip[$ip] ?? null) : null;
-				$members[] = ['mac' => self::fmtMac($m), 'ip' => $ip,
-					'host' => $hid !== null && array_key_exists((string) $hid, $names) ? $names[(string) $hid]['name'] : ''
-				];
-			}
-			$nodes[$gid] = ['id' => $gid, 'kind' => 'macgroup', 'label' => '', 'count' => $n, 'members' => $members,
+			$nodes[$gid] = ['id' => $gid, 'kind' => 'macgroup', 'label' => '', 'count' => $n,
+				'members' => array_map(static fn(string $m): array => ['mac' => self::fmtMac($m),
+					'vendor' => Oui::label($m), 'ip' => $owners[$m]['ip'], 'host' => $owners[$m]['host']['name'] ?? ''
+				], $macs),
 				'inferred' => true
 			];
-			$link($sw, $port_end, $gid, 'g', $host, $port, null);
-			foreach ($macs as $m) {	// the Zabbix hosts of the group, behind it
-				$hid = $by_ip[$arp[$m] ?? ''] ?? null;
-				if ($hid !== null && array_key_exists((string) $hid, $names)) {
-					[$nid, $hid] = $device($m);
-					if ($hid !== (string) $host['hostid']) {
-						$link($gid, 'g', $nid, 'm'.$m, null, null, $hid);
-					}
+			self::addLink($links, $at_port, $gid, 'g', null);
+			// the Zabbix hosts of the group, behind it: lines of no port
+			$at_group = ['node' => $gid, 'end' => 'g', 'switch' => $host['hostid'], 'port' => null];
+			foreach ($macs as $m) {
+				if ($owners[$m]['host'] !== null) {
+					self::addDevice($nodes, $links, $at_group, $m, $owners[$m]);
 				}
 			}
 		}
+	}
+
+	/**
+	 * Who has the addresses of the places (candidates()): address => ['ip' => its ARP address ('' when not known),
+	 * 'host' => the Zabbix host with an interface at that address (hostid, host, name) or null]. An address without
+	 * an ARP address is nobody's: the interfaces with a DNS name alone have the address '' too.
+	 */
+	private static function owners(array $places, array $hosts, array $arp): array {
+		[$by_ip, $names] = self::addressHosts($places, $hosts, $arp);
+		$owners = [];
+		foreach ($places as [, , $macs]) {
+			foreach ($macs as $m) {
+				$ip = $arp[$m] ?? '';
+				$hostid = $ip !== '' ? ($by_ip[$ip] ?? null) : null;
+				$owners[$m] = ['ip' => $ip, 'host' => $hostid !== null ? ($names[(string) $hostid] ?? null) : null];
+			}
+		}
+
+		return $owners;
+	}
+
+	/**
+	 * The node of the device with the address $m ($owner of owners()) and its line from $from (addLink()); no line
+	 * for the switch itself (its own address on one of its ports).
+	 */
+	private static function addDevice(array &$nodes, array &$links, array $from, string $m, array $owner): void {
+		$device = self::deviceNode($m, $owner);
+		$nodes[$device['id']] ??= $device;
+		$hostid = $device['hostid'] ?? null;
+		if ($hostid !== (string) $from['switch']) {
+			self::addLink($links, $from, $device['id'], 'm'.$m, $hostid);
+		}
+	}
+
+	/** The node of the device with the address $m: the Zabbix host that has its ARP address, else "m:<address>". */
+	private static function deviceNode(string $m, array $owner): array {
+		if ($owner['host'] !== null) {
+			$hostid = (string) $owner['host']['hostid'];
+
+			return ['id' => 'h:'.$hostid, 'kind' => 'host', 'hostid' => $hostid, 'host' => $owner['host']['host'],
+				'label' => $owner['host']['name'], 'ip' => $owner['ip'], 'in_scope' => false, 'inferred' => true
+			];
+		}
+
+		return ['id' => 'm:'.$m, 'kind' => 'mac', 'label' => $owner['ip'] !== '' ? $owner['ip'] : self::fmtMac($m),
+			'ip' => $owner['ip'], 'mac' => self::fmtMac($m), 'vendor' => Oui::label($m), 'inferred' => true
+		];
+	}
+
+	/**
+	 * A line once (by its two ends, "<node>/<end>" sorted) from $from (['node', 'end', 'switch' => the hostid of the
+	 * switch, 'port' => the port of the switch the line is of, null behind a group]) to the node $b.
+	 */
+	private static function addLink(array &$links, array $from, string $b, string $b_end, ?string $b_hostid): void {
+		$pair = [$from['node'].'/'.$from['end'], $b.'/'.$b_end];
+		sort($pair, SORT_STRING);
+		$key = implode('|', $pair);
+		$links[$key] ??= self::inferredLink($key, $from, $b, $b_hostid);
 	}
 
 	/**
@@ -312,15 +334,15 @@ class MacTables {
 	}
 
 	/**
-	 * A line of the map data from a port of a switch ($host, $port; [] for a group) to a device or a group of the MAC
-	 * address tables: the metrics of the port, marked "inferred".
+	 * A line of the map data from $from (addLink(): a port of a switch, or a group) to a device or a group of the
+	 * MAC address tables: the metrics of the port, marked "inferred".
 	 */
-	private static function inferredLink(string $id, string $a, string $b, ?array $host, array $port,
-			?string $b_hostid): array {
+	private static function inferredLink(string $id, array $from, string $b, ?string $b_hostid): array {
+		$port = $from['port'] ?? [];
 		$utils = array_filter([$port['util_in'] ?? null, $port['util_out'] ?? null], static fn($v) => $v !== null);
 
 		return [
-			'id' => $id, 'a' => $a, 'a_hostid' => $host['hostid'] ?? null,
+			'id' => $id, 'a' => $from['node'], 'a_hostid' => $from['port'] !== null ? $from['switch'] : null,
 			'a_ifindex' => $port['ifindex'] ?? null, 'a_port' => $port['name'] ?? '', 'b' => $b,
 			'b_hostid' => $b_hostid, 'b_ifindex' => null, 'b_port' => '', 'in_bps' => $port['in_bps'] ?? null,
 			'out_bps' => $port['out_bps'] ?? null, 'util' => $utils ? max($utils) : null,

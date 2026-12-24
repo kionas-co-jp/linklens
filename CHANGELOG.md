@@ -1,5 +1,256 @@
 # Changelog
 
+## Unreleased (template 7.0-20)
+
+Import the new template after updating the module.
+
+New:
+
+- Vendor of a MAC address: the search shows the vendor of each address (column "Vendor"), from the IEEE listings of the
+  assigned blocks (MA-L, MA-M, MA-S and the IABs, in `module/LinkLens/oui/oui.txt`); a random address that phones and
+  PCs use for privacy shows "Locally administered". The tooltips of the map show it for the devices from the MAC
+  address tables and the CSV of the CLI command `find` has the column too. To run the CLI on another server than the
+  Zabbix frontend, copy `oui.txt` next to it (`sudo cp module/LinkLens/oui/oui.txt /opt/linklens/`).
+- Map: a line whose two ends differ in speed or duplex (found by LLDP / CDP, both ends up) has "⚠ Duplex" (or
+  Speed) in its label, framed in red, and the values of both ends in its tooltip. A device between them that does not
+  send LLDP or auto-negotiation at one end only shows this way. The counts above the Map tab have the number of such
+  lines. The tooltip of a line also has the MTU of both ends (template 7.0-19 reads ifMtu), without a warning: devices
+  report 1500 to 10000 by default depending on the model.
+- PoE power of a device: the power sources of POWER-ETHERNET-MIB (rated power, power drawn, status) are read with the
+  port details. The front panel shows "PoE 703 / 740 W (95%)" next to the host name, in yellow from 90 % on or when a
+  power source is not on, each power source in its tooltip; the tooltip of the device on the map has it too. The
+  template has the items "PoE power used" and "PoE budget utilization" and the trigger "PoE budget above
+  {$LINKLENS.POE.WARN}%" (macros `{$LINKLENS.POE.ENABLED}` = 1, `{$LINKLENS.POE.WARN}` = 90; it resolves 5 points
+  below).
+- Search box and tab Changes & inventory: the tab Find and the search boxes of the tabs are replaced by one search box at the
+  top, for every tab. What is typed narrows the tab shown (the front panel, the port list, the devices of the map with
+  how many match, the lists of the tab Changes & inventory), and the text stays over the tabs. While a text is typed,
+  "Where is a device connected?" below the box (or Enter) shows the switch port the device is connected to, with its
+  location history (LinkLens Pro), and a port link opens that port on the front panel; a tab where nothing matches the
+  text offers the same. The host groups and hosts
+  of the page are always shown in the bar below the tabs, before the search box: a choice applies at once, without
+  the buttons "Apply" and "Reset" (a host group or host is removed with its "×"), and is kept for the next visit as
+  before. The new tab "Changes & inventory" has the lists over the whole network as tabs above the list,
+  which has the whole width, with a line at their right that says what the list shown has: the change history (LinkLens Pro: the cabling changes, the tab Change history before, and the
+  new devices in one list, newest first: buttons for the kind with how many of each, the period today or the last 7,
+  30 or 90 days or dates, randomized MACs included or not, narrowed by the search box; the CSV has the rows listed; check the changes you
+  know, of both kinds, and click "Acknowledge", with a message if you like: a cabling change is acknowledged in Zabbix
+  as Update problem of its event does, the time opens the event details); the
+  unused ports (LinkLens Pro, the tab Unused ports before); the network devices not in Zabbix (moved from Find, listed when the view is shown,
+  narrowed by the search box, read again with "Refresh" of the toolbar; for a user who may add hosts, one line above
+  the list says what "Add to Zabbix" does and has the button at its right end). The page opens a tab stored by an earlier version (Find,
+  Change history, Unused ports) where it is now.
+- New devices (LinkLens Pro): the view Change history of the tab Changes & inventory and the CLI command `newmac` list the devices
+  whose MAC address no switch had listed before, newest first, with the vendor, IP address, Zabbix host, switch and port. For 7 days after LinkLens
+  first reads a switch, the devices already connected to it are learned. A device seen on several ports is on the one
+  with the fewest addresses, and its port follows a device that moves; random addresses only on request. Acknowledge the devices you know, with a message (users whose role
+  allows "Acknowledge problems"; the CLI with `--ack` and `--message`), export the list as CSV, or let cron exit with code 3 while a
+  device is not acknowledged (`--exit-code`). The addresses seen are kept in the layout directory (`newmacs.php`):
+  run `newmac` hourly on the frontend server, as root or the web server user (see `cli/linklens.cron.example`), so
+  that devices connected for a short time are found too.
+- Buttons with words: the front panel has "Collapse all" / "Expand all" (the connection lists) at the right of the
+  legend instead of an icon alone; the kind of unused ports (LinkLens Pro) is labeled "Unused". The pencil button of
+  a device says the layout used ("Layout of the model", "Layout of this host") in its tooltip, no longer next to it.
+
+Removed:
+
+- The path between two addresses (the panel of the search box, the CLI command `path`) and the routing tables it
+  followed. The template no longer has the discovery rule "LinkLens: routing table" (items
+  `linklens.routes[...]`) or the macro `{$LINKLENS.ROUTE.MAX}`, and its walk of the routing neighbors no longer reads
+  the number of routes; `cli/linklens_snmpdump.sh` no longer reads the routing tables. `install.sh` deletes nothing
+  from the template in Zabbix: to stop walking the routing tables, delete the discovery rule "LinkLens: routing table"
+  of the template "LinkLens LLDP by SNMP" (or import the template in the frontend with "Delete missing" checked).
+
+Security and fixes:
+
+- Template: an LLDP / CDP text of a neighbor (system description, system name, port description) with line breaks can
+  no longer add rows to the SNMP walk of the switch. Any device plugged into a port chooses these texts: a system
+  description with lines such as `.1.3.6.1.2.1.2.2.1.3.900001 = INTEGER: 6` added a port that does not exist (with its
+  items) or a neighbor on another port. The lines of a quoted text are now part of the text, in all the walks of the
+  template.
+- Template, trigger "Link down": a port that loses its link is also reported when the device says notPresent or
+  lowerLayerDown (a pulled SFP or line card, a member of a link aggregation), not only down, and only while its admin
+  status is up: shutting the port down resolves the problem. A change between down, notPresent and lowerLayerDown is
+  not a new problem.
+- Template: the traffic graph of a port whose name another port of the device has too is named with its ifIndex
+  ("Port Ethernet Interface (3): Traffic"). Before, Zabbix could not create the graphs of such a device ("Graph
+  already exists"). Other graphs keep their names.
+- Template: the default of `{$LINKLENS.IFNAME.NOT_MATCHES}` leaves out `Vl`, `Lo`, `lo`, `Nu`, `Po` and `Tu` only
+  before a digit (`Vl10`, `Lo0`, `Tu1`), next to the name `lo` and the names that begin with `Loop`, `loop`, `Null`
+  and the words it had, so that a port named "Lobby-AP" or "Local Area Connection" is no longer hidden.
+- `install.sh`: the template update leaves the macros of the template alone. Until now it deleted the macros you
+  had added to the template (`{$SNMP_COMMUNITY}`, a macro with a context such as
+  `{$LINKLENS.LINKDOWN.ENABLED:"Gi1/0/48"}`) and made a secret macro of the template a text macro without a value;
+  If an earlier update did this, the copy of the template it wrote to `/var/tmp` has the deleted macros (not the
+  values of secret macros).
+- `install.sh`: when it updates the template, a macro that still has the default value of an earlier version gets the
+  new default (it says "macro ... has its new default value"), and a macro new in this version is added; a value you
+  set stays, as before. Until now the earlier default was put back, so that a corrected default never reached an
+  installed template.
+- Template: a UTF-8 text cut inside its last character (devices cut an ifAlias or an LLDP text to its length in
+  bytes) or with a line break or tab is shown as text, without the cut character, instead of as bytes
+  (`e6:97:a5:...`). The same LLDP-MIB neighbor kept under two time marks is shown once on its port.
+- Network devices not in Zabbix: a neighbor that announces a management address of 0.0.0.0/8, loopback, link-local
+  (such as 169.254.169.254), multicast or broadcast is not offered as a new host (module and CLI `discover`).
+- Map: a link of a device or area with a backslash (`/\host`, `\\host`, which browsers open as `//host`, another site)
+  is not accepted (module, page and CLI).
+- CLI `work verify` (Pro): a record whose work ID was changed in `work.json` no longer passes as one without
+  acknowledgements in Zabbix; the acknowledgements are looked for by the ID given with `--id`.
+- CLI: a layout or front panel file with a lone surrogate (`\ud800`) is reported as not valid JSON (as by the module)
+  instead of ending with a traceback.
+- Cisco MAC address table (external check `linklens_ciscofdb.sh`): the SNMPv3 credentials can be kept in a profile, a
+  Net-SNMP file on the Zabbix server or proxy (`/etc/zabbix/linklens/snmp/<name>/snmp.conf`, the macro
+  `{$LINKLENS.CISCO.FDB.OPTIONS}` set to `profile=<name>`). The passphrases are then neither in a macro nor on a
+  command line (`ps`, `/proc`, the debug log of Zabbix), where any local user of the server could see them. Options in
+  the macro work as before. Copy the new script with `install.sh --external-scripts` to the server and each proxy.
+- Template: a neighbor's LLDP / CDP text with a character above U+FFFF (an emoji), or cut inside one, no longer makes
+  the port table unsupported; a CR alone or U+2028 in a text no longer breaks the row before it; CDP management
+  addresses and short port lists that Zabbix prints as UTF-8 text are read; quotes and backslashes in device texts are
+  shown as they are. Port details, optical levels and the VLAN names of the port table are limited in bytes, not
+  characters (VLAN names in non-Latin letters could make the first part of the port table too large to store), and
+  the device's own system name and chassis ID are cut at 255 characters, as those of a neighbor. The MAC address
+  table of a switch with very many end devices leaves out the lists of the same ports at every poll (it changed from
+  poll to poll, so the value was stored again each time). 4-byte AS numbers given as negative are read; faster on a
+  chassis with many VLANs.
+- Map layouts: a layout whose entries, with those kept for the hosts the saving user cannot read, are more than a
+  layout can have (the settings of 5,000 devices or lines; 2,000 devices, lines, areas or notes added in the editor)
+  is refused with "Layout is too large." instead of losing the last ones when it is read; a background image must
+  be a PNG, JPEG, WebP or GIF image of at most 4096 px a side; colors are accepted as `#rgb`, `#rgba`, `#rrggbb` and
+  `#rrggbbaa`; the spaces around a link are those the browser removes (module, page and CLI agree).
+- Zabbix map generation (LinkLens Pro, module and CLI): the label of a line between two devices with several links
+  keeps whole links up to the 2,048 characters a Zabbix map label can have (a longer label made the map fail), and
+  a map name is cut at 128 characters.
+- Zabbix map generation (LinkLens Pro, module and CLI): a generated map is updated only by its owner (in the CLI: the
+  user of the API token). Before, a user who could write a map of that name owned by another user had it filled with
+  what he may see (labels, shapes, devices that are no hosts), for its owner to read. Such a map is now left as it
+  is, with "The map ... belongs to another user and was not changed."; the other maps are generated. If cron
+  generates the maps with the token of another user than the one who generated them on the page, change their owner
+  in Zabbix or delete them once.
+- Zabbix map generation (LinkLens Pro, module and CLI): a map is written in one API call, so a map that Zabbix
+  refuses stays as it was (it could be left without its lines), with half the calls. On a front panel map, neighbors
+  for which no free place is left are put one below the other, no longer on the same spot. Two maps whose long names
+  are the same after the cut at 128 characters are not written one over the other: the second one is an error.
+- CLI `netbox` (Pro): `--insecure` turns off the certificate check for Zabbix only; for NetBox there is the new
+  option `--netbox-insecure`. An answer that is not that of the NetBox API, a list whose next page was read before
+  or more than 10,000 pages end the command with an error that names the page.
+- Page: the automatic refresh waits while the page is not shown (another tab of the browser, a minimized window) and
+  comes at once when the page is shown again, so that a page left open in the background asks Zabbix for nothing
+  and takes no more memory in the browser. The button "Refresh" works as before.
+- Page: the distances are the same on every tab, on the map and in its editor. 12 px: between the items of a bar,
+  at each side of a separator line, from the frame of a bar, card or table to what is in it, and at the sides of a
+  button. 8 px: between a label and its control, between buttons that belong together, and between the blocks of the
+  page. 4 px: between a check box and its text. Every button, select box and input is 24 px high (the button of the
+  front panel layout editor, the choices and colors in the panel of the map editor were 22 px). The line above a list
+  (how many it has, the counts of a comparison with a CSV) is 32 px high with or without a button, with its actions
+  at the right end; the texts of the bars, cards and tables start at the same place. On the map, the dot for unsaved
+  changes is on the corner of the layout box: it took room next to it also while not shown, so "Save" was 29 px from
+  the layout box.
+- Page: a text being typed with an input method (Japanese, Chinese, Korean) is no longer lost when the page reloads
+  its data, and a field being typed in (a date of the change history, a message) is kept: the page shows the data it
+  reloaded when the field is left or after 15 seconds without a key. A number with one decimal (optical levels, PoE
+  watts) is rounded the same way on the page, in the CSV and in the CLI. The tooltip of the age of a device's data
+  ("5 min ago") has the time in the time zone of the Zabbix user, as the other times of the page, not in that of
+  the browser.
+- Front panel layouts: the editor says "Layout is too large." before it saves a layout that the module would refuse
+  (more than 2,000 groups, 5,000 hidden ports or 128 KB). A group name or a port pattern can have 255 characters
+  (module, page and CLI agree).
+- Unused ports (LinkLens Pro, the page and the CLI `unused`): a port without a recorded day of use is listed as unused
+  for N days only when the use of its host's ports has been recorded for that long. Before, every port of a switch
+  added last week was "unused for 90 days". The CLI prints the number of ports left out on standard error.
+- Template (LinkLens Pro): the items "Last day link up" and "Last day with traffic" are no longer "not supported" after
+  a failed SNMP poll. Those of a port not in use stayed so until its next use, although their values were right. An
+  item that is "not supported" when the template is updated is so until the next use of its port.
+- CLI `work verify` (Pro): the acknowledgements of a work are looked for by its ID on every cabling change in Zabbix,
+  whatever the times and hosts in `work.json` are. A record that lists cabling changes without an acknowledgement in
+  Zabbix is NG. A record without cabling changes, which Zabbix has nothing to check against, ends with "NOT
+  VERIFIED" and exit code 3 instead of "OK"; with `--no-zabbix` the last line says that only the files were
+  checked. In the acknowledgement message a work ID is one word (a space is written as `_`), so that the work "WO-1"
+  no longer takes the acknowledgements of "WO-1 b". `work begin` does not start a work whose ID already has
+  acknowledgements in Zabbix (those of an earlier work with that ID would make the new record fail).
+- Comparison with a CSV (LinkLens Pro; the page, the CLI `diff` and the diff of `work end`): the rows of a port with
+  several neighbors are paired by neighbor (chassis ID, port ID, system name), so a CSV exported in another sort
+  order no longer shows rows that did not change as changed. On the page, a CSV exported with every interface is
+  compared with every interface (the interfaces that are no physical ports were "Removed"), and the new check box
+  "Only ports in the CSV" leaves out the ports the CSV does not have (with a CSV exported with a search or filters,
+  all the others were "Added").
+- CSV export of the port list and of the unused ports (LinkLens Pro): the file is saved without leaving the page. An
+  error or an ended session is shown in the toolbar instead of taking the place of the page, and a scope of many
+  hosts no longer fails with HTTP 414.
+- Large installations (LinkLens Pro): the server writes the comparison with a CSV and the Excel workbook piece by
+  piece (they could reach the memory limit of PHP); the dashboard widget reads the values of the items it shows
+  only, also where its item patterns match more than 10,000 items; Zabbix map generation no longer posts the
+  background image of the layout.
+- Location history (LinkLens Pro, the page and the CLI `find --history`): a first or last time that could differ
+  because not every value of the period was read is shown as "... or earlier" / "... or later".
+- CLI `snapshot` and `work begin` (Pro): the directories they create have the mode 0750 (less the umask).
+- CLI: a file it writes (`-o`, snapshots, work records, CSV) goes to a temporary file that then takes its place, so a
+  failure leaves the file as it was and a symbolic link at the path is replaced, not followed. A new file can be read
+  by its owner and group only (mode 0640, less the umask: the files have host names, addresses and the cabling); a
+  file that exists keeps its mode and group. An HTTP redirect of the Zabbix API is not followed (the API token is not sent to the
+  address it names): the CLI stops and names the URL to give. `cli/linklens_snmpdump.sh` makes its temporary file
+  with `mktemp`, readable by its user only. A blank or line break around the API token (`ZABBIX_TOKEN`, `--token`) is
+  not part of it.
+
+- Front panel layouts: a group can be the bottom row below the group before it ("Place this group below the group
+  before" in the editor, `"below": true` in a layout), each of the two in one row, on any device. The rows of some
+  devices are two groups: LAN1 above LAN2 on a Yamaha RTX3510, numbered from left to right in each row. The front
+  panel maps of Zabbix map generation (LinkLens Pro, the module and the CLI) place the two groups the same way.
+- Template: the discovery rule "LinkLens: physical port discovery" reads the port table of each poll. After a
+  template update it could fail for up to an hour with "invalid value for preprocessing step #4 ... {#MAXBPS}" (the
+  table it read was the one from before the update); the items stayed.
+- Template: a port with hundreds of CDP neighbors (a hub or a flood of announcements) no longer makes the port table
+  unsupported by its preprocessing time (1,000 rows: 22 s before, 0.04 s now); the optical levels of a chassis that
+  holds thousands of sensors itself are read faster. The allowed VLANs of a Cisco trunk whose octets Zabbix gives as
+  UTF-8 text are read from those octets (some VLANs were wrong).
+- `install.sh`: a second run for Docker with another `--layout-dir` stops instead of adding a second mount for the
+  same directory of the container; the directory of the host taken from an existing mount is checked as one given.
+  A path given with `--layout-dir` or `--host-dir` may no longer have `$` (a variable in the Compose file), a
+  backtick, a single quote or a control character.
+- Search box: a click with the mouse on "Where is a device connected?" opens the lookup (a slow click did nothing).
+  The links "Seen from" of the network devices not in Zabbix open the port. A late answer no longer puts back the
+  text typed before, and a jump to a host is no longer lost when a refresh comes at the same time.
+- Network devices not in Zabbix: "Add to Zabbix" cannot be sent twice. At most 100 devices are added at once; the
+  others stay checked, for the next click. A device whose ARP address is empty or no IPv4 address is no longer taken
+  for a host that has a DNS name only (module and CLI).
+- Port list: the column headers sort with the keyboard too (Tab, then Enter or Space); the list goes back to its
+  first page when the search changes on another tab.
+- Front panel layouts: a port without a name (no ifName, no ifDescr) is not offered for hiding (the layout could
+  not be saved then), and port and neighbor names with tabs or line breaks no longer make a layout unsavable. Enter
+  on a port in the editor no longer hides it.
+- Map layouts: saving no longer overwrites what the layout keeps for a device or subnet that was not on the map when
+  the layout was loaded (a device not in Zabbix that came back, another host filter): the editor sends what it was
+  shown, and the module keeps the rest as stored. An edit made while a save runs stays unsaved; a layout of more than
+  5,000 devices is refused with "Layout is too large." before it is sent. In the editor, a click on an LLDP device or
+  line no longer marks the layout changed, Delete and Ctrl+Z during a drag no longer throw, undo leaves the display
+  settings as they are, the map fits a resized window in full screen, Esc steps back one thing at a time, and the
+  dot for unsaved changes stays on the layout box after a drill-down.
+- Map: the hosts after a switch whose statistics claim too many port rows are shown (the map stopped at it); the
+  automatic placement of thousands of devices is faster. LLDP / CDP texts are cut at 255 characters (module and CLI),
+  so that a generated Zabbix map is no longer refused for a long label. The map editor's port list and the CLI
+  commands `find` and `discover` read about a third of the API data they read before.
+- CLI: `--insecure` also works with `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE` set (`--netbox-insecure` too); a CSV
+  never has a NUL character; a catalog file that cannot be read gives a warning instead of a traceback; `-o
+  /dev/stdout >> log` appends to the log instead of emptying it; numbers in item values are read as the module reads
+  them (`1e3` is 1000).
+- New devices (LinkLens Pro): whether a device is new no longer depends on which switch was read first (a switch
+  still learning its first 7 days listed it before one that knew it); the addresses read in one update are bounded,
+  so a registry can no longer outgrow the memory limit of PHP. The user who acknowledged is shown as "Inaccessible
+  user" to a user who cannot see that user, and to guests.
+- Zabbix map generation (LinkLens Pro, module and CLI): a topology map of thousands of devices fits the 65,535 px a
+  Zabbix map can have (more devices per row); colors `#rgba` are used; two maps of one run with the same name are an
+  error instead of one written over the other. The CLI always looks up the triggers of the ports, so a value of an
+  item can no longer set the triggers of the map's lines.
+- CLI (LinkLens Pro): `diff -o -` writes to the standard output; two work IDs that differ only in characters that
+  cannot be in a directory name get directories of their own, an empty ID is refused; `work end` writes the end of
+  the work before it acknowledges, so a second `work end` after a failure acknowledges the same changes; a hand-edited
+  `work.json`, server list or token file that cannot be read is an error message, not a traceback.
+- Page (LinkLens Pro): the comparison with a CSV and the change history no longer ask the server again for each page,
+  sort or filter of the list; another host filter clears the lists of the other hosts at once. A CSV to compare with
+  is refused above 50 MB ("The file is too large."), an empty or unreadable file is told, and the error line at the
+  end of an interrupted export is not taken as a row. "Acknowledge" can be clicked again after the list was redrawn
+  while one was sent. The dashboard widget keeps a selected device that is no host and fits the map when its devices
+  change.
+
 ## 1.5.2 (template 7.0-17)
 
 Import the new template after updating the module.
