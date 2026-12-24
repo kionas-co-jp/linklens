@@ -2,7 +2,7 @@
 	"manifest_version": 2.0,
 	"id": "linklens",
 	"name": "LinkLens",
-	"version": "1.5.2",
+	"version": "1.5.3",
 	"namespace": "LinkLens",
 	"author": "Kionas Inc.",
 	"description": "LLDP / CDP and SNMP based front panels, network maps and port lists.",

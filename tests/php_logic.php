@@ -6,13 +6,14 @@
  * "numbers": [...], "devices": [...], "mac_parts": [[mac, part], ...],
  * "neighbors": [...], "hub_counts": [{"ports": [...], "hubs": {...}}, ...],
  * "nbr_matches": [[neighbor, kind, value, [address, ...]], ...], "mismatches": [[port, port], ...],
- * "poes": [portx, ...], "vendors": [mac, ...]} from the standard input and prints
+ * "poes": [portx, ...], "vendors": [mac, ...], "graphs": [[host, ...], ...]} from the standard input and prints
  * {"classify": [...], "numbers": [...], "devices": [...], "fields": [...], "mac_parts": [...],
  * "hub_counts": [...], "nbr_matches": [...], "candidates": [...], "mismatches": [...], "poes": [...],
- * "vendors": [...]} (EndpointFinder::classify(), LinkLensViews::fmtNumber(), PortDetails::device(),
- * PortDetails::fields(), EndpointFinder::macHasPart(), PortDetails::hubCounts(), EndpointFinder::neighborMatches(),
+ * "vendors": [...], "graphs": [[link, ...], ...]} (EndpointFinder::classify(), LinkLensViews::fmtNumber(),
+ * PortDetails::device(), PortDetails::fields(), EndpointFinder::macHasPart(), PortDetails::hubCounts(), EndpointFinder::neighborMatches(),
  * Discovery::isCandidate(), LinkLensRepository::mismatch(), PortDetails::poe(), Oui::vendor(),
- * LinkLensRepository::cleanTable(), LinkLensRepository::mapScope(), Discovery::requested()).
+ * LinkLensRepository::cleanTable(), LinkLensRepository::mapScope(), Discovery::requested(),
+ * LinkLensRepository::buildGraph()).
  * For tests/test_map_features.py: "layouts": [[op, ...], ...] -> "layouts": [[result, ...], ...], the shared layouts
  * of the map (LayoutStore, LayoutAccess), see layoutScenario().
  *
@@ -128,6 +129,15 @@ function layoutViewer(array $spec): array {
 	];
 }
 
+/** The links of the map between the hosts (LinkLensRepository::buildGraph(), private), neighbors resolved already. */
+function graphLinks(array $hosts): array {
+	$build = \Closure::bind(fn(array $out_hosts): array => $this->buildGraph($out_hosts), new LinkLensRepository(),
+		LinkLensRepository::class
+	);
+
+	return array_values($build(array_column($hosts, null, 'hostid'))[1]);
+}
+
 $in = json_decode(stream_get_contents(STDIN), true, 64, JSON_THROW_ON_ERROR);
 echo json_encode((isset($in['neighbors'])
 	? ['candidates' => array_map([Discovery::class, 'isCandidate'], $in['neighbors'])]
@@ -151,7 +161,8 @@ echo json_encode((isset($in['neighbors'])
 	'map_scopes' => array_map(static fn(array $c): array =>
 		array_map('strval', array_keys(LinkLensRepository::mapScope($c[0], $c[1], $c[2]))), $in['map_scopes'] ?? []
 	),
-	'requested' => array_map([Discovery::class, 'requested'], $in['requested'] ?? [])
+	'requested' => array_map([Discovery::class, 'requested'], $in['requested'] ?? []),
+	'graphs' => array_map(__NAMESPACE__.'\\graphLinks', $in['graphs'] ?? [])
 ] + (isset($in['layouts'])
 	? ['layouts' => array_map(__NAMESPACE__.'\\layoutScenario', $in['layouts'])]
 	: []), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), "\n";

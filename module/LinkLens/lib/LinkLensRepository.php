@@ -1063,16 +1063,19 @@ class LinkLensRepository {
 		return $index;
 	}
 
-	/** The first port in order that one of $keys names in $places (key => place in $index['ports']), null: none. */
+	/**
+	 * The port that the first of $keys found in $places (key => place in $index['ports']) names, null: none. The keys
+	 * in their order: a port ID or name before a description, which several ports can have (both members of a stack, a
+	 * link aggregation and its ports).
+	 */
 	private static function firstPort(array $index, array $places, array $keys): ?array {
-		$first = null;
 		foreach ($keys as $key) {
-			if ($key !== '' && array_key_exists($key, $places) && ($first === null || $places[$key] < $first)) {
-				$first = $places[$key];
+			if ($key !== '' && array_key_exists($key, $places)) {
+				return $index['ports'][$places[$key]];
 			}
 		}
 
-		return $first === null ? null : $index['ports'][$first];
+		return null;
 	}
 
 	/** Nodes (hosts and their neighbors) and links (one per pair of ports, either way round) of the map. */

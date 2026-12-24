@@ -877,9 +877,13 @@ def _port_index(host):
 
 
 def _first_port(index, places, keys):
-    """The first port in order that one of keys names in places (key: place in index['ports']), None: none."""
-    found = [places[k] for k in keys if k and k in places]
-    return index['ports'][min(found)] if found else None
+    """The port that the first of keys found in places (key: place in index['ports']) names, None: none. The keys in
+    their order: a port ID or name before a description, which several ports can have (both members of a stack, a link
+    aggregation and its ports)."""
+    for key in keys:
+        if key and key in places:
+            return index['ports'][places[key]]
+    return None
 
 
 def _neighbors(hosts):

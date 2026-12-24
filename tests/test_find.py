@@ -3,7 +3,8 @@
 """The search of the demo page gives what the CLI gives (the PHP module mirrors both): where a device is connected
 (find of tests/demo_server.js / find_endpoints()), what a search text is (classifyQuery() / classify_query()) and the
 network devices not in Zabbix (discover / discover()). The page gets the data of
-the mock network of tests/mock_env.py (writes no files). With PHP also the model of a device and the port details as
+the mock network of tests/mock_env.py (writes no files). Also the links of the map of the CLI and the PHP module: one
+per cable (GRAPHS). With PHP also the model of a device and the port details as
 the module reads them (PortDetails::device() / device_fields(), PortDetails::fields() / detail_fields()).
 
 With PHP (the command "php", or the one in LINKLENS_PHP, e.g. "docker run --rm -i -v $PWD:/src -w /src php:8.3-cli php")
@@ -144,6 +145,52 @@ MAP_SCOPES = [
 REQUESTED = ['a', 'b', 'a', 5, None] + ['10.0.0.%d' % i for i in range(105)]
 
 
+def graph_port(ifindex, name, descr='', nbr=None):
+    """A port of a host of GRAPHS; nbr: (hostid, port ID, port description) of its LLDP neighbor."""
+    nbrs = [{'hostid': nbr[0], 'node': 'h:' + nbr[0], 'host_name': 'sw' + nbr[0], 'host_tech': 'sw' + nbr[0],
+             'port_id': nbr[1], 'port_desc': nbr[2], 'port_subtype': 5}] if nbr else []
+    return {'ifindex': ifindex, 'name': name, 'descr': descr or name, 'mac': '', 'oper': 1, 'speed': 1e10, 'nbrs': nbrs,
+            'in_bps': None, 'out_bps': None, 'util_in': None, 'util_out': None, 'problem': None}
+
+
+# the links of the map between two hosts (sw1, sw2), one per cable: (what, ports of sw1, ports of sw2, the ends of the
+# links). A description can be on several ports (both members of a stack, a link aggregation and its port): the port ID
+# counts first, the description only where no port has that ID
+GRAPHS = [
+    ('one description on the ports of both members of a stack',
+     [graph_port(25, 'port1.0.25', nbr=('2', 'port1.0.1', 'to sw1')),
+      graph_port(26, 'port1.0.26', nbr=('2', 'port2.0.1', 'to sw1'))],
+     [graph_port(5001, 'port1.0.1', 'to sw1', ('1', 'port1.0.25', 'port1.0.25')),
+      graph_port(6001, 'port2.0.1', 'to sw1', ('1', 'port1.0.26', 'port1.0.26'))],
+     [('port1.0.25', 'port1.0.1'), ('port1.0.26', 'port2.0.1')]),
+    ('one description on a link aggregation and its port',
+     [graph_port(28, 'port1.0.28', nbr=('2', 'port1.1.18', 'to sw1'))],
+     [graph_port(4518, 'po18', 'to sw1'), graph_port(5018, 'port1.1.18', 'to sw1', ('1', 'port1.0.28', 'port1.0.28'))],
+     [('port1.0.28', 'port1.1.18')]),
+    ('a port ID that no port has: the port that sees us, by our port ID before our description',
+     [graph_port(25, 'port1.0.25', nbr=('2', 'port1.0.1', 'to sw1')),
+      graph_port(26, 'port1.0.26', nbr=('2', 'port2.0.1', 'to sw1'))],
+     [graph_port(5001, 'port1.0.1', 'to sw1', ('1', 'slot 25', '')),
+      graph_port(6001, 'port2.0.1', 'to sw1', ('1', 'slot 26', ''))],
+     [('port1.0.25', 'port1.0.1'), ('port1.0.26', 'port2.0.1')]),
+    ('a port ID that no port has, seen from one end only: the port with the description',
+     [graph_port(1, 'Gi1/0/1', nbr=('2', 'slot 7', 'uplink'))],
+     [graph_port(7, 'eth7', 'uplink')],
+     [('Gi1/0/1', 'eth7')]),
+]
+
+
+def graph_hosts(case, order):
+    """The hosts of a case of GRAPHS as the repository has them (hostid: entry), in the order given."""
+    ports = {'1': case[1], '2': case[2]}
+    return {h: {'hostid': h, 'host': 'sw' + h, 'name': 'sw' + h, 'ip': '', 'ports': ports[h]} for h in order}
+
+
+def link_ends(links):
+    """The ends of the links as in GRAPHS: (port of sw1, port of sw2), sorted; every link is listed."""
+    return sorted((k['a_port'], k['b_port']) if k['a'] == 'h:1' else (k['b_port'], k['a_port']) for k in links)
+
+
 def php_logic(cases):
     """The results of tests/php_logic.php for the cases, None without PHP."""
     cmd = shlex.split(os.environ.get('LINKLENS_PHP', '')) or ([shutil.which('php')] if shutil.which('php') else None)
@@ -194,6 +241,12 @@ async def main():
         assert [bool(pm.Oui.vendor(m)) for m in VENDOR_MACS] == [True, True, True, False, False, False, False, False,
                                                                  True, False], [pm.Oui.vendor(m) for m in VENDOR_MACS]
 
+        # one link per cable on the map, whichever host comes first (also of the PHP module below)
+        graphs = [(case, graph_hosts(case, order)) for case in GRAPHS for order in ('12', '21')]
+        for case, out_hosts in graphs:
+            got = link_ends(pm.LinkLensRepository(api)._build_graph(out_hosts)[1].values())
+            assert got == sorted(case[3]), (case[0], list(out_hosts), got)
+
         # where a device is connected
         found = nbrs = 0
         for q in QUERIES:
@@ -218,13 +271,16 @@ async def main():
                          'hub_counts': [c for c, _ in HUB_COUNTS], 'nbr_matches': nbr_cases,
                          'mismatches': MISMATCHES, 'poes': POES, 'vendors': VENDOR_MACS, 'tables': TABLES,
                          'map_scopes': [[{h: {'name': h} for h, _ in rows}, {h: {'rows_all': n} for h, n in rows}, limit]
-                                        for rows, limit, _ in MAP_SCOPES], 'requested': [REQUESTED]})
+                                        for rows, limit, _ in MAP_SCOPES], 'requested': [REQUESTED],
+                         'graphs': [list(out_hosts.values()) for _, out_hosts in graphs]})
         if res is not None:
             assert res['tables'] == norm([pm.clean_table(t) for t in TABLES]), (res['tables'], [
                 pm.clean_table(t) for t in TABLES])
             assert res['map_scopes'] == [w for _, _, w in MAP_SCOPES], res['map_scopes']
             texts = list(dict.fromkeys(a for a in REQUESTED if isinstance(a, str)))
             assert res['requested'] == [[texts[:100], len(texts) - 100]], res['requested']
+            for (case, out_hosts), links in zip(graphs, res['graphs']):
+                assert link_ends(links) == sorted(case[3]), ('PHP', case[0], list(out_hosts), link_ends(links))
             assert res['classify'] == [list(pm.classify_query(q)) for q in TEXTS], res['classify']
             assert res['numbers'] == NUMBER_TEXTS, res['numbers']
             assert res['devices'] == [pm.device_fields(d) for d in DEVICES], res['devices']

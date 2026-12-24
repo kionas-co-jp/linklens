@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (template 7.0-20)
+## 1.5.3 (template 7.0-20)
 
 Import the new template after updating the module.
 
@@ -80,7 +80,7 @@ Security and fixes:
   and the words it had, so that a port named "Lobby-AP" or "Local Area Connection" is no longer hidden.
 - `install.sh`: the template update leaves the macros of the template alone. Until now it deleted the macros you
   had added to the template (`{$SNMP_COMMUNITY}`, a macro with a context such as
-  `{$LINKLENS.LINKDOWN.ENABLED:"Gi1/0/48"}`) and made a secret macro of the template a text macro without a value;
+  `{$LINKLENS.LINKDOWN.ENABLED:"Gi1/0/48"}`) and made a secret macro of the template a text macro without a value.
   If an earlier update did this, the copy of the template it wrote to `/var/tmp` has the deleted macros (not the
   values of secret macros).
 - `install.sh`: when it updates the template, a macro that still has the default value of an earlier version gets the
@@ -190,7 +190,6 @@ Security and fixes:
   address it names): the CLI stops and names the URL to give. `cli/linklens_snmpdump.sh` makes its temporary file
   with `mktemp`, readable by its user only. A blank or line break around the API token (`ZABBIX_TOKEN`, `--token`) is
   not part of it.
-
 - Front panel layouts: a group can be the bottom row below the group before it ("Place this group below the group
   before" in the editor, `"below": true` in a layout), each of the two in one row, on any device. The rows of some
   devices are two groups: LAN1 above LAN2 on a Yamaha RTX3510, numbered from left to right in each row. The front
@@ -224,6 +223,10 @@ Security and fixes:
   line no longer marks the layout changed, Delete and Ctrl+Z during a drag no longer throw, undo leaves the display
   settings as they are, the map fits a resized window in full screen, Esc steps back one thing at a time, and the
   dot for unsaved changes stays on the layout box after a drill-down.
+- Map: three lines instead of two between a stack and a switch connected to two of its members, when both ports of the
+  stack have the same description (one line too many also where a link aggregation and its port have the same
+  description). The other end of a link is found by its port ID first, and by its description only where no port has
+  that ID. The same in the CLI and in the maps, workbooks and draw.io files made from the map (LinkLens Pro).
 - Map: the hosts after a switch whose statistics claim too many port rows are shown (the map stopped at it); the
   automatic placement of thousands of devices is faster. LLDP / CDP texts are cut at 255 characters (module and CLI),
   so that a generated Zabbix map is no longer refused for a long label. The map editor's port list and the CLI
