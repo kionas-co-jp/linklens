@@ -136,10 +136,15 @@ window.LinkLensMapBase = (function () {
 			(c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 	}
 
-	// approximate text width: CJK / full-width characters are square, the others a bit more than half as wide
+	// approximate text width: CJK / full-width characters are square (also the "…" after one, which comes from the same
+	// font), the others a bit more than half as wide
+	const WIDE = /[\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uFF00-\uFFEF]/;
 	function textW(s, px) {
-		let w = 0;
-		for (const ch of String(s)) w += /[\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uFF00-\uFFEF]/.test(ch) ? px : px * 0.58;
+		let w = 0, wide = false;
+		for (const ch of String(s)) {
+			wide = WIDE.test(ch) || (wide && ch === '…');
+			w += wide ? px : px * 0.58;
+		}
 		return w;
 	}
 

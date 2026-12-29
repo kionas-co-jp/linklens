@@ -100,11 +100,13 @@ async def bound_device_keeps_its_name(pg):
 
 
 async def wide_names_fit(pg):
-    """The name of a device in full-width letters stays inside its box."""
+    """The name of a device in full-width letters stays inside its box, also with a font whose letters take a bit more
+    room (a bold made by the browser, on Linux)."""
     over = await pg.evaluate(f"""(() => {{ {T}.addItem('switch', 500, 500);
         const d = {ST}.layout.custom_nodes.slice(-1)[0]; d.label = '東京本社営業部第二会議室前フロアスイッチ予備機一号';
         LinkLensMap.redraw();
         const g = document.querySelector(`.pmx-node[data-id="${{d.id}}"]`);
+        g.querySelector('.pmx-label').style.letterSpacing = '0.8px';
         const right = (cls) => g.querySelector(cls).getBoundingClientRect().right;
         return right('.pmx-label') - right('.pmx-box'); }})()""")
     assert over <= 0, 'the name is %.0f px wider than the box' % over
