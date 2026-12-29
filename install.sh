@@ -680,8 +680,9 @@ $found"
 
 # ---------------------------------------------------------------- Docker
 
-web_containers() {
-    docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | awk '$2 ~ /zabbix-web-/ { print $1 }'
+web_containers() {  # not zabbix-web-service (scheduled reports): it has no frontend
+    docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null |
+        awk '$2 ~ /zabbix-web-/ && $2 !~ /zabbix-web-service/ { print $1 }'
     return 0
 }
 

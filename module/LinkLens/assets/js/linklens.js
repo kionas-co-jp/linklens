@@ -51,7 +51,7 @@ window.LinkLens = (function () {
 		composing: false, renderDue: false,
 		// the text field the user last typed in or clicked (or the control gone to from it) and when (ms), the timer
 		// of the refresh held up, when a pointer went down in the page (0: none is), the timer of renderHeld()
-		typedIn: null, typedAt: 0, typingTimer: null, pointerDownAt: 0, heldTimer: null,
+		typedIn: null, typedAt: 0, selectedAt: 0, typingTimer: null, pointerDownAt: 0, heldTimer: null,
 		// front panel: the text and page asked; focus: the host a jump asks its page for (jumpToHost()), until an answer
 		// with it has come
 		face: {q: '', page: 0, size: 25, focus: null},
@@ -64,7 +64,8 @@ window.LinkLens = (function () {
 		// the text of the search box (every tab is narrowed by it: setQuery) and the box
 		query: '', queryInput: null, syncSearch: null, lookup: null,
 		// what was looked up: where a device is connected, the location history, the devices not in Zabbix (tab Changes & inventory)
-		find: {q: '', res: null, hist: null, disc: null},
+		// result, adding, syncAdd: "Add to Zabbix" (addButton() of linklens_find.js)
+		find: {q: '', res: null, hist: null, disc: null, result: '', adding: false, syncAdd: null},
 		// data of the views, one request each (module/LinkLens/lib/LinkLensViews.php; the demo answers them locally)
 		model: null, summary: null, faceData: null, listData: null, graph: null,
 		// the requests of each (an answer that is not of the newest request is dropped)
@@ -231,6 +232,13 @@ window.LinkLens = (function () {
 		return viewLocked(tab) ? Promise.resolve() : currentView(tab).fetch(full);
 	}
 
+	// the button Refresh: also under a text selected in the table (typingIn())
+	function refreshNow() {
+		S.find.disc = null;
+		S.selectedAt = 0;
+		load();
+	}
+
 	// auto refresh / refresh button: the summary and the current tab (S.loading until it has drawn them)
 	function load() {
 		const loading = S.loading = loadAll();
@@ -252,7 +260,8 @@ window.LinkLens = (function () {
 			render(true);
 		}
 		catch (e) {
-			setStatus((tr('Error:') + ' ') + e.message, true);
+			// (not over what a newer request has shown)
+			if (seq === S.fetchSeq) setStatus((tr('Error:') + ' ') + e.message, true);
 		}
 		finally {
 			scheduleRefresh();
@@ -271,7 +280,7 @@ window.LinkLens = (function () {
 			(draw && built === S.bodyBuilt ? draw : render)();
 		}
 		catch (e) {
-			setStatus((tr('Error:') + ' ') + e.message, true);
+			if (seq === S.seq.view) setStatus((tr('Error:') + ' ') + e.message, true);
 		}
 	}
 
@@ -321,7 +330,7 @@ window.LinkLens = (function () {
 		tb.appendChild(auto);
 		// the button asks everything again, also the network devices not in Zabbix (the auto refresh leaves those and
 		// what is checked in them as they are)
-		tb.appendChild(el('button', {type: 'button', class: 'pm-btn', onclick: () => { S.find.disc = null; load(); }},
+		tb.appendChild(el('button', {type: 'button', class: 'pm-btn', onclick: refreshNow},
 			esc(tr('Refresh'))));
 		S.root.appendChild(tb);
 		S.root.appendChild(bar);
@@ -355,6 +364,7 @@ window.LinkLens = (function () {
 			S.pointerDownAt = 0;
 			renderHeld();
 		}, true));
+		document.addEventListener('selectionchange', () => { S.selectedAt = Date.now(); });  // typingIn()
 		window.addEventListener('focus', () => renderHeld());  // back in the window (renderHeld() waits for that)
 		root.addEventListener('focusout', (e) => {
 			if (e.target !== S.typedIn) return;
@@ -465,9 +475,11 @@ window.LinkLens = (function () {
 
 	// ms for which the field or control of the body that has the focus is still in use, 0: none is
 	function typingIn(body) {
-		const field = document.activeElement;
-		if (!field || field !== S.typedIn || !body.contains(field)) return 0;
-		return Math.max(0, S.typedAt + TYPING_IDLE_MS - Date.now());
+		const field = document.activeElement, selection = document.getSelection();
+		const typed = field && field === S.typedIn && body.contains(field) ? S.typedAt : 0;
+		// a text selected in the body, to be copied, is not taken away either
+		const selected = selection && !selection.isCollapsed && body.contains(selection.anchorNode) ? S.selectedAt : 0;
+		return Math.max(0, Math.max(typed, selected) + TYPING_IDLE_MS - Date.now());
 	}
 
 	// a pointer down for longer is no click any more, or its release was not told (a context menu) (ms)
@@ -517,8 +529,8 @@ window.LinkLens = (function () {
 			return;
 		}
 		S.renderDue = false;
-		// the buttons of the views are in the body: the one focused (keyboard) keeps the focus over the rebuild
-		const focused = body.contains(document.activeElement) ? document.activeElement.dataset.view : null;
+		// the control focused in the body (keyboard) keeps the focus over the rebuild
+		const focused = focusKey(body);
 		S.bodyBuilt++;
 		const shown = S.tab + '/' + currentView(currentTab()).id;
 		table.keepScroll(body, shown === S.bodyShown, () => {
@@ -526,10 +538,17 @@ window.LinkLens = (function () {
 			renderBody(body);
 		});
 		S.bodyShown = shown;
-		if (focused) {
-			const b = body.querySelector(`.pm-views button[data-view="${focused}"]`);
-			if (b) b.focus();
-		}
+		const again = focused && document.activeElement === document.body ? body.querySelector(focused) : null;
+		if (again) again.focus({preventScroll: true});
+	}
+
+	// the selector of the control focused in the body, by what the views tell their controls by (view buttons, check
+	// boxes and columns of the port list, fields of the reports); null: none, or another element
+	const FOCUS_KEYS = ['view', 'f', 'sort', 'h', 'kind', 'u'];
+	function focusKey(body) {
+		const field = document.activeElement;
+		const key = field && body.contains(field) ? FOCUS_KEYS.find((k) => field.dataset[k]) : null;
+		return key ? `${field.tagName.toLowerCase()}[data-${key}="${CSS.escape(field.dataset[key])}"]` : null;
 	}
 
 	function renderBody(body) {
@@ -739,6 +758,8 @@ window.LinkLens = (function () {
 		S.listPage.page = 0;
 		S.faceData = S.listData = S.graph = null;
 		S.find.disc = null;
+		S.find.result = '';
+		S.resetLookup();
 		// answers on their way are of the hosts shown before: dropped
 		Object.keys(S.seq).forEach((k) => { S.seq[k]++; });
 		if (S.pro && S.pro.reset) S.pro.reset();  // and the data of the Pro features
@@ -787,7 +808,7 @@ window.LinkLens = (function () {
 		return {S, tr, esc, el, api, demo, render, reloadView, scopeParams, mapCtx, postForm, request, readJson, errorText,
 			setStatus, setQuery: (q) => setQuery(q, false),
 			latestUrl, zbxUrl, natCmp, fmtSpeed, fmtNum1, fmtPoe, fmtTime, vlanList, statusText, portState, findMsg, findTable,
-			portLink, orDash, pagedArea: table.pagedArea, storedSize: table.storedSize, listParams: list.listParams,
+			portLink, orDash, noMatch, pagedArea: table.pagedArea, storedSize: table.storedSize, listParams: list.listParams,
 			listCell: list.listCell, findRequest: find.findRequest, bindPortLinks: find.bindPortLinks};
 	}
 

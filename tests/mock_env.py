@@ -1201,7 +1201,9 @@ class MockAPI:
                 and int(i['lastclock']) >= p['time_from']]
 
     def hostgroup_get(self, p):
-        return [{'groupid': g, 'name': n} for g, n in self.groups.items() if n in p['filter']['name']]
+        starts = tuple(p.get('search', {}).get('name', ()))
+        return [{'groupid': g, 'name': n} for g, n in self.groups.items()
+                if (n in p['filter']['name'] if 'filter' in p else n.startswith(starts))]
 
     def hostinterface_get(self, p):
         return [i for i in self.ifaces if i['ip'] in p['filter']['ip']]
@@ -1820,6 +1822,17 @@ def check_scale(checks):
     checks.scale(bapi, bmodel, nparts)
 
 
+def check_subgroups(api):
+    """-g takes the subgroups along, as the host group filter of the page."""
+    groups = api.groups
+    api.groups = dict(groups, **{'8': 'Network', '9': 'Networks'})
+    try:
+        gids, _ = pm.resolve_scope(api, ['Network'], None)
+    finally:
+        api.groups = groups
+    assert gids == ['8', '1', '2', '3', '4'], gids
+
+
 def check_hosts_by_name(api):
     """The neighbors are found by name; an empty name (the short name of a sysName of blanks or dots only, such as
     ".") is not searched: Zabbix ignores an empty search, so it would find every host."""
@@ -1828,7 +1841,7 @@ def check_hosts_by_name(api):
     assert repo._hosts_by_name([pm.short_name('.'), pm.short_name(' ')]) == ({}, {})
     assert len(api.calls) == before, 'no host.get for empty names'
     by_name, hosts = repo._hosts_by_name(['', 'core-sw01'])
-    assert list(by_name) == ['core-sw01'] and len(hosts) == 1, (by_name, hosts)
+    assert list(by_name) == ['core-sw01', '.core-sw01'] and len(hosts) == 1, (by_name, hosts)
 
 
 def check_device_serial():
@@ -2097,6 +2110,7 @@ def main(checks=None):
     with open(os.path.join(DEMO, 'demo_data.json'), 'w') as f:
         json.dump(dict(model, **data, demo=dict(demo_tables(api, model), **tables)), f, ensure_ascii=False)
     check_network(model)
+    check_subgroups(api)
     check_hosts_by_name(api)
     check_port_table_parts()
     check_cli(api, model, checks)

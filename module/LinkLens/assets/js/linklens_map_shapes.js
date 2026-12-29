@@ -10,10 +10,10 @@
 window.LinkLensMapShapes = {create: function (viewer, scene) {
 	'use strict';
 
-	const {END_MISMATCH, esc, GLYPH, NODE_H, NOTE_COLOR, NOTE_LINE_H, textW, tr, trunc, TYPES, VIEW_TYPES,
+	const {END_MISMATCH, esc, GLYPH, NODE_H, NOTE_COLOR, NOTE_LINE_H, textW, fitText, tr, TYPES, VIEW_TYPES,
 		VLAN_MISMATCH} = window.LinkLensMapBase;
 	const {hook, st, utilColor} = viewer;
-	const {inkOn, nodeW, noteSize, severity} = scene;
+	const {areaTitle, areaTitleW, inkOn, NODE_TEXT, nodeW, noteSize, severity} = scene;
 
 	// vs: the line in the VLAN shown ('u' / 't' / 'mis', see vlanOfLink()), undefined when no VLAN is shown
 	function linkStyle(l, S, tv, H, vs) {
@@ -57,8 +57,7 @@ window.LinkLensMapShapes = {create: function (viewer, scene) {
 
 	// an area (sel: " sel" when selected); with a link (layout / URL) its title opens it (not while editing)
 	function areaSvg(a, sel) {
-		const link = !!(a.goto || a.url), title = (a.title || tr('Area')) + (link ? ' ↗' : '');
-		const tw = Math.max(60, textW(title, 12) + 28);
+		const link = !!(a.goto || a.url), title = areaTitle(a), tw = areaTitleW(a);
 		return `<g class="pmx-area${sel}" data-kind="area" data-id="${esc(a.id)}"
 					transform="translate(${a.x},${a.y})">
 					<rect class="pmx-area-box" width="${a.w}" height="${a.h}" rx="26" fill="${a.color}" fill-opacity=".14" stroke="${a.color}"/>
@@ -110,8 +109,8 @@ window.LinkLensMapShapes = {create: function (viewer, scene) {
 					<rect class="pmx-box" x="${-w / 2}" y="${-h / 2}" width="${w}" height="${h}" rx="16"/>
 					<circle class="pmx-ico-bg" cx="${-w / 2 + 25}" cy="0" r="16" fill="${col}"/>
 					<g class="pmx-ico" transform="translate(${-w / 2 + 25},0)">${GLYPH[n.type] || GLYPH.other}</g>
-					<text class="pmx-label" x="${-w / 2 + 48}" y="${n.sub ? -2 : 4}">${esc(trunc(n.label, 22))}</text>
-					${n.sub ? `<text class="pmx-sub" x="${-w / 2 + 48}" y="13">${esc(trunc(n.sub, 26))}</text>` : ''}
+					<text class="pmx-label" x="${-w / 2 + 48}" y="${n.sub ? -2 : 4}">${esc(fitText(n.label, 22, 12.5, w - NODE_TEXT))}</text>
+					${n.sub ? `<text class="pmx-sub" x="${-w / 2 + 48}" y="13">${esc(fitText(n.sub, 26, 10, w - NODE_TEXT))}</text>` : ''}
 					${sv ? `<g class="pmx-badge" transform="translate(${w / 2 - 4},${-h / 2 + 2})"><rect x="${-bw / 2}" y="-9" width="${bw}" height="18" rx="9" fill="${sv.color}"/><text y="3.5" fill="${inkOn(sv.color)}">${cnt}</text></g>`
 						: n.problem ? `<circle class="pmx-alert" cx="${w / 2 - 9}" cy="${-h / 2 + 9}" r="6"/>` : ''}
 					${n.isNew ? `<g class="pmx-new" transform="translate(${w / 2 - 8},${-h / 2 - 3}) rotate(10)"><rect x="-18" y="-9" width="36" height="17" rx="8.5"/><text y="3">NEW</text></g>` : ''}

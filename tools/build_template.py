@@ -626,13 +626,18 @@ admin_up = 'last(' + T('linklens.if.admin[{#IFINDEX}]') + ')'
 ctrl = '{$LINKLENS.LINKDOWN.ENABLED:"{#IFNAME}"}'
 # ifOperStatus without a link: down(2), notPresent(6: the module or transceiver was taken out), lowerLayerDown(7)
 NO_LINK = '2,6,7'
+# seconds a status counts as new: the triggers are evaluated when the value arrives. Shorter than any poll interval
+NEW_VALUE = '5s'
 trigger_prototypes = [
     {
         'uuid': uid('tp:linkdown'),
         # a port that had a link (the value before was none of the three) and has none: a change among the three (a
-        # transceiver put into a port without a cable: notPresent -> down) is no new loss of the link
+        # transceiver put into a port without a cable: notPresent -> down) is no new loss of the link. Only a status
+        # that has just arrived counts: an unchanged one is stored once an hour, so after "no shutdown" of a port whose
+        # cable was taken out the value before is still "up", and the admin status alone would raise the trigger
         'expression': (ctrl + '=1 and in(last(' + oper + '),' + NO_LINK + ')=1 and ' + admin_up + '=1'
-                       ' and in(last(' + oper + ',#2),' + NO_LINK + ')=0'),
+                       ' and in(last(' + oper + ',#2),' + NO_LINK + ')=0'
+                       ' and count(' + oper + ',' + NEW_VALUE + ')>0'),
         'recovery_mode': 'RECOVERY_EXPRESSION',
         # also when the port was shut down: its status then stays "down", and the shutdown can reach Zabbix one value
         # after the status
@@ -831,7 +836,7 @@ export = {'zabbix_export': {
                        'budget, Cisco VLANs, '
                        'OSPF / BGP neighbors with walks of their own. '
                        'Requires Zabbix 7.0+ (walk[] item).',
-        'vendor': {'name': 'Kionas Inc.', 'version': '7.0-20'},
+        'vendor': {'name': 'Kionas Inc.', 'version': '7.0-21'},
         'groups': [{'name': 'Templates/LinkLens'}],
         'items': items,
         'discovery_rules': discovery,

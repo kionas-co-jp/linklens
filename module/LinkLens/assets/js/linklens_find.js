@@ -14,7 +14,7 @@ window.LinkLensFind = {create: function (page, face) {
 
 	const {DASH, el, errorDiv, esc, findMsg, findTable, ICON_SEARCH, latestUrl, lookupHtml, orDash,
 		portLink, zbxUrl} = window.LinkLensUtil;
-	const {api, isPro, postForm, PRO_BADGE, render, S, setQuery, tr, updateQueryHint} = page;
+	const {api, isPro, noMatch, postForm, PRO_BADGE, render, S, setQuery, tr, updateQueryHint} = page;
 	const {jumpToHost} = face;
 
 	// ------------------------------------------------------------------ requests and links of the results
@@ -61,6 +61,8 @@ window.LinkLensFind = {create: function (page, face) {
 		S.queryInput = input;
 		const offer = suggestion(form, input), results = lookupPanel(panel, input);
 		S.lookup = () => form.requestSubmit();
+		// other hosts are shown: what was found is of the hosts before, and the text can be looked up again
+		S.resetLookup = () => { results.reset(); offer.done(null); };
 		onSearch(input, (q) => setQuery(q.trim(), true));
 		form.addEventListener('submit', (e) => {
 			e.preventDefault();
@@ -137,6 +139,7 @@ window.LinkLensFind = {create: function (page, face) {
 		return {
 			shown: () => !panel.hidden,
 			hide: () => show(false),
+			reset: () => { show(false); title.innerHTML = ''; finder.find(''); },
 			ask(q) {
 				title.innerHTML = lookupHtml(q);
 				show(true);
@@ -147,6 +150,7 @@ window.LinkLensFind = {create: function (page, face) {
 
 	// keys in the box: the arrow down goes to the suggestion; Escape turns the suggestion down, then closes the results
 	function searchKeys(e, input, offer, results) {
+		if (e.isComposing) return;  // the arrows, Enter and Esc of an input method (its candidates)
 		if (e.key === 'ArrowDown' && offer.shown()) { e.preventDefault(); offer.button.focus(); }
 		else if (e.key === 'Escape' && offer.shown()) { e.preventDefault(); offer.done(input.value.trim()); }
 		else if (e.key === 'Escape' && results.shown()) { e.preventDefault(); results.hide(); }
@@ -178,7 +182,7 @@ window.LinkLensFind = {create: function (page, face) {
 			f.q = q;
 			f.hist = null;
 			hist.innerHTML = '';
-			out.pmSeq = (out.pmSeq || 0) + 1;
+			[out, hist].forEach((box) => { box.pmSeq = (box.pmSeq || 0) + 1; });  // answers on their way: dropped
 			f.res = null;
 			if (f.q === '') { out.innerHTML = ''; return; }
 			findRequest(out, 'find', {q: f.q}, draw);
@@ -250,7 +254,9 @@ window.LinkLensFind = {create: function (page, face) {
 		if (S.find.disc) return;
 		const seq = ++S.seq.disc;
 		const d = await api('discover');
-		if (seq === S.seq.disc) S.find.disc = d;
+		if (seq !== S.seq.disc) return;
+		S.find.disc = d;
+		if (!S.find.adding) S.find.result = '';  // of the hosts added before the list was asked again
 	}
 
 	function renderDiscover(body) {
@@ -268,13 +274,16 @@ window.LinkLensFind = {create: function (page, face) {
 		const canRegister = !!S.cfg.can_edit_hosts;
 		const info = el('div', {class: 'pm-info-bar', hidden: ''}, `<span>${esc(tr('Added to Data collection > Hosts with the status "Disabled" (to monitor a host, set its SNMP credentials or other settings if needed and enable it).'))}</span>`);
 		const out = el('div', {class: 'pm-find-out'}), result = el('div', {class: 'pm-find-result'});
-		const add = addButton(out, result, (rest) => search(rest));
+		result.innerHTML = f.result;
+		const add = addButton(out, (rest) => search(rest));
 		info.appendChild(add.button);
 		// keep: the addresses that stay checked
 		function draw(d, keep = []) {
 			f.disc = sec.pmDrawn = d;
 			info.hidden = !d.rows.some((r) => discoverMatches(r, S.query));
 			out.innerHTML = discoverHtml(d, canRegister, S.query);
+			const none = out.querySelector('.pm-find-none');
+			if (none) none.replaceWith(noMatch(tr('No such devices.')));
 			out.querySelectorAll('input[data-ip]').forEach((c) => {
 				c.checked = keep.includes(c.dataset.ip);
 				c.addEventListener('change', add.sync);
@@ -304,29 +313,36 @@ window.LinkLensFind = {create: function (page, face) {
 	}
 
 	// "Add to Zabbix": the devices checked in the list (out) made hosts, the first REGISTER_MAX of them by one request;
-	// what the server did in result, then done(rest) (rest: the addresses checked that were not sent, for the next
-	// request). {button, sync(): the button works while a device is checked and no request is on its way}
-	function addButton(out, result, done) {
+	// what the server did in .pm-find-result, then done(rest) (rest: the addresses checked that were not sent, for the
+	// next request). {button, sync(): the button works while a device is checked and no request is on its way}. The
+	// view can be drawn again while the request runs (a text typed in the search box): S.find has the result and that
+	// a request runs, for the section and the button there are by then.
+	function addButton(out, done) {
+		const f = S.find;
+		const showResult = (html) => {
+			f.result = html;
+			const box = S.root.querySelector('.pm-find-discover .pm-find-result');
+			if (box) box.innerHTML = html;
+		};
 		const button = el('button', {type: 'button', class: 'pm-btn pm-btn-primary', disabled: ''}, esc(tr('Add to Zabbix')));
 		const checked = () => Array.from(out.querySelectorAll('input[data-ip]:checked')).map((c) => c.dataset.ip);
-		let adding = false;
-		const sync = () => { button.disabled = adding || !checked().length; };
+		const sync = f.syncAdd = () => { button.disabled = f.adding || !checked().length; };
 		button.addEventListener('click', async () => {
 			const ips = checked(), sent = ips.slice(0, REGISTER_MAX);
-			if (adding || !sent.length || !window.confirm(tr('Create {n} hosts in Zabbix?', {n: sent.length}))) return;
-			adding = true;
+			if (f.adding || !sent.length || !window.confirm(tr('Create {n} hosts in Zabbix?', {n: sent.length}))) return;
+			f.adding = true;
 			sync();
-			result.innerHTML = `<div class="pm-dim">${esc(tr('Loading...'))}</div>`;
+			showResult(`<div class="pm-dim">${esc(tr('Loading...'))}</div>`);
 			try {
-				result.innerHTML = registerResultHtml(await registerHosts(sent));
+				showResult(registerResultHtml(await registerHosts(sent)));
 				done(ips.slice(REGISTER_MAX));
 			}
 			catch (e) {
-				result.innerHTML = errorDiv(tr('Error:') + ' ' + e.message);
+				showResult(errorDiv(tr('Error:') + ' ' + e.message));
 			}
 			finally {
-				adding = false;
-				sync();
+				f.adding = false;
+				f.syncAdd();
 			}
 		});
 		return {button, sync};
@@ -339,7 +355,7 @@ window.LinkLensFind = {create: function (page, face) {
 
 	function discoverHtml(d, canRegister, q) {
 		const rows = d.rows.filter((r) => discoverMatches(r, q));
-		if (!rows.length) return findMsg(tr('No such devices.'));
+		if (!rows.length) return '<div class="pm-find-none"></div>';  // noMatch(), by draw()
 		const head = (canRegister ? [''] : []).concat([tr('Management IP'), tr('Name'), tr('Chassis ID'), tr('Capabilities'),
 			tr('System description'), tr('Seen from')]);
 		return (d.truncated ? findMsg(tr('Only the first {n} are shown.', {n: d.rows.length}), true) : '') +

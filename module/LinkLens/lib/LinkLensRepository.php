@@ -46,14 +46,15 @@ class LinkLensRepository {
 	 * VLANs, link aggregation, spanning tree state, speed, duplex and MTU of the remote end of a link (linkDetails()),
 	 * and the name of an interface with an IP address (L3 view).
 	 */
-	private const MATCH_PORT_FIELDS = ['ifindex', 'name', 'descr', 'mac', 'nbrs', 'pvid', 'tagged_vlans', 'lag', 'stp',
-		'speed', 'oper', 'duplex', 'mtu'
+	private const MATCH_PORT_FIELDS = ['ifindex', 'name', 'descr', 'mac', 'show', 'nbrs', 'pvid', 'tagged_vlans', 'lag',
+		'stp', 'speed', 'oper', 'duplex', 'mtu'
 	];
 
 	// ------------------------------------------------------------------ scope and per-host statistics
 
 	/**
-	 * Hosts in scope: monitored hosts with the template (item linklens.ports), sorted by visible name.
+	 * Hosts in scope: monitored hosts with the template (item linklens.ports), sorted by visible name. A host group
+	 * with its subgroups ("Network" with "Network/Tokyo"), as in the filters of Zabbix.
 	 *
 	 * @return array  hostid => ['hostid', 'host', 'name', 'ip', 'maintenance']
 	 */
@@ -64,7 +65,7 @@ class LinkLensRepository {
 			'monitored' => true
 		];
 		if ($groupids) {
-			$options['groupids'] = $groupids;
+			$options['groupids'] = getSubGroups($groupids);
 		}
 		if ($hostids) {
 			$options['hostids'] = $hostids;
@@ -193,12 +194,12 @@ class LinkLensRepository {
 		return $s;
 	}
 
-	/** Chassis ID (lower case) => hostid of the hosts in scope, for neighbor matching of hosts not loaded. */
+	/** Chassis ID (lower case) => [hostid, ...] of the hosts in scope, for neighbor matching of hosts not loaded. */
 	public static function chassisIndex(array $stats): array {
 		$index = [];
 		foreach ($stats as $hostid => $s) {
 			if (($s['chassis_id'] ?? '') !== '') {
-				$index[strtolower($s['chassis_id'])] = (string) $hostid;
+				$index[strtolower($s['chassis_id'])][] = (string) $hostid;
 			}
 		}
 
@@ -802,22 +803,22 @@ class LinkLensRepository {
 	}
 
 	/**
-	 * Neighbor -> Zabbix host: chassis ID (of the hosts loaded and of $chassis: chassis ID => hostid of the whole
-	 * scope), then host name / visible name, then management IP. Sets nbr hostid / host_name / host_tech / node and
-	 * in_scope (the neighbor is a host in $scope: hostid => scope row).
+	 * Neighbor -> Zabbix host: chassis ID (of the hosts loaded and of $chassis: chassisIndex() of the whole scope),
+	 * then host name / visible name, then management IP. Sets nbr hostid / host_name / host_tech / node and in_scope
+	 * (the neighbor is a host in $scope: hostid => scope row).
 	 */
 	public function resolveNeighbors(array &$out_hosts, array $chassis = [], array $scope = []): void {
 		$names = [];
 		$ips = [];
 		foreach ($out_hosts as $host) {
 			$cid = is_array($host['local']) ? ($host['local']['chassis_id'] ?? '') : '';
-			if ($cid !== '') {
-				$chassis[strtolower($cid)] = $host['hostid'];
+			if ($cid !== '' && !in_array((string) $host['hostid'], $chassis[strtolower($cid)] ?? [], true)) {
+				$chassis[strtolower($cid)][] = (string) $host['hostid'];
 			}
 		}
 		foreach (self::neighbors($out_hosts) as [, , $nbr]) {
 			if (($nbr['sysname'] ?? '') !== '') {
-				$names[self::shortName($nbr['sysname'])] = true;
+				$names += array_fill_keys(DeviceNames::searchNames($nbr['sysname']), true);
 			}
 			if (($nbr['mgmt_ip'] ?? '') !== '') {
 				$ips[$nbr['mgmt_ip']] = true;
@@ -869,15 +870,14 @@ class LinkLensRepository {
 	private const NAME_BATCH = 100;
 
 	/**
-	 * Hosts whose host name / visible name is one of $names (shortName(): "sw01" is also "SW01.example.com"):
-	 * [name => hostid, hostid => host]. Searched by the start of the names, NAME_BATCH names at a time and without a
+	 * Hosts whose host name / visible name has one of the short names $names (shortName()):
+	 * [DeviceNames::index(), hostid => host]. Searched by the start of the names, NAME_BATCH names at a time and without a
 	 * limit (a short name can start the names of many hosts: a limit could leave out the host itself); only the hosts
-	 * whose short name is one of $names are kept. The lowest hostid first for the same name. An empty name (the short
+	 * whose short name is one of $names are kept. An empty name (the short
 	 * name of a sysName of blanks or dots only, such as "." sent by any device on a port) is left out: Zabbix ignores an
 	 * empty search, so a host.get with only that one would return every host.
 	 */
 	private static function hostsByName(array $names): array {
-		$by_name = [];
 		$hosts = [];
 		$names = array_values(array_unique(array_filter(array_map('strval', $names), 'strlen')));
 		foreach (array_chunk($names, self::NAME_BATCH) as $chunk) {
@@ -895,43 +895,49 @@ class LinkLensRepository {
 				}
 			}
 		}
-		uksort($hosts, static fn($a, $b): int => (int) $a <=> (int) $b);
-		foreach ($hosts as $f) {
-			foreach ([$f['host'], $f['name']] as $key) {
-				$by_name += [strtolower($key) => $f['hostid']];
-				$by_name += [self::shortName($key) => $f['hostid']];
-			}
-		}
 
-		return [$by_name, $hosts];
+		return [DeviceNames::index($hosts), $hosts];
 	}
 
-	/** Hosts with an interface with one of the IP addresses: ip => hostid (the first interface). */
+	/**
+	 * Hosts with an interface with one of the IP addresses: ip => hostid (the first interface). An address that
+	 * names no device (ipKey()) finds none: a neighbor that announces 127.0.0.1 is not the Zabbix server.
+	 */
 	public static function hostsByIp(array $ips): array {
-		if (!$ips) {
+		$keys = array_filter(array_combine($ips, array_map([self::class, 'ipKey'], $ips)), 'strlen');
+		if (!$keys) {
 			return [];
 		}
-		$by_ip = [];
-		foreach (API::HostInterface()->get(['output' => ['hostid', 'ip'], 'filter' => ['ip' => $ips]]) as $interface) {
-			$by_ip += [$interface['ip'] => $interface['hostid']];
+		$hosts = [];
+		foreach (API::HostInterface()->get(['output' => ['hostid', 'ip'], 'filter' => [
+			'ip' => array_values(array_unique(array_merge(array_map('strval', array_keys($keys)), array_values($keys))))
+		]]) as $interface) {
+			$hosts += [self::ipKey($interface['ip']) => $interface['hostid']];
 		}
 
-		return $by_ip;
+		return array_filter(array_map(static fn(string $key) => $hosts[$key] ?? null, $keys));
+	}
+
+	/**
+	 * What an IP address is compared by: an IPv6 address in its short form ("2001:db8:0:0:0:0:0:1" is
+	 * "2001:db8::1"); '' for one that names no device: not an address, loopback, link-local, multicast, ...
+	 * (Discovery::hostAddress()). As ip_key() of the CLI.
+	 */
+	public static function ipKey(string $ip): string {
+		if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+			return Discovery::hostAddress($ip) ? $ip : '';
+		}
+		$short = inet_ntop(inet_pton($ip));
+
+		return preg_match('/^(::1?$|fe[89ab]|ff)/', $short) ? '' : $short;
 	}
 
 	/**
 	 * Neighbor of host $hostid with its Zabbix host (hostid, host_name, host_tech, node "h:<hostid>", in_scope), or
-	 * with the node id of a neighbor not in Zabbix. $match: [chassis ID => hostid, name => hostid, ip => hostid].
+	 * with the node id of a neighbor not in Zabbix. $match: the arguments of hostOfNeighbor() after the neighbor.
 	 */
 	private static function resolvedNeighbor(array $nbr, $hostid, array $match, array $known, array $in_scope): array {
-		[$chassis, $by_name, $by_ip] = $match;
-		$hid = $chassis[strtolower($nbr['chassis_id'] ?? '')] ?? null;
-		if ($hid === null && ($nbr['sysname'] ?? '') !== '') {
-			$hid = $by_name[strtolower($nbr['sysname'])] ?? ($by_name[self::shortName($nbr['sysname'])] ?? null);
-		}
-		if ($hid === null && ($nbr['mgmt_ip'] ?? '') !== '') {
-			$hid = $by_ip[$nbr['mgmt_ip']] ?? null;
-		}
+		$hid = self::hostOfNeighbor($nbr, ...$match);
 		if ($hid === null || $hid == $hostid) {
 			$nbr['node'] = self::extNodeId($nbr);
 			if ($hid !== null) {
@@ -950,6 +956,26 @@ class LinkLensRepository {
 		$nbr['in_scope'] = array_key_exists($hid, $in_scope);
 
 		return $nbr;
+	}
+
+	/**
+	 * Hostid of the Zabbix host of a neighbor, null: none. By chassis ID ($chassis: chassisIndex()), then host name /
+	 * visible name ($by_name: DeviceNames::index()), then management IP ($by_ip: ip => hostid). A chassis ID that several
+	 * hosts have (a device in Zabbix twice, cloned virtual switches) tells them apart only by the name or the address,
+	 * else it is the host added last (the highest ID).
+	 */
+	public static function hostOfNeighbor(array $nbr, array $chassis, array $by_name, array $by_ip): ?string {
+		$hids = $chassis[strtolower($nbr['chassis_id'] ?? '')] ?? [];
+		if (count($hids) === 1) {
+			return (string) $hids[0];
+		}
+		$found = array_filter([
+			DeviceNames::hostOf($nbr['sysname'] ?? '', $by_name),
+			$by_ip[$nbr['mgmt_ip'] ?? ''] ?? null
+		]);
+		$hid = ($hids ? array_intersect($found, $hids) : $found) ?: ($hids ? [max(array_map('intval', $hids))] : []);
+
+		return $hid ? (string) reset($hid) : null;
 	}
 
 	/** Node id of a neighbor not resolved to a Zabbix host: "x:" + hash of its chassis ID (else of its name). */
@@ -1024,53 +1050,85 @@ class LinkLensRepository {
 		// reverse lookup: the remote port that sees us on $local_port
 		$rp = $rp ?? self::firstPort($index, $index['seen'][(string) $local_host['hostid']] ?? [], [
 			self::norm($local_port['name'] ?? ''), self::norm($local_port['descr'] ?? ''),
-			self::norm($local_port['mac'] ?? '')
+			self::norm($local_port['mac'] ?? ''), '#'.($local_port['ifindex'] ?? '')
 		]);
 		if ($rp !== null) {
 			return $rp;
 		}
 
 		// last resort: a locally assigned port ID that is the remote ifIndex (Junos sends "515" by default)
-		$pid = (string) ($nbr['port_id'] ?? '');
-
-		return ($nbr['port_subtype'] ?? null) == 7 && preg_match('/^\d+$/', $pid)
-			? self::firstPort($index, $index['ifindex'], [$pid])
-			: null;
+		return self::isIfindexId($nbr) ? self::firstPort($index, $index['ifindex'], [(string) $nbr['port_id']]) : null;
 	}
 
 	/**
 	 * What finds a port of $host from what a neighbor says, read once per host instead of a search through its
-	 * ports for every neighbor: 'ports' (the ports in order), and the place in them of the first port by key:
-	 * 'named' (its name, description or MAC address, normalized), 'seen' (hostid of a neighbor it sees => the port ID
-	 * or port description of that neighbor, normalized), 'ifindex'.
+	 * ports for every neighbor: 'ports' (the ports in order), and the place in them of the port by key: 'named' (its
+	 * name, else its description, else its MAC address, normalized), 'seen' (hostid of a neighbor it sees => the port
+	 * ID, else the port description of that neighbor, normalized, else "#" and a port ID that is an ifIndex),
+	 * 'ifindex'. A key of several ports names none of them (uniquePlaces()).
 	 */
 	private static function portIndex(array $host): array {
 		$index = ['ports' => array_values($host['ports']), 'named' => [], 'seen' => [], 'ifindex' => []];
+		$named = [];	// 'name' | 'descr' | 'mac' => key => places
+		$seen = [];		// hostid => 'id' | 'desc' | 'ifindex' => key => places
 		foreach ($index['ports'] as $at => $rp) {
-			foreach ([$rp['name'] ?? '', $rp['descr'] ?? '', $rp['mac'] ?? ''] as $text) {
-				$index['named'] += [self::norm($text) => $at];
+			foreach (['name', 'descr', 'mac'] as $field) {
+				$named[$field][self::norm($rp[$field] ?? '')][] = $at;
 			}
 			foreach ($rp['nbrs'] as $rn) {
 				if (isset($rn['hostid'])) {
-					$seen = (string) $rn['hostid'];
-					$index['seen'][$seen] = ($index['seen'][$seen] ?? [])
-						+ [self::norm($rn['port_id'] ?? '') => $at, self::norm($rn['port_desc'] ?? '') => $at];
+					$id = (string) ($rn['port_id'] ?? '');
+					$hostid = (string) $rn['hostid'];
+					$seen[$hostid]['id'][self::norm($id)][] = $at;
+					$seen[$hostid]['desc'][self::norm($rn['port_desc'] ?? '')][] = $at;
+					if (self::isIfindexId($rn)) {
+						$seen[$hostid]['ifindex']['#'.$id][] = $at;
+					}
 				}
 			}
 			$index['ifindex'] += [(string) ($rp['ifindex'] ?? '') => $at];
+		}
+		$index['named'] = self::uniquePlaces($index['ports'], $named, ['name', 'descr', 'mac']);
+		foreach ($seen as $hostid => $places) {
+			$index['seen'][$hostid] = self::uniquePlaces($index['ports'], $places, ['id', 'desc', 'ifindex']);
 		}
 
 		return $index;
 	}
 
+	/** The port ID of a neighbor is locally assigned and a number: the ifIndex of its port (Junos: "515"). */
+	private static function isIfindexId(array $nbr): bool {
+		return ($nbr['port_subtype'] ?? null) == 7 && preg_match('/^\d+$/D', (string) ($nbr['port_id'] ?? ''));
+	}
+
 	/**
-	 * The port that the first of $keys found in $places (key => place in $index['ports']) names, null: none. The keys
-	 * in their order: a port ID or name before a description, which several ports can have (both members of a stack, a
-	 * link aggregation and its ports).
+	 * The place in $ports by key, of the places by kind of key ($found: kind => key => [place, ...]), a kind named
+	 * earlier in $kinds before a later one. A key of several ports (the MAC address of a whole switch, one description
+	 * on the ports of a link aggregation) is the port shown when only one of them is, else no port: null.
+	 */
+	private static function uniquePlaces(array $ports, array $found, array $kinds): array {
+		$out = [];
+		foreach ($kinds as $kind) {
+			foreach ($found[$kind] ?? [] as $key => $places) {
+				$places = array_values(array_unique($places));
+				$shown = count($places) === 1
+					? $places
+					: array_values(array_filter($places, static fn(int $at): bool => (bool) ($ports[$at]['show'] ?? true)));
+				$out += [$key => count($shown) === 1 ? $shown[0] : null];
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The port that the first of $keys found in $places (key => place in $index['ports'], null: several ports) names,
+	 * null: none. The keys in their order: a port ID or name before a description, which several ports can have (both
+	 * members of a stack, a link aggregation and its ports).
 	 */
 	private static function firstPort(array $index, array $places, array $keys): ?array {
 		foreach ($keys as $key) {
-			if ($key !== '' && array_key_exists($key, $places)) {
+			if ($key !== '' && isset($places[$key])) {
 				return $index['ports'][$places[$key]];
 			}
 		}

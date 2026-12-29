@@ -145,6 +145,14 @@ def check_php_layouts():
         big, dict(fits, custom_nodes=fits['custom_nodes'] + [{'id': 'c:x', 'x': 0, 'y': 0}]),
         dict(fits, areas=[dict(fits['areas'][0], members=fits['areas'][0]['members'] + ['c:1'])]))]
     limits += [['stored', 'L'], save_op(fits, viewer=None, base=0), ['stored', 'L']]
+    # a new layout (base 0) under the name of one that is there: refused; a hidden place of a device from the MAC address
+    # tables gives way when the layout is full, one with a name of its own does not
+    places = {'m:%012x' % i: {'x': i, 'y': 0} for i in range(4998)}
+    named = {'m:ffffffffffff': {'x': 1, 'y': 1, 'label': 'Door'}}
+    full = {'nodes': dict(places, **named, **{'h:10': {'x': 0, 'y': 0}}), 'scope': S1}
+    added = {'nodes': {'h:10': {'x': 5, 'y': 0}, X1: auto, X2: auto}, 'scope': S1}
+    taken = [store, save_op(STORED, viewer=None, base=0), save_op(full, viewer=None, force=True),
+             save_op(added, {'nodes': ['h:10']}), ['stored', 'L']]
     # a metadata line edited by hand: the list gives what the layout itself gives; a file that is no layout is left
     # alone without the lock being taken
     guard = '<?php http_response_code(404); exit; ?>\n'
@@ -153,7 +161,7 @@ def check_php_layouts():
     files = [['write', 'L', text], ['list', ALICE], ['list', ADMIN], ['stored', 'L'],
              ['write', 'junk', guard + '{"nodes": '], ['list', ALICE], ['files']]
 
-    res = php_layouts([back, other_scope, gone, conflict, lying, limits, files])
+    res = php_layouts([back, other_scope, gone, conflict, lying, limits, files, taken])
     if res is None:
         print('PHP layouts: not compared (no php command)')
         return
@@ -208,6 +216,10 @@ def check_php_layouts():
     assert by_admin == listed and listed2 == listed, (by_admin, listed2)
     assert [stored1['updated'], stored1['updated_by'], stored1['owner']] == [7, '', {'userid': '2', 'username': ''}]
     assert len(names) == 2 and '.lock' not in names, names
+
+    _, refused, filled, saved, stored1 = res[7]
+    assert refused == {'error': [409, 'alice']} and 'error' not in filled and 'error' not in saved, (refused, saved)
+    assert stored1['nodes'] == {**named, 'h:10': {'x': 5, 'y': 0}, X1: auto, X2: auto}, len(stored1['nodes'])
     print('PHP layouts: ok')
 
 
@@ -628,7 +640,7 @@ async def main():
         bg = f"{T}.st.layout.background"
         B0 = await pg.evaluate(f"(()=>{{const B={bg}; return [B.x, B.y, B.w, B.h, B.opacity];}})()")
         assert await pg.evaluate(f"{T}.st.sel") == {'kind': 'bg', 'id': 'bg'} and B0[4] == 1 and abs(B0[2] / B0[3] - 2) < 0.01
-        assert all(len(s) < 20000 for s in await pg.evaluate(f"{T}.ed.undo")), 'undo history: image by reference'
+        assert all(len(s) < 20000 for s in await pg.evaluate(f"{T}.ed.undo.map((s) => s.json)")), 'undo history: image by reference'
         await pg.click('.pmx-zoom [data-z=fit]')
         await pg.click('.pmx-zoom [data-z=out]')
         await pg.wait_for_timeout(150)

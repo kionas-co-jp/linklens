@@ -230,7 +230,7 @@ window.LinkLensPanelEdit = (function () {
 		function onKey(e) {
 			if (!E) return;
 			if (e.key === 'Tab') keepFocus(e);
-			if (e.key !== 'Escape') return;
+			if (e.key !== 'Escape' || e.isComposing) return;  // (Esc of an input method: its own)
 			e.stopPropagation();
 			if (E.menu) closePortMenu();
 			else cancel();

@@ -760,7 +760,7 @@ async def layout_saving(pg, T, name):
     await pg.click('.pmx-modal [data-r="1"]')
     await pg.wait_for_timeout(700)
     copy = await pg.evaluate(f"{saves}.slice(-1)[0]")
-    assert [copy[0], copy[1]['scope'], copy[2], copy[3], copy[4]] == ['copy-test', third, 0, True, None], copy[2:]
+    assert [copy[0], copy[1]['scope'], copy[2], copy[3], copy[4]] == ['copy-test', third, 0, False, None], copy[2:]
     # --- more entries than a layout holds: not saved
     count = await pg.evaluate(f"{saves}.length")
     await pg.evaluate(f"(() => {{ const n = {st}.layout.nodes; for (let i = 0; i < 5001; i++) n['x:big' + i] = {{x: i, y: 0}}; }})()")

@@ -32,6 +32,8 @@ window.LinkLensMapEditDialogs = {create: function (editor) {
 			bg.tabIndex = -1;
 			document.body.appendChild(bg);
 			const inp = bg.querySelector('input');
+			// (maxlength does not cut a name proposed)
+			inp.value = [...inp.value].slice(0, core.NAME_MAX).join('').trim();
 			inp.focus();
 			inp.select();
 			const done = (ok) => { const v = inp.value.trim(); bg.remove(); resolve(ok && v ? v : null); };
@@ -40,10 +42,10 @@ window.LinkLensMapEditDialogs = {create: function (editor) {
 				const r = e.target.getAttribute && e.target.getAttribute('data-r');
 				if (r != null) done(r === '1');
 			});
-			// Esc cancels wherever the focus is in the dialog; Enter is OK, but on a button the button itself (and
-			// while a character is being composed it belongs to the input method)
+			// Esc cancels wherever the focus is in the dialog; Enter is OK, but on a button the button itself (while a
+			// character is being composed both belong to the input method)
 			bg.addEventListener('keydown', (e) => {
-				if (e.key === 'Escape') done(false);
+				if (e.key === 'Escape' && !e.isComposing) done(false);
 				else if (e.key === 'Enter' && !e.isComposing && !e.target.closest('button')) done(true);
 				e.stopPropagation();
 			});

@@ -127,7 +127,8 @@
 		// the L3 view is shown: only its positions / bends are edited (no palette, lines, areas, notes, background)
 		const isL3 = () => st.mode === 'l3';
 
-		// Undo / redo history: one per view (physical, L3), layouts as JSON (layoutJson()), newest last. What is undone
+		// Undo / redo history: one per view (physical, L3), steps {json: the layout (layoutJson()), settings: the names
+		// of those of STEP_SETTINGS and the arrangement styles that the step changed}, newest last. What is undone
 		// is what was done in the view shown, so a step never changes the other view behind it: a step restores the
 		// part of the layout that its view edits (restoreView()). ed.undo / ed.redo: those of the view shown.
 		const histories = {l2: {undo: [], redo: []}, l3: {undo: [], redo: []}};
@@ -203,11 +204,11 @@
 		}
 
 		// ------------------------------------------------------------ mutations / history
-		// snap: the layout before the change (layoutJson()); both: a change of both views (a layout imported), a step
+		// json: the layout before the change (layoutJson()); both: a change of both views (a layout imported), a step
 		// of each history
-		function pushUndo(snap, both) {
+		function pushUndo(json, both) {
 			(both ? Object.values(histories) : [viewHistory()]).forEach((h) => {
-				h.undo.push(snap);
+				h.undo.push({json, settings: []});
 				if (h.undo.length > 100) h.undo.shift();
 				h.redo.length = 0;
 			});
@@ -220,24 +221,29 @@
 			const co = coalesceKey && ed.lastCoalesce && ed.lastCoalesce.key === coalesceKey && now - ed.lastCoalesce.t < 1500;
 			if (!co) pushUndo(layoutJson(st.layout), both);
 			ed.lastCoalesce = coalesceKey ? {key: coalesceKey, t: now} : null;
+			const before = Object.assign({}, st.layout.settings);
 			fn();
+			(both ? Object.values(histories) : [viewHistory()]).forEach((h) => {
+				const step = h.undo[h.undo.length - 1];
+				step.settings = STEP_SETTINGS.filter((k) => step.settings.includes(k) || st.layout.settings[k] !== before[k]);
+			});
 			core.draw();
 			core.updateBars();
 		}
 
-		// the settings a step restores, with the arrangement style of its view: those of the edit bar. The display
+		// the settings a step restores when it changed them: those of the edit bar, the arrangement styles. The display
 		// settings (the viewer's "Display" menu changes them without a step) stay as they are.
-		const STEP_SETTINGS = ['snap', 'sketch', 'elbow'];
+		const STEP_SETTINGS = ['snap', 'sketch', 'elbow', 'arrange', 'l3_arrange'];
 
 		/**
-		 * The layout shown with the part that the view shown edits taken from a step of its history (json): the L3
-		 * view its positions and bends, the physical view everything else; of the settings, those of STEP_SETTINGS
-		 * and the arrangement style of the view.
+		 * The layout shown with the part that the view shown edits taken from a step of its history: the L3 view its
+		 * positions and bends, the physical view everything else; of the settings, those the step changed (they are of
+		 * both views: another one can have been changed in the other view since).
 		 */
-		function restoreView(json) {
-			const snap = fromJson(json), L = st.layout;
+		function restoreView(step) {
+			const snap = fromJson(step.json), L = st.layout;
 			const settings = Object.assign({}, L.settings);
-			STEP_SETTINGS.concat(arrangeKey()).forEach((k) => { settings[k] = snap.settings[k]; });
+			step.settings.forEach((k) => { settings[k] = snap.settings[k]; });
 			if (isL3()) Object.assign(L, {l3_nodes: snap.l3_nodes, l3_links: snap.l3_links, settings});
 			else st.layout = Object.assign(snap, {l3_nodes: L.l3_nodes, l3_links: L.l3_links, settings});
 		}
@@ -245,16 +251,18 @@
 		function undo() {
 			const h = viewHistory();
 			if (!h.undo.length) return;
-			h.redo.push(layoutJson(st.layout));
-			restoreView(h.undo.pop());
+			const step = h.undo.pop();
+			h.redo.push({json: layoutJson(st.layout), settings: step.settings});
+			restoreView(step);
 			afterRestore();
 		}
 
 		function redo() {
 			const h = viewHistory();
 			if (!h.redo.length) return;
-			h.undo.push(layoutJson(st.layout));
-			restoreView(h.redo.pop());
+			const step = h.redo.pop();
+			h.undo.push({json: layoutJson(st.layout), settings: step.settings});
+			restoreView(step);
 			afterRestore();
 		}
 
@@ -490,17 +498,26 @@
 			return true;
 		}
 
-		// arrow key: move the selected device(s) / area / note / background image by step px (a line has no place
-		// of its own: no step)
+		// arrow key: move the selected device(s) / area with what moves with it / note / background image by step px,
+		// as a drag does (a line has no place of its own: no step)
 		function nudge(s, key, step) {
 			const dx = key === 'ArrowLeft' ? -step : key === 'ArrowRight' ? step : 0;
 			const dy = key === 'ArrowUp' ? -step : key === 'ArrowDown' ? step : 0;
 			const nodes = pointer.selectedNodes().filter((id) => st.W.nodes[id]);
 			const item = ['area', 'note', 'bg'].includes(s.kind) ? targetOf(s) : null;
 			if (!nodes.length && !item) return;
+			const inside = s.kind === 'area' ? areaContents(item) : {nodes: [], notes: []};
+			const moved = nodes.concat(inside.nodes.map((n) => n.id)).map((id) =>
+				({id, x: st.W.nodes[id].x + dx, y: st.W.nodes[id].y + dy}));
 			mutate(() => {
-				nodes.forEach((id) => setNodePos(id, st.W.nodes[id].x + dx, st.W.nodes[id].y + dy));
-				if (item) { item.x += dx; item.y += dy; }
+				if (s.kind === 'area' && !Array.isArray(item.members)) {  // older area
+					item.members = inside.nodes.concat(inside.notes).map((n) => n.id);
+				}
+				moved.forEach((n) => setNodePos(n.id, n.x, n.y));
+				(item ? inside.notes.concat(item) : []).forEach((o) => { o.x += dx; o.y += dy; });
+				if (isL3()) return;  // no areas in the L3 view
+				if (s.kind === 'note') updateMembership(item.id, item.x, item.y);
+				else if (s.kind !== 'area') moved.forEach((n) => updateMembership(n.id, n.x, n.y));
 			}, 'nudge' + (s.id || s.ids.join(',')));
 		}
 		// unsaved changes (the dot by the layout picker), also after leaving edit mode, on the automatic layout and with
@@ -518,7 +535,7 @@
 		if (window.LinkLensMapPro) {
 			ed.pro = window.LinkLensMapPro.create({core, st, ed, tr, download: dialogs.download,
 				fileName: dialogs.fileName, clone, normalizeLayout, mutate, canEdit, isDirty, toast: dialogs.toast,
-				save: layouts.save, mapImage: png.mapImage, isL3});
+				save: layouts.save, mapImage: png.mapImage, isL3, select: panel.select});
 		}
 
 		return {

@@ -589,7 +589,9 @@ window.LinkLensFace = {create: function (page, table) {
 		// the host is shown whatever the search box had narrowed the tabs to: the box is emptied
 		applyQuery('', false);
 		S.tab = 'face';
-		S.csvMenu = null;	// as a click on the tab: the CSV menu of the port list is not open again later
+		// as a click on the tab: the CSV menu of the port list is not open again later, a dialog of the tab left closed
+		S.csvMenu = null;
+		if (S.pro) S.pro.closeGenerate();
 		updateTabs();
 		const focus = S.face.focus = String(hostid);
 		setStatus(tr('Loading...'));

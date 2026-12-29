@@ -153,7 +153,11 @@ window.LinkLensMapEditToolbar = {create: function (editor, dialogs, png, panel, 
 		'tool-link': () => { setTool(ed.tool === 'link' ? 'select' : 'link'); core.draw(); core.updateBars(); },
 		hidden: (b) => openMenu(b, hiddenList().map((h) => ({
 			label: (tr('Show again:') + ' ') + h.label,
-			run: () => mutate(() => { delete (h.kind === 'node' ? st.layout.nodes : st.layout.links)[h.id].hidden; })
+			run: () => {
+				// (undone with the keyboard while the menu was open: nothing hidden any more)
+				const entry = (h.kind === 'node' ? st.layout.nodes : st.layout.links)[h.id];
+				if (entry && entry.hidden) mutate(() => { delete entry.hidden; });
+			}
 		}))),
 		back: () => goBack(),
 		bg: (b) => openMenu(b, [

@@ -30,8 +30,12 @@ window.LinkLensMapEditPanel = {create: function (editor) {
 			`<button type="button" class="${String(cur) === String(v) ? 'cur' : ''}" data-seg="${v}" data-f="${field}">${t}</button>`).join('') + '</div>';
 	}
 
-	const hostOptions = (cur) => (st.data.hosts || []).map((h) =>
-		`<option value="${esc(h.hostid)}"${String(h.hostid) === String(cur) ? ' selected' : ''}>${esc(h.name)}</option>`).join('');
+	// the hosts of the map; the one chosen (cur) also when it is not one of them (another host group): by its ID
+	function hostOptions(cur) {
+		const hosts = st.data.hosts || [], id = String(cur || '');
+		return (id === '' || hosts.some((h) => String(h.hostid) === id) ? hosts : hosts.concat({hostid: id, name: 'ID ' + id}))
+			.map((h) => `<option value="${esc(h.hostid)}"${String(h.hostid) === id ? ' selected' : ''}>${esc(h.name)}</option>`).join('');
+	}
 
 	// link of a device / area: a saved layout opened from the map (drill-down), or a URL
 	function linkFields(o) {
@@ -168,6 +172,10 @@ window.LinkLensMapEditPanel = {create: function (editor) {
 		p = document.createElement('div');
 		p.className = 'pmx-panel';
 		p.innerHTML = html;
+		// a layout keeps no more of a text: what is typed beyond it would be lost with the next load
+		p.querySelectorAll('input[type=text][data-f], textarea[data-f]').forEach((inp) => {
+			inp.maxLength = inp.dataset.f === 'text' ? core.LONG_TEXT_MAX : inp.dataset.f === 'url' ? core.URL_MAX : core.TEXT_MAX;
+		});
 		st.stage.appendChild(p);
 		p.addEventListener('pointerdown', (e) => e.stopPropagation());
 		p.addEventListener('keydown', (e) => e.stopPropagation());
@@ -229,17 +237,26 @@ window.LinkLensMapEditPanel = {create: function (editor) {
 		else t[f] = v;
 	}
 
+	// the name addItem() gives a device of any type ("Switch 2")
+	const isDefaultName = (label) => Object.values(TYPES).some((t) => {
+		const name = tr(t.label) + ' ';
+		return label.startsWith(name) && /^\d+$/.test(label.slice(name.length));
+	});
+
 	// device added by hand bound to Zabbix host hostid: named after the host unless it was renamed
 	function bindDeviceHost(t, hostid) {
 		t.hostid = hostid || null;
 		const h = (st.data.hosts || []).find((x) => String(x.hostid) === hostid);
-		if (h && (!t.label || /\s\d+$/.test(t.label))) { t.label = h.name; t.sub = h.ip || t.sub; }
+		if (h && (!t.label || isDefaultName(t.label))) { t.label = h.name; t.sub = h.ip || t.sub; }
 	}
 
 	// button a of the panel
 	function onPanelAction(s, a) {
 		if (a === 'del') removeSelected();
-		else if (a === 'straight') mutate(() => { const t = targetOf(s); t.bend = 0; t.shape = 'curve'; });
+		else if (a === 'straight') {
+			mutate(() => { const t = targetOf(s); t.bend = 0; t.shape = 'curve'; });
+			renderPanel();
+		}
 		else if (a === 'adopt' || a === 'release') mutate(() => setAreaMembers(targetOf(s), a === 'adopt'));
 		else if (a === 'reset') {
 			mutate(() => { const t = targetOf(s); delete t.label; delete t.color; delete t.icon; });

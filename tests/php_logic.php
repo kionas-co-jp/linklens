@@ -30,6 +30,7 @@ require $lib.'Vlans.php';
 require $lib.'PortDetails.php';
 require $lib.'Discovery.php';
 require $lib.'LinkLensRepository.php';
+require $lib.'DeviceNames.php';
 require $lib.'Oui.php';
 require $lib.'I18n.php';
 require $lib.'UserError.php';
@@ -162,7 +163,23 @@ echo json_encode((isset($in['neighbors'])
 		array_map('strval', array_keys(LinkLensRepository::mapScope($c[0], $c[1], $c[2]))), $in['map_scopes'] ?? []
 	),
 	'requested' => array_map([Discovery::class, 'requested'], $in['requested'] ?? []),
-	'graphs' => array_map(__NAMESPACE__.'\\graphLinks', $in['graphs'] ?? [])
+	'graphs' => array_map(__NAMESPACE__.'\\graphLinks', $in['graphs'] ?? []),
+	'nbr_hosts' => array_map(static fn(array $c): ?string => LinkLensRepository::hostOfNeighbor(...$c),
+		$in['nbr_hosts'] ?? []
+	),
+	'name_hosts' => array_map(static fn(array $c): ?string => DeviceNames::hostOf($c[0], DeviceNames::index(
+		array_column(array_map(static fn(array $h): array => array_combine(['hostid', 'host', 'name'], $h), $c[1]),
+			null, 'hostid'
+		)
+	)), $in['name_hosts'] ?? []),
+	'ip_keys' => array_map([LinkLensRepository::class, 'ipKey'], $in['ip_keys'] ?? []),
+	'mac_hexes' => array_map([MacTables::class, 'macHex'], $in['mac_hexes'] ?? []),
+	'lag_ports' => EndpointFinder::withMemberNeighbors($in['lag_ports'] ?? []),
+	// no neighbor counted, a neighbor, none of the ports shown but other ports
+	'has_nbrs' => array_map([EndpointFinder::class, 'hasNeighbors'], [
+		['nbrs' => 0, 'rows' => 5, 'rows_all' => 5], ['nbrs' => 1, 'rows' => 5, 'rows_all' => 5],
+		['nbrs' => 0, 'rows' => 5, 'rows_all' => 7]
+	])
 ] + (isset($in['layouts'])
 	? ['layouts' => array_map(__NAMESPACE__.'\\layoutScenario', $in['layouts'])]
 	: []), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), "\n";

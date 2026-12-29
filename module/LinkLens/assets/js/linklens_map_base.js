@@ -151,8 +151,15 @@ window.LinkLensMapBase = (function () {
 		return chars.length > n ? chars.slice(0, n - 1).join('') + '…' : s;
 	}
 
+	// a text of at most n characters that is at most w wide (textW(): full-width characters take more room)
+	function fitText(s, n, px, w) {
+		let t = trunc(s, n);
+		while (n > 1 && textW(t, px) > w) t = trunc(s, --n);
+		return t;
+	}
+
 	return {NS, GRID, NODE_H, ELBOW_GAP, ELBOW_RADIUS, NOTE_COLOR, AREA_COLOR, NOTE_SCALE, NOTE_W, NOTE_PAD_X, NOTE_PAD_Y,
 		NOTE_WRAP, NOTE_LINE_H, NOTE_LINES_MAX, AUTO_NEAR, AUTO_SPARE, CORE_CANDIDATES_MAX, TYPES, GLYPH, VIEW_TYPES,
 		VLAN_MISMATCH, END_MISMATCH, POE_WARN, VLAN_MAX, UTIL_GREEN, UTIL_YELLOW, UTIL_RED, UTIL_STEPS, utilRgb, ICON,
-		CARET, I, zbxMenu, ARRANGE_KEYS, UPSTREAM, uid, maxOf, xmlSafe, tr, injectStyle, esc, textW, trunc};
+		CARET, I, zbxMenu, ARRANGE_KEYS, UPSTREAM, uid, maxOf, xmlSafe, tr, injectStyle, esc, textW, trunc, fitText};
 })();

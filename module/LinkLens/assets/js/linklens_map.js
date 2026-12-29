@@ -40,8 +40,8 @@ window.LinkLensMap = (function () {
 	const {AUTO_NEAR, AUTO_SPARE, CARET, esc, GLYPH, GRID, I, ICON, injectStyle, NODE_H, NOTE_COLOR, NOTE_SCALE, NS, tr,
 		trunc, TYPES, uid, UPSTREAM, UTIL_STEPS, utilRgb, VLAN_MAX, xmlSafe, zbxMenu} = window.LinkLensMapBase;
 	const {geom, inRanges, vlanIds} = window.LinkLensMapGeom;
-	const {AREA_MEMBERS_MAX, cleanUrl, IMAGE_MAX, LIST_ENTRIES_MAX, MAP_ENTRIES_MAX, NAME_MAX, newLayout,
-		normalizeLayout} = window.LinkLensMapLayout;
+	const {AREA_MEMBERS_MAX, cleanUrl, IMAGE_MAX, LIST_ENTRIES_MAX, LONG_TEXT_MAX, MAP_ENTRIES_MAX, NAME_MAX, newLayout,
+		normalizeLayout, TEXT_MAX, URL_MAX} = window.LinkLensMapLayout;
 	const {arrangeLayout, autoType, isInfra, layerGraph} = window.LinkLensMapArrange;
 	const {CSS} = window.LinkLensMapStyle;
 
@@ -175,15 +175,18 @@ window.LinkLensMap = (function () {
 			return vlanNameMap.get(String(v)) || '';
 		}
 
-		// the VLANs of the map: of the switches' ports and of the ends of the lines, sorted
+		// the VLANs of the map: of the switches' ports and of the ends of the lines, sorted. Made once per data: every
+		// frame of a drag asks for them while a VLAN is chosen
+		let vlanList = [], vlanListData = null;
 		function vlanChoices() {
-			const set = new Set(), d = st.data || {};
-			(d.hosts || []).forEach((h) => vlanIds(h.vlans).forEach((v) => set.add(v)));
-			(d.links || []).forEach((l) => {
+			if (vlanListData === st.data) return vlanList;
+			const set = new Set(), d = vlanListData = st.data;
+			((d && d.hosts) || []).forEach((h) => vlanIds(h.vlans).forEach((v) => set.add(v)));
+			((d && d.links) || []).forEach((l) => {
 				[l.a_pvid, l.b_pvid].forEach((v) => { if (v != null) set.add(+v); });
 				[l.a_tagged, l.b_tagged].forEach((t) => vlanIds(t).forEach((v) => set.add(v)));
 			});
-			return [...set].filter((v) => v >= 1 && v <= VLAN_MAX).sort((a, b) => a - b);
+			return (vlanList = [...set].filter((v) => v >= 1 && v <= VLAN_MAX).sort((a, b) => a - b));
 		}
 
 		// an end of a line in VLAN v: 'u' untagged (PVID), 't' tagged, '' not, null not known
@@ -539,7 +542,8 @@ window.LinkLensMap = (function () {
 
 		function zoomAt(mx, my, f) {
 			const v = viewNow();
-			const z = Math.max(0.15, Math.min(4, v.z * f));
+			// (a very large map fitted to the view can be smaller than the usual limit)
+			const z = Math.max(Math.min(0.15, v.z), Math.min(4, v.z * f));
 			st.view = {z, x: mx - (mx - v.x) * z / v.z, y: my - (my - v.y) * z / v.z};
 			st.autoFit = false;
 			applyView();
@@ -566,6 +570,8 @@ window.LinkLensMap = (function () {
 			if (!st.mounted || !st.data) return;
 			const W = scene.world(), L = st.layout, S = L.settings, H = st.ctx.helpers, tv = themeValues();
 			const own = st.mode !== 'l3';  // areas, notes, background: of the physical view
+			// the VLAN highlighted is not on the map any more (new data): all VLANs
+			if (st.vlan != null && !vlanChoices().includes(st.vlan)) st.vlan = null;
 			const V = vlanView(W);
 			const voff = (kind, id) => (!V ? '' : (kind === 'node' ? V.nodes.has(id) : V.links.has(id)) ? '' : ' pmx-voff');
 			st.W = W;
@@ -696,7 +702,8 @@ window.LinkLensMap = (function () {
 			st, tr, NS, GRID, NODE_H, NOTE_COLOR, TYPES, GLYPH, ICON, CARET, CSS, TOKENS, actions, test, esc, trunc,
 			injectStyle, themeValues, newLayout, lineGeom: scene.lineGeom, isElbow: scene.isElbow, normalizeLayout,
 			computeAutoPos, world: scene.world, nodeW: scene.nodeW, noteSize: scene.noteSize, noteRot: shapes.noteRot,
-			NOTE_SCALE, cleanUrl, xmlSafe, uid, IMAGE_MAX, NAME_MAX, MAP_ENTRIES_MAX, LIST_ENTRIES_MAX, AREA_MEMBERS_MAX,
+			NOTE_SCALE, cleanUrl, xmlSafe, uid, IMAGE_MAX, NAME_MAX, TEXT_MAX, LONG_TEXT_MAX, URL_MAX, MAP_ENTRIES_MAX,
+			LIST_ENTRIES_MAX, AREA_MEMBERS_MAX,
 			ensureMac, bbox: scene.bbox, geom,
 			ensureBound: scene.ensureBound, isActive, draw, drawSoon, drawUi, updateBars: toolbar.updateBars, fit,
 			toWorld, viewCenter, inMode, legendHtml: toolbar.legendHtml, bindSearch: toolbar.bindSearch, centerOn,

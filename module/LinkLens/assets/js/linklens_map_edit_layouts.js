@@ -108,7 +108,8 @@ window.LinkLensMapEditLayouts = {create: function (editor, dialogs, panel) {
 			if (name && !unsaved()) await loadLayout(name);
 			return;
 		}
-		if (again ? !mayLeave() : !name) return;
+		// (a first visit: the user can have started on the automatic layout while the list was loaded)
+		if ((!again && !name) || !mayLeave()) return;
 		ed.trail = [];
 		if (name) await loadLayout(name);
 		else showLayout('', core.newLayout(), null);
@@ -122,9 +123,10 @@ window.LinkLensMapEditLayouts = {create: function (editor, dialogs, panel) {
 		else showLayout('', core.newLayout(), null);
 	}
 
-	// keepView: see showLayout()
+	// keepView: see showLayout(). The changes made on the map while the layout is loaded are the user's to discard;
+	// the layout shown, loaded again, does not replace them. Resolves true when the changes were kept instead.
 	async function loadLayout(name, keepView) {
-		const pick = ++ed.pick, hosts = pageHosts();
+		const pick = ++ed.pick, hosts = pageHosts(), before = layoutJson(st.layout);
 		let L;
 		try {
 			L = await ed.api.load(name, hosts.scope);
@@ -134,11 +136,16 @@ window.LinkLensMapEditLayouts = {create: function (editor, dialogs, panel) {
 			L = null;
 			if (ed.pick === pick) toast((tr('Failed to load:') + ' ') + err.message, true);
 		}
-		if (!L || ed.pick !== pick) return;  // not loaded, or another layout was picked meanwhile
+		if (!L || ed.pick !== pick) return false;  // not loaded, or another layout was picked meanwhile
+		if (layoutJson(st.layout) !== before && ((unsaved() && name === ed.current) || !mayLeave())) {
+			core.updateBars();
+			return true;
+		}
 		showLayout(name, normalizeLayout(L), {updated: L.updated, updated_by: L.updated_by},
 			Object.assign({}, hosts, {seen: seenIds(L)}), keepView);
 		core.ensureBound();
 		core.ensureMac();
+		return false;
 	}
 
 	// a device / area linked to a saved layout was clicked: open it (the layout shown is remembered for "back")
@@ -156,8 +163,8 @@ window.LinkLensMapEditLayouts = {create: function (editor, dialogs, panel) {
 		if (!ed.trail.length) return;
 		if (!mayLeave()) return;
 		const name = ed.trail.pop();
-		if (name) await loadLayout(name);
-		else showLayout('', core.newLayout(), null);
+		if (!name) showLayout('', core.newLayout(), null);
+		else if (await loadLayout(name)) ed.trail.push(name);  // the layout shown was kept: "back" as before
 		core.updateBars();
 	}
 
@@ -177,6 +184,7 @@ window.LinkLensMapEditLayouts = {create: function (editor, dialogs, panel) {
 
 	async function saveLayout(asNew, suggest) {
 		let name = ed.current;
+		let confirmed = false;  // the user said to save over the layout of that name
 		if (name && !ownsLayout(name)) asNew = true;     // somebody else's layout: save a copy
 		if (asNew || !name || suggest != null) {
 			name = await ask(asNew ? tr('Save with a new name') : tr('Layout name'), suggest != null ? suggest
@@ -187,8 +195,10 @@ window.LinkLensMapEditLayouts = {create: function (editor, dialogs, panel) {
 				return null;
 			}
 			// an import over the layout shown is confirmed too: the name was proposed, not chosen
-			if (ed.layouts.some((l) => l.name === name) && (name !== ed.current || suggest != null) &&
-				!confirm(tr('"{name}" already exists. Overwrite?', {name}))) return false;
+			if (ed.layouts.some((l) => l.name === name) && (name !== ed.current || suggest != null)) {
+				if (!confirm(tr('"{name}" already exists. Overwrite?', {name}))) return false;
+				confirmed = name !== ed.current;
+			}
 		}
 		snapshotPositions();
 		if (tooLarge(st.layout)) { toast(tr('Layout is too large.'), true); return null; }
@@ -205,7 +215,7 @@ window.LinkLensMapEditLayouts = {create: function (editor, dialogs, panel) {
 		try {
 			let r;
 			try {
-				r = await ed.api.save(name, payload, base, !over, stored.seen);
+				r = await ed.api.save(name, payload, base, confirmed, stored.seen);
 			}
 			catch (err) {
 				if (err.code !== 'conflict') throw err;

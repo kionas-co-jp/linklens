@@ -99,6 +99,7 @@ window.LinkLensMapToolbar = {create: function (viewer, scene, shapes) {
 		q.value = st.query;
 		q.addEventListener('input', () => find(q.value, false));
 		q.addEventListener('keydown', (e) => {
+			if (e.isComposing) return;  // the key belongs to the input method
 			if (e.key === 'Enter') { e.preventDefault(); find(q.value, true, e.shiftKey ? -1 : 1); }
 			else if (e.key === 'Escape') { q.value = ''; find('', false); }
 		});

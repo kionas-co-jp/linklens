@@ -207,12 +207,12 @@ final class EndpointFinder {
 
 	/**
 	 * The LLDP / CDP neighbors the hosts ($hids, of the scope) see, one after another: [hostid, port, neighbor]. The
-	 * hosts whose statistics count no neighbor are not read.
+	 * hosts whose statistics count no neighbor (hasNeighbors()) are not read.
 	 */
 	private function neighbors(array $hids): iterable {
 		$hosts = [];
 		foreach ($hids as $hostid) {
-			if (!array_key_exists($hostid, $this->stats) || (int) ($this->stats[$hostid]['nbrs'] ?? 0) > 0) {
+			if (!array_key_exists($hostid, $this->stats) || self::hasNeighbors($this->stats[$hostid])) {
 				$hosts[$hostid] = $this->scope[$hostid];
 			}
 		}
@@ -226,6 +226,14 @@ final class EndpointFinder {
 				}
 			}
 		}
+	}
+
+	/**
+	 * A host can have LLDP / CDP neighbors by its statistics ($stats: LinkLensRepository::stats()). They count the
+	 * neighbors of the ports shown only: a host with other ports (more rows of all ports) is read too.
+	 */
+	public static function hasNeighbors(array $stats): bool {
+		return (int) ($stats['nbrs'] ?? 0) > 0 || (int) ($stats['rows_all'] ?? 0) > (int) ($stats['rows'] ?? 0);
 	}
 
 	/** The ARP tables of the hosts: MAC address (12 hex digits) => IPv4 address. */
@@ -340,7 +348,7 @@ final class EndpointFinder {
 		$ports = [];
 		foreach (array_chunk($hosts, LinkLensRepository::BATCH, true) as $batch) {
 			foreach ($this->repo->entries($batch, 'none') as $hostid => $entry) {
-				foreach ($entry['ports'] as $port) {
+				foreach (self::withMemberNeighbors($entry['ports']) as $port) {
 					if (isset($wanted[$hostid][(int) $port['ifindex']])) {
 						$ports[$hostid][(int) $port['ifindex']] = $port;
 					}
@@ -349,6 +357,23 @@ final class EndpointFinder {
 		}
 
 		return $ports;
+	}
+
+	/**
+	 * The ports, a link aggregation with the neighbors of its ports too: a switch learns the addresses on the link
+	 * aggregation, LLDP / CDP runs on its ports.
+	 */
+	public static function withMemberNeighbors(array $ports): array {
+		$members = [];	// name of a link aggregation => neighbors of its ports
+		foreach ($ports as $port) {
+			if (($port['lag'] ?? '') !== '' && ($port['nbrs'] ?? [])) {
+				$members[$port['lag']] = array_merge($members[$port['lag']] ?? [], $port['nbrs']);
+			}
+		}
+
+		return array_map(static fn(array $port): array => isset($members[$port['name'] ?? ''])
+			? ['nbrs' => array_merge($port['nbrs'] ?? [], $members[$port['name']])] + $port
+			: $port, $ports);
 	}
 
 	/**

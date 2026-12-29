@@ -463,7 +463,8 @@ class LayoutStore {
 		if (!$this->mayChange($name, $current, $user)) {
 			throw self::forbidden($current ?? []);
 		}
-		if ($current !== null && !$force && $base_updated > 0 && (int) ($current['updated'] ?? 0) !== $base_updated) {
+		// ($base_updated 0: a new layout for the browser, made by someone else meanwhile)
+		if ($current !== null && !$force && (int) ($current['updated'] ?? 0) !== $base_updated) {
 			throw new UserError((string) ($current['updated_by'] ?? ''), UserError::CONFLICT);
 		}
 	}

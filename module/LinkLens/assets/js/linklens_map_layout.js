@@ -179,5 +179,5 @@ window.LinkLensMapLayout = (function () {
 		return L;
 	}
 
-	return {newLayout, IMAGE_MAX, NAME_MAX, MAP_ENTRIES_MAX, LIST_ENTRIES_MAX, AREA_MEMBERS_MAX, cleanUrl, normalizeLayout};
+	return {newLayout, IMAGE_MAX, NAME_MAX, TEXT_MAX, LONG_TEXT_MAX, URL_MAX, MAP_ENTRIES_MAX, LIST_ENTRIES_MAX, AREA_MEMBERS_MAX, cleanUrl, normalizeLayout};
 })();

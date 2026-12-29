@@ -1,8 +1,49 @@
 # Changelog
 
-## 1.5.3 (template 7.0-20)
+## 1.5.3 (template 7.0-21)
 
 Import the new template after updating the module.
+
+Fixes in the download since 2026-12-29 (template 7.0-21, 7.0-20 before):
+
+- Neighbors and links (module and CLI): a neighbor is no longer taken for a Zabbix host because of a loopback or
+  link-local address it announces; of several hosts with one chassis ID, the one with its name or address is taken; IPv6
+  addresses match however they are written. A link ends at the right port when the neighbor sends its ifIndex as the
+  port ID, and at no port when several ports of the host fit.
+- Neighbors: a neighbor whose name differs from that of a Zabbix host in the domain part ("sw01.osaka", "sw01.tokyo")
+  is another device; "sw01" and "sw01.tokyo" are still "sw01.tokyo.example.com" when only one host fits. A device that
+  announces another domain part than its name in Zabbix has is found by its chassis ID or management IP address. The
+  serial number that Cisco NX-OS adds to its name in CDP ("sw01(FOC1234ABCD)") is ignored.
+- Search: a device behind a link aggregation whose LLDP / CDP neighbor is on a member port only is no longer shown as
+  connected to the aggregation between two switches (search, location history, unused ports).
+- Host groups: a host group chosen on the page or given to the CLI (`-g`) takes its subgroups along ("Network" with
+  "Network/Tokyo"), as in the filters of Zabbix.
+- Port list: the column "Status" is sorted by the status it shows (an admin-down port was sorted as a port that is
+  down).
+- Map editor: a double-click on a device, area or note goes to its name field. The arrow keys move an area with the
+  devices and notes in it. Undo in one view (physical, L3) no longer takes back a setting changed in the other one. A
+  device bound to a host keeps a name you gave it that ends with a number ("Rack 12"). Long names in full-width letters
+  stay inside their box. Changes made while another layout is loaded are asked for before they are lost.
+- Map layouts: a new layout under a name that someone else used in the meantime is not written over theirs; you are
+  asked first. The page no longer fails to load a layout with several hundred hosts chosen. A layout that is full of the
+  places of devices that were once connected can be saved again. A Super admin keeps the settings of a device whose host
+  was deleted.
+- Page: Esc, Enter and the arrow keys that belong to an input method (Japanese, Chinese, Korean) no longer close the
+  search results or a dialog. A date typed in the change history is used when it is complete, not at every digit. A text
+  selected to be copied and the control in use stay over the automatic refresh. The error of an old request no longer
+  covers newer data, and choosing other hosts clears the results of the search.
+- Template: a change of the neighbors of a port with a long list of them (more than 255 characters) is recorded, also
+  when it is at the end of the list. A port whose switch reports no PVID shows the one VLAN it sends untagged.
+- Template, trigger "Link down": no longer raised by `no shutdown` on a port whose cable was taken out while it was shut
+  down. The triggers of the ports take the change over within an hour after the import.
+- CSV comparison (LinkLens Pro, the page and the CLI `diff`): several ports of a device with the same name are paired by
+  ifIndex. The CLI skips empty lines and says when a file is no LinkLens CSV.
+- CLI `netbox` (Pro): connections through patch panels are compared, and devices whose names differ only in the domain
+  part ("sw1.tokyo", "sw1.osaka") are told apart.
+- Zabbix map generation (LinkLens Pro): two scopes whose long names begin alike get a map each in the CLI too.
+- `install.sh`: the container of the Zabbix web service (scheduled reports) is no longer taken for a frontend.
+- `linklens_snmpdump.sh`: works at the first use of the Net-SNMP commands by a user.
+- Docker demo: after `demo reset --all` the cables stay plugged in when the container is started again.
 
 New:
 

@@ -265,9 +265,13 @@ window.LinkLensMapEditPointer = {create: function (editor, dialogs, panel) {
 			const p = core.toWorld(e);
 			addItem(v.slice(4), p.x, p.y);
 		});
-		// double-click: rename (focus the name / title / text field of the panel)
-		st.svg.addEventListener('dblclick', (e) => {
-			if (!ed.edit || !(e.target.closest && e.target.closest('[data-kind]'))) return;
+		// double-click: rename (focus the name / title / text field of the panel). At the second release: what is pressed
+		// is drawn again, so there is no "dblclick"; and the event goes to the svg (pointer capture), not to what is
+		// under the pointer
+		st.svg.addEventListener('mouseup', (e) => {
+			if (e.button !== 0 || e.detail !== 2) return;
+			const el = document.elementFromPoint(e.clientX, e.clientY);
+			if (!ed.edit || !(el && el.closest && el.closest('[data-kind]'))) return;
 			const inp = st.root.querySelector('.pmx-panel [data-f=label], .pmx-panel [data-f=title], .pmx-panel [data-f=text]');
 			if (inp) { inp.focus(); inp.select && inp.select(); }
 		});

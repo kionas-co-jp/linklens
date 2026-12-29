@@ -218,6 +218,15 @@ function trunc(s, n) { s = String(s || ''); return s.length > n ? head(s, n) + '
 // must not make the port table too large to be stored (Zabbix keeps at most 65,535 bytes of a text value).
 var NBR_MAX = 32, TEXT_MAX = 255;
 function cut(s) { s = String(s || ''); return s.length > TEXT_MAX ? head(s, TEXT_MAX) : s; }
+// The item "Neighbor" (linklens.nbr) holds TEXT_MAX characters: a longer label ends with a number made from the whole
+// of it, so that a change after the cut is still a change of the value (template 7.0-21)
+function nbrLabel(labels) {
+    var s = labels.join(', '), h = 0;
+    if (s.length <= TEXT_MAX) { return s; }
+    for (var i = 0; i < s.length; i++) { h = (h * 31 + s.charCodeAt(i)) % 4294967296; }
+    var tail = '... #' + ('0000000' + h.toString(16)).slice(-8);
+    return head(s, TEXT_MAX - tail.length) + tail;
+}
 // Where the text in parentheses at the end of s starts ("core-sw01(FDO21120U8N)", white space may follow it): the
 // first "(" with no character of `stops` between it and the ")" at the end; -1 when s does not end so. Read once from
 // the end: a regular expression starts again at every "(" of a device ID made of them.
@@ -395,7 +404,8 @@ function addTaggedVlan(vl) {
 // A PVID that is no VLAN of the port, or 1 on a port that sends VLAN 1 tagged, on a port that sends one VLAN untagged:
 // that VLAN (Cisco Small Business, Catalyst 1200 / 1300: dot1qPvid 1 on the access ports of other VLANs and on the
 // trunks with another native VLAN; template 7.0-17). Not a PVID of a VLAN the port sends tagged, other than 1 (BUFFALO
-// BS-MS2008P: the PVID 300 of a port in VLAN 300 that is marked untagged in VLAN 1).
+// BS-MS2008P: the PVID 300 of a port in VLAN 300 that is marked untagged in VLAN 1). A port without a dot1qPvid: the one
+// VLAN it sends untagged (template 7.0-21).
 function fixPvid(lists) {
     var egress = {}, untagged = {}, v, j;
     for (v = 0; v < lists.length; v++) {
@@ -413,7 +423,7 @@ function fixPvid(lists) {
     }
     for (var bp in bpPort) {
         var p = bpPort[bp], u = untagged[bp] || [];
-        if (p.pvid !== null && u.length === 1 && u[0] !== p.pvid && (p.pvid === 1 || !sends(bp, p.pvid))) {
+        if (u.length === 1 && u[0] !== p.pvid && (p.pvid === null || p.pvid === 1 || !sends(bp, p.pvid))) {
             p.pvid = u[0];
         }
     }
@@ -680,7 +690,7 @@ for (var pk in ports) {
         var nb = P.nbrs[w];
         labels.push((nb.sysname || nb.chassis_id) + ' (' + (nb.port_desc && nb.port_subtype === 3 ? nb.port_desc : nb.port_id) + ')');
     }
-    P.nbr_label = labels.join(', ');
+    P.nbr_label = nbrLabel(labels);
     list.push(P);
 }
 list.sort(natCmp);

@@ -208,7 +208,9 @@ large() {
 
 # sysObjectID: the maker of the device (1.3.6.1.4.1.<maker>...); no answer: nothing more to ask
 progress "$TARGET: sysObjectID"
-OBJ=$(snmpbulkwalk "$@" -m '' -On -Ov "$TARGET" 1.3.6.1.2.1.1.2 2>&1 | head -n 1)
+# ("Created directory: ...": what Net-SNMP writes at its first run by a user)
+OBJ=$(snmpbulkwalk "$@" -m '' -On -Ov "$TARGET" 1.3.6.1.2.1.1.2 2>&1 |
+    grep -v '^Created directory' | head -n 1)
 case "$OBJ" in
     *OID:*) ;;
     *)

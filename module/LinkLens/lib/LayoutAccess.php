@@ -235,14 +235,14 @@ class LayoutAccess {
 
 	/**
 	 * What the current user can see (Access), as shownTo() and LayoutStore::save() take it:
-	 * 'readable' => fn(array $hostids): array  the hostids they can read,
+	 * 'readable' => fn(array $hostids): array  the hostids they can read (Access::layoutHosts()),
 	 * 'neighbors' => fn(array $scope, bool $mac): array  the devices not in Zabbix on the map of the hosts $scope
 	 *     (['groupids' => [..], 'hostids' => [..]]; $mac: with those from the MAC address tables), node id => true,
 	 * 'subnets' => fn(array $scope): array  the subnets of the L3 view there, "<network>/<length>" => true.
 	 */
 	public static function viewer(): array {
 		return [
-			'readable' => [Access::class, 'readableHosts'],
+			'readable' => [Access::class, 'layoutHosts'],
 			'neighbors' => static fn(array $scope, bool $mac): array =>
 				Access::visibleNeighbors($scope['groupids'], $scope['hostids'], $mac),
 			'subnets' => static fn(array $scope): array => Access::visibleSubnets($scope['groupids'], $scope['hostids'])
@@ -372,6 +372,9 @@ class LayoutAccess {
 				$shown = self::onlySeen($shown, $seen);
 			}
 			$merged = self::withHiddenMembers(self::withHiddenEntries($writable, $current, $shown), $current, $shown);
+			if (LayoutSanitizer::exceedsLimits($merged)) {
+				$merged['nodes'] = self::withoutOldPlaces($merged['nodes'], $writable['nodes']);
+			}
 			self::assertFits($merged);
 		}
 
@@ -401,6 +404,15 @@ class LayoutAccess {
 		}
 
 		return $incoming;
+	}
+
+	/**
+	 * The entries $nodes without those not in $keep that are only the place of a device from the MAC address tables:
+	 * every device that was ever connected leaves one, and the user who saves cannot delete what they are not shown.
+	 */
+	private static function withoutOldPlaces(array $nodes, array $keep): array {
+		return array_filter($nodes, static fn(array $entry, $id): bool => strncmp((string) $id, 'm:', 2) !== 0
+			|| array_key_exists($id, $keep) || array_diff_key($entry, ['x' => 0, 'y' => 0]) !== [], ARRAY_FILTER_USE_BOTH);
 	}
 
 	/** $incoming with the area members of $current that are not in $shown: members of the same area, when it is kept. */

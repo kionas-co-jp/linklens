@@ -25,6 +25,15 @@ class Access {
 		return CWebUser::isGuest();
 	}
 
+	/**
+	 * Hostids (of $hostids) whose entries of a layout the current user may see: the hosts they can read, for a Super
+	 * admin every one. Zabbix tells a host that was deleted from one the user cannot read for nobody else, and a device
+	 * drawn by hand stays on the map when the host it was bound to is deleted.
+	 */
+	public static function layoutHosts(array $hostids): array {
+		return self::user()['super'] ? array_map('strval', array_values($hostids)) : self::readableHosts($hostids);
+	}
+
 	/** Hostids (of $hostids) the current user can read; API::Host()->get applies the user's permissions. */
 	public static function readableHosts(array $hostids): array {
 		if (!$hostids) {

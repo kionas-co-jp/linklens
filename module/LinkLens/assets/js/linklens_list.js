@@ -11,7 +11,7 @@ window.LinkLensList = {create: function (page, table) {
 	'use strict';
 
 	const {detailBadges, detailText, el, esc, fmtBps, fmtPct, fmtPoe, fmtSpeed, hostName, latestUrl, natCmp,
-		portState, portUtil, statusText, utilBar, vlanList} = window.LinkLensUtil;
+		portState, portUtil, utilBar, vlanList} = window.LinkLensUtil;
 	const {api, isPro, LIST_PAGE_SIZES, noMatch, PRO_BADGE, proNotice, reloadView, S, tr} = page;
 	const {pagedArea} = table;
 
@@ -70,7 +70,7 @@ window.LinkLensList = {create: function (page, table) {
 
 	function sortValue(r, key) {
 		const n = r.nbr || {};
-		return {oper: statusText(r.oper), tagged_vlans: vlanList(r.tagged_vlans), nbr_sysname: n.sysname,
+		return {oper: portState(r), tagged_vlans: vlanList(r.tagged_vlans), nbr_sysname: n.sysname,
 			nbr_port_id: n.port_id, nbr_mgmt_ip: n.mgmt_ip, nbr_zabbix_host: n.host_name,
 			details: detailText(r)}[key] ?? r[key] ?? '';
 	}

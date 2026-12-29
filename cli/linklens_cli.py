@@ -33,6 +33,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import stat
 import sys
 import tempfile
@@ -381,6 +382,87 @@ def short_name(s):
     return s.split('.')[0]
 
 
+# the serial number NX-OS writes after the name it announces with CDP: "sw01.example.com(FOC1234ABCD)"
+SERIAL_SUFFIX = re.compile(r'(?<=\S)\([0-9a-z]+\)$')
+
+
+def _full_name(s):
+    return str(s or '').strip().lower().rstrip('.')
+
+
+def _has_domain(name):
+    return short_name(name) != name
+
+
+def _announced_names(sysname):
+    """The name a neighbor announces, and without the serial number of NX-OS."""
+    name = _full_name(sysname)
+    return [n for n in dict.fromkeys((name, SERIAL_SUFFIX.sub('', name))) if n]
+
+
+def _name_starts(name):
+    """The shorter forms of a name with a domain part, the longest first: "sw01.tokyo" and "sw01" of
+    "sw01.tokyo.lan"."""
+    parts = name.split('.') if _has_domain(name) else []
+    return ['.'.join(parts[:n]) for n in range(len(parts) - 1, 0, -1)]
+
+
+def host_name_keys(names):
+    """The keys of a host by its names: each name in lower case; "sw01.tokyo." and "sw01." (a neighbor that announces
+    only the start of the name) of "sw01.tokyo.lan"; ".sw01" (a neighbor with any domain part) of a name without one,
+    unless another name of the host tells its domain part. So "sw01" is also "SW01.example.com", and "sw01.tokyo" is
+    not "sw01.osaka". As DeviceNames::hostKeys()."""
+    full = [n for n in map(_full_name, names) if n]
+    with_domain = {short_name(n) for n in full if _has_domain(n)}
+    keys = []
+    for name in full:
+        keys += [name] + [start + '.' for start in _name_starts(name)]
+        if not _has_domain(name) and name not in with_domain:
+            keys.append('.' + name)
+    return list(dict.fromkeys(keys))
+
+
+def neighbor_name_keys(sysname):
+    """The keys a neighbor is searched by among those of the hosts (host_name_keys()), the whole name first."""
+    names = _announced_names(sysname)
+    keys = names + [n + '.' for n in names]
+    for name in filter(_has_domain, names):
+        keys += _name_starts(name)[:-1] + ['.' + short_name(name)]
+    return keys
+
+
+def index_host_names(hosts):
+    """{key: hostid} of the hosts (rows with hostid, host, name), the lowest hostid first; None for a key "sw01." of
+    hosts with different names: a neighbor "sw01" can be any of them. As DeviceNames::index()."""
+    index = {}
+    for f in sorted(hosts, key=lambda h: int(h['hostid'])):
+        names = [f['host'], f['name']]
+        for key in host_name_keys(names):
+            if key not in index:
+                index[key] = f['hostid']
+            elif key.endswith('.') and not (index[key] and any(  # not a device that is in Zabbix twice
+                    _has_domain(n) and index.get(n) == index[key] for n in map(_full_name, names))):
+                index[key] = None
+    return index
+
+
+def host_by_name(sysname, index):
+    """Hostid of the host of a neighbor by its name (index: index_host_names()), None: none."""
+    return next((index[k] for k in neighbor_name_keys(sysname) if index.get(k)), None)
+
+
+def nat_key(s):
+    """Natural sort key: "Gi1/0/10" after "Gi1/0/9". The digits are 0-9 only: "²" is one for str.isdigit(), not for
+    int()."""
+    return [(0, int(t), '') if '0' <= t[0] <= '9' else (1, 0, t) for t in re.findall(r'[0-9]+|[^0-9]+', str(s))]
+
+
+def nat_key_nocase(s):
+    """nat_key() without the case of a-z (the order of strnatcasecmp() of PHP, which the page sorts hosts and ports
+    by)."""
+    return nat_key(re.sub('[a-z]+', lambda m: m.group().upper(), str(s)))
+
+
 def fnum(v):
     try:
         return float(v)
@@ -572,7 +654,7 @@ class LinkLensRepository:
         details = port_details(self.api, sorted(tables, key=int))
 
         out_hosts = {}
-        for it in sorted(port_items, key=lambda i: hosts.get(i['hostid'], {}).get('name', '').lower()):
+        for it in sorted(port_items, key=lambda i: nat_key_nocase(hosts.get(i['hostid'], {}).get('name', ''))):
             h = hosts.get(it['hostid'])
             if h:
                 out_hosts[h['hostid']] = self._host_entry(h, tables.get(h['hostid']), mindex.get(h['hostid'], {}),
@@ -759,9 +841,11 @@ class LinkLensRepository:
         """Neighbor -> Zabbix host: chassis ID of the hosts loaded, then host name / visible name, then management IP
         (LinkLensRepository::resolveNeighbors()). Sets hostid / host_name / host_tech / node of each neighbor; "self"
         of a neighbor that is the host of the port itself (it stays a device not in Zabbix on the map)."""
-        chassis = {h['local']['chassis_id'].lower(): h['hostid'] for h in out_hosts.values()
-                   if (h.get('local') or {}).get('chassis_id')}
-        names = {short_name(n['sysname']) for _, _, n in _neighbors(out_hosts) if n.get('sysname')}
+        chassis = {}
+        for h in out_hosts.values():
+            if (h.get('local') or {}).get('chassis_id'):
+                chassis.setdefault(h['local']['chassis_id'].lower(), []).append(h['hostid'])
+        names = {short_name(s) for _, _, n in _neighbors(out_hosts) for s in _announced_names(n.get('sysname'))}
         ips = {n['mgmt_ip'] for _, _, n in _neighbors(out_hosts) if n.get('mgmt_ip')}
         by_name, extra_hosts = self._hosts_by_name(names)
         by_ip = self._hosts_by_ip(ips)
@@ -784,13 +868,13 @@ class LinkLensRepository:
                 n['node'] = ext_node_id(n)
 
     def _hosts_by_name(self, names):
-        """Hosts whose host name / visible name is one of names (short_name(): "sw01" is also "SW01.example.com"):
-        ({name: hostid}, {hostid: host}). Searched by the start of the names, NAME_BATCH names at a time and without
+        """Hosts whose host name / visible name has one of the short names (short_name()):
+        (index_host_names(), {hostid: host}). Searched by the start of the names, NAME_BATCH names at a time and without
         a limit (a short name can start the names of many hosts); only the hosts whose short name is one of names are
-        kept. The lowest hostid first for the same name. An empty name (sysName of blanks or dots only, such as ".")
+        kept. An empty name (sysName of blanks or dots only, such as ".")
         is left out: Zabbix ignores an empty search, so a host.get with only that one would return every host. As
         LinkLensRepository::hostsByName()."""
-        by_name, hosts = {}, {}
+        hosts = {}
         names = sorted(n for n in set(names) if n)
         for k in range(0, len(names), NAME_BATCH):
             chunk = names[k:k + NAME_BATCH]
@@ -800,19 +884,19 @@ class LinkLensRepository:
                     'startSearch': True, 'searchByAny': True, 'sortfield': 'hostid'}):
                 if short_name(f['host']) in wanted or short_name(f['name']) in wanted:
                     hosts[f['hostid']] = f
-        for f in sorted(hosts.values(), key=lambda h: int(h['hostid'])):
-            for key in (f['host'], f['name']):
-                by_name.setdefault(key.lower(), f['hostid'])
-                by_name.setdefault(short_name(key), f['hostid'])
-        return by_name, hosts
+        return index_host_names(hosts.values()), hosts
 
     def _hosts_by_ip(self, ips):
-        """Hosts with an interface with one of the IP addresses: {ip: hostid} (the first interface)."""
-        by_ip = {}
-        if ips:
-            for i in self.api.call('hostinterface.get', {'output': ['hostid', 'ip'], 'filter': {'ip': sorted(ips)}}):
-                by_ip.setdefault(i['ip'], i['hostid'])
-        return by_ip
+        """Hosts with an interface with one of the IP addresses: {ip: hostid} (the first interface). An address that
+        names no device (ip_key()) finds none: a neighbor that announces 127.0.0.1 is not the Zabbix server. As
+        LinkLensRepository::hostsByIp()."""
+        keys = {ip: ip_key(ip) for ip in ips if ip_key(ip)}
+        hosts = {}
+        if keys:
+            for i in self.api.call('hostinterface.get', {
+                    'output': ['hostid', 'ip'], 'filter': {'ip': sorted(set(keys) | set(keys.values()))}}):
+                hosts.setdefault(ip_key(i['ip']), i['hostid'])
+        return {ip: hosts[key] for ip, key in keys.items() if key in hosts}
 
     @staticmethod
     def _find_remote_port(out_hosts, local_host, local_port, n, indexes):
@@ -829,14 +913,12 @@ class LinkLensRepository:
         rp = _first_port(index, index['named'], (norm(n.get('port_id')), norm(n.get('port_desc'))))
         if rp is None:  # reverse: the remote port that sees us on local_port
             rp = _first_port(index, index['seen'].get(local_host['hostid'], {}), (
-                norm(local_port.get('name')), norm(local_port.get('descr')), norm(local_port.get('mac'))))
+                norm(local_port.get('name')), norm(local_port.get('descr')), norm(local_port.get('mac')),
+                '#%s' % local_port.get('ifindex')))
         if rp is not None:
             return rp
         # last resort: a locally assigned port ID that is the remote ifIndex (Junos sends "515" by default)
-        pid = str(n.get('port_id') or '')
-        if n.get('port_subtype') == 7 and re.fullmatch(r'[0-9]+', pid):
-            return _first_port(index, index['ifindex'], (pid,))
-        return None
+        return _first_port(index, index['ifindex'], (str(n['port_id']),)) if _is_ifindex_id(n) else None
 
     def _build_graph(self, out_hosts):
         """Nodes (hosts and their neighbors) and links (one per pair of ports, either way round) of the map."""
@@ -861,27 +943,52 @@ class LinkLensRepository:
 
 def _port_index(host):
     """What finds a port of host from what a neighbor says, read once per host instead of a search through its ports
-    for every neighbor: 'ports' (the ports in order), and the place in them of the first port by key: 'named' (its
-    name, description or MAC address, normalized), 'seen' (hostid of a neighbor it sees: the port ID or port
-    description of that neighbor, normalized), 'ifindex'. As LinkLensRepository::portIndex()."""
-    index = {'ports': host['ports'], 'named': {}, 'seen': {}, 'ifindex': {}}
-    for at, rp in enumerate(host['ports']):
-        for text in (rp.get('name'), rp.get('descr'), rp.get('mac')):
-            index['named'].setdefault(norm(text), at)
+    for every neighbor: 'ports' (the ports in order), and the place in them of the port by key: 'named' (its name,
+    else its description, else its MAC address, normalized), 'seen' (hostid of a neighbor it sees: the port ID, else
+    the port description of that neighbor, normalized, else "#" and a port ID that is an ifIndex), 'ifindex'. A key of
+    several ports names none of them (_unique_places()). As LinkLensRepository::portIndex()."""
+    ports = host['ports']
+    named = ({}, {}, {})  # by name, description, MAC address: {key: places}
+    seen, ifindex = {}, {}
+    for at, rp in enumerate(ports):
+        for places, field in zip(named, ('name', 'descr', 'mac')):
+            places.setdefault(norm(rp.get(field)), []).append(at)
         for rn in rp.get('nbrs', []):
-            seen = index['seen'].setdefault(rn.get('hostid'), {})
-            seen.setdefault(norm(rn.get('port_id')), at)
-            seen.setdefault(norm(rn.get('port_desc')), at)
-        index['ifindex'].setdefault(str(rp.get('ifindex')), at)
-    return index
+            by_id, by_desc, by_ifindex = seen.setdefault(rn.get('hostid'), ({}, {}, {}))
+            by_id.setdefault(norm(rn.get('port_id')), []).append(at)
+            by_desc.setdefault(norm(rn.get('port_desc')), []).append(at)
+            if _is_ifindex_id(rn):
+                by_ifindex.setdefault('#%s' % rn['port_id'], []).append(at)
+        ifindex.setdefault(str(rp.get('ifindex')), at)
+    return {'ports': ports, 'named': _unique_places(ports, named), 'ifindex': ifindex,
+            'seen': {hid: _unique_places(ports, found) for hid, found in seen.items()}}
+
+
+def _is_ifindex_id(n):
+    """The port ID of a neighbor is locally assigned and a number: the ifIndex of its port (Junos: "515")."""
+    return n.get('port_subtype') == 7 and re.fullmatch(r'[0-9]+', str(n.get('port_id') or '')) is not None
+
+
+def _unique_places(ports, found):
+    """The place in ports by key, of the places by kind of key (found: [{key: [place, ...]}, ...]), an earlier kind
+    before a later one. A key of several ports (the MAC address of a whole switch, one description on the ports of a
+    link aggregation) is the port shown when only one of them is, else no port: None. As
+    LinkLensRepository::uniquePlaces()."""
+    out = {}
+    for by_key in found:
+        for key, places in by_key.items():
+            places = sorted(set(places))
+            shown = places if len(places) == 1 else [at for at in places if ports[at].get('show', 1)]
+            out.setdefault(key, shown[0] if len(shown) == 1 else None)
+    return out
 
 
 def _first_port(index, places, keys):
-    """The port that the first of keys found in places (key: place in index['ports']) names, None: none. The keys in
-    their order: a port ID or name before a description, which several ports can have (both members of a stack, a link
-    aggregation and its ports)."""
+    """The port that the first of keys found in places (key: place in index['ports'], None: several ports) names,
+    None: none. The keys in their order: a port ID or name before a description, which several ports can have (both
+    members of a stack, a link aggregation and its ports)."""
     for key in keys:
-        if key and key in places:
+        if key and places.get(key) is not None:
             return index['ports'][places[key]]
     return None
 
@@ -895,13 +1002,15 @@ def _neighbors(hosts):
 
 
 def _match_neighbor(n, chassis, by_name, by_ip):
-    """Hostid of the Zabbix host of a neighbor: by chassis ID, then host name / visible name, then management IP."""
-    hid = chassis.get((n.get('chassis_id') or '').lower())
-    if not hid and n.get('sysname'):
-        hid = by_name.get(n['sysname'].lower()) or by_name.get(short_name(n['sysname']))
-    if not hid and n.get('mgmt_ip'):
-        hid = by_ip.get(n['mgmt_ip'])
-    return hid
+    """Hostid of the Zabbix host of a neighbor, None: none. By chassis ID (chassis: {chassis ID: [hostid, ...]}),
+    then host name / visible name, then management IP. A chassis ID that several hosts have (a device in Zabbix twice,
+    cloned virtual switches) tells them apart only by the name or the address, else it is the host added last. As
+    LinkLensRepository::hostOfNeighbor()."""
+    hids = chassis.get((n.get('chassis_id') or '').lower(), [])
+    if len(hids) == 1:
+        return hids[0]
+    found = [hid for hid in (host_by_name(n.get('sysname'), by_name), by_ip.get(n.get('mgmt_ip'))) if hid]
+    return next(iter([hid for hid in found if hid in hids] if hids else found), max(hids, key=int, default=None))
 
 
 def ext_node_id(n):
@@ -1366,7 +1475,7 @@ def find_endpoints(api, hosts, q):
 def _address_rows(api, hosts, hits, arp, out):
     """The rows of the addresses found (hits of _listing_ports()) in out['results'], by IP address
     (EndpointFinder::addressRows())."""
-    ports = {hid: {int(p['ifindex']): p for p in hosts[hid]['ports']}
+    ports = {hid: {int(p['ifindex']): p for p in with_member_neighbors(hosts[hid]['ports'])}
              for hid in {h for places in hits.values() for h, _, _ in places}}
     ip_hosts = _hosts_of_addresses(api, sorted({arp[m] for m in hits if arp.get(m)}))
     for mac, places in hits.items():
@@ -1375,6 +1484,16 @@ def _address_rows(api, hosts, hits, arp, out):
         row.update(_places_row(mac, places, ports, hosts))
         out['results'].append(row)
     out['results'].sort(key=lambda r: (r['ip'] == '', ip_num(r['ip']) or 0, r['mac']))
+
+
+def with_member_neighbors(ports):
+    """The ports, a link aggregation with the neighbors of its ports too: a switch learns the addresses on the link
+    aggregation, LLDP / CDP runs on its ports. As EndpointFinder::withMemberNeighbors()."""
+    members = {}
+    for p in ports:
+        if p.get('lag') and p.get('nbrs'):
+            members.setdefault(p['lag'], []).extend(p['nbrs'])
+    return [dict(p, nbrs=(p.get('nbrs') or []) + members[p['name']]) if p.get('name') in members else p for p in ports]
 
 
 def _neighbor_rows(api, hosts, search, out):
@@ -1715,7 +1834,9 @@ def _l3_add_subnet(subnet, nodes, out_nodes, out_links):
 
 
 def mac_hex(s):
-    """A MAC address (any separators) as 12 lowercase hex digits, '' when it is not one."""
+    """A MAC address (any separators) as 12 lowercase hex digits, '' when it is not one (192.168.100.200 is none)."""
+    if re.fullmatch(r'[0-9]+(\.[0-9]+){3}', str(s or '')):
+        return ''
     h = re.sub(r'[^0-9a-f]', '', str(s or '').lower())
     return h if len(h) == 12 else ''
 
@@ -1964,14 +2085,23 @@ def csv_guard(v):
 # --------------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------------
+def groupids_with_subgroups(api, groups):
+    """The IDs of the host groups found (rows of hostgroup.get: groupid, name) and of their subgroups."""
+    subgroups = api.call('hostgroup.get', {'output': ['groupid'], 'search': {'name': [g['name'] + '/' for g in groups]},
+                                           'startSearch': True, 'searchByAny': True}) if groups else []
+    return list(dict.fromkeys(g['groupid'] for g in groups + subgroups))
+
+
 def resolve_scope(api, groups, hosts):
+    """(groupids, hostids) of the names given; a host group with its subgroups ("Network" with "Network/Tokyo"), as
+    LinkLensRepository::scope()."""
     gids, hids = [], []
     if groups:
         res = api.call('hostgroup.get', {'output': ['groupid', 'name'], 'filter': {'name': groups}})
         missing = set(groups) - {g['name'] for g in res}
         if missing:
             raise SystemExit('host group not found: %s' % ', '.join(sorted(missing)))
-        gids = [g['groupid'] for g in res]
+        gids = groupids_with_subgroups(api, res)
     if hosts:
         res = api.call('host.get', {'output': ['hostid', 'host'], 'filter': {'host': hosts}})
         missing = set(hosts) - {h['host'] for h in res}
@@ -2239,6 +2369,20 @@ def host_address(s):
     Discovery::hostAddress()."""
     n = ip_num(s)
     return n is not None and (n >> 24) not in (0, 127) and (n >> 24) < 224 and (n >> 16) != 0xA9FE
+
+
+def ip_key(ip):
+    """What an IP address is compared by: an IPv6 address in its short form ("2001:db8:0:0:0:0:0:1" is
+    "2001:db8::1"); '' for one that names no device: not an address, loopback, link-local, multicast, ...
+    (host_address()). As LinkLensRepository::ipKey()."""
+    ip = str(ip or '')
+    if ':' not in ip:
+        return ip if host_address(ip) else ''
+    try:
+        short = socket.inet_ntop(socket.AF_INET6, socket.inet_pton(socket.AF_INET6, ip))
+    except (OSError, ValueError):
+        return ''
+    return '' if re.match(r'(::1?$|fe[89ab]|ff)', short) else short
 
 
 def is_candidate(n):

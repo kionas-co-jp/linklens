@@ -31,6 +31,7 @@ import simnet as net  # noqa: E402
 DATA = os.environ.get('DEMO_DATA', '/data')
 READY = os.path.join(DATA, 'ready')
 PIDFILE = os.path.join(DATA, 'demo.pid')
+FAULTS_DONE = os.path.join(DATA, 'faults-done')  # the fault cables were unplugged once: not again at a restart
 HTTP_PORT = os.environ.get('LINKLENS_HTTP_PORT', '8080')
 
 # the Zabbix of the demo and its data volume (the repository is mounted read-only)
@@ -72,6 +73,32 @@ class Simulator:
         self.start()
 
 
+def mark_faults_done():
+    open(FAULTS_DONE, 'w').close()
+
+
+def forget_faults():
+    if os.path.exists(FAULTS_DONE):
+        os.remove(FAULTS_DONE)
+
+
+def unplug_faults(api, sim, rows):
+    """Unplugs the fault cables, once: after "reset --all" they stay plugged in when the container restarts."""
+    ops = net.read_state()
+    if net.has_faults(ops):
+        mark_faults_done()
+    if os.path.exists(FAULTS_DONE) or not net.collection_complete(rows):
+        return
+    # link down triggers fire on an up -> down change: unplug the cables only after the first values
+    faults = net.mock_faults()
+    net.write_state(faults + ops)
+    net.generate()
+    sim.restart()
+    net.check_now(api)
+    mark_faults_done()
+    print('       cables unplugged: %s' % ', '.join('%s %s' % (o[1], o[2]) for o in faults))
+
+
 def cmd_run(args):
     sim, reload = Simulator(), []
     for p in (READY, PIDFILE):
@@ -96,6 +123,7 @@ def cmd_run(args):
     except SystemExit as e:  # cable changes of an older network definition
         print('the saved cable changes no longer match the network (%s): cleared' % e)
         net.write_state([])
+        forget_faults()
     devs = net.generate()
     sim.start()
     print('[1/4] simulated switches: %s (+ router rt01)' % ', '.join(devs))
@@ -110,23 +138,17 @@ def cmd_run(args):
     print('       hosts created: %s' % (', '.join(created) or 'none (all exist already)'))
     if disable_zabbix_server_host(api):
         print('       host "Zabbix server" disabled (the demo has no Zabbix agent, so its problem would only be noise)')
-    if created and net.read_state():  # faults must start from ports Zabbix has seen up
-        net.write_state([])
-        net.generate()
-        sim.restart()
+    if created:  # faults must start from ports Zabbix has seen up
+        forget_faults()
+        if net.read_state():
+            net.write_state([])
+            net.generate()
+            sim.restart()
     net.ensure_token(api)
     print('[4/4] waiting for the first SNMP walks and port discovery (1-3 min)')
     rows = net.wait_collection(api, 900)
     net.print_state(rows)
-    ops = net.read_state()
-    if not net.has_faults(ops) and net.collection_complete(rows):
-        # link down triggers fire on an up -> down change: unplug the cables only after the first values
-        faults = net.mock_faults()
-        net.write_state(faults + ops)
-        net.generate()
-        sim.restart()
-        net.check_now(api)
-        print('       cables unplugged: %s' % ', '.join('%s %s' % (o[1], o[2]) for o in faults))
+    unplug_faults(api, sim, rows)
     open(READY, 'w').close()
     print('\nReady: http://localhost:%s/  (Admin / zabbix)  ->  Monitoring > Port map' % HTTP_PORT)
 
@@ -200,6 +222,7 @@ def cmd_undo(args):
 def cmd_reset(args):
     if args.all:
         apply([], 'all cables plugged back in')
+        mark_faults_done()
     else:
         apply([o for o in net.read_state() if o[3:4] == ['fault']],
               'cable changes undone (the fault cables stay unplugged)')

@@ -97,8 +97,11 @@ class MacTables {
 		unset($host);
 	}
 
-	/** A MAC address (any separators) as 12 lowercase hex digits, '' when it is not one. */
+	/** A MAC address (any separators) as 12 lowercase hex digits, '' when it is not one (192.168.100.200 is none). */
 	public static function macHex($s): string {
+		if (preg_match('/^\d+(\.\d+){3}$/D', (string) $s)) {
+			return '';
+		}
 		$h = preg_replace('/[^0-9a-f]/', '', strtolower((string) $s));
 
 		return strlen($h) === 12 ? $h : '';

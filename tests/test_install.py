@@ -301,6 +301,18 @@ def test_docker_mounts():
         assert 'ERROR: ' in out and '"%s"' % next(v for v in have if v.split(':')[1] == target) in out, out
 
 
+def test_web_containers():
+    """The containers with a Zabbix frontend: the web service (scheduled reports) has none."""
+    src = open(os.path.join(ROOT, 'install.sh'), encoding='utf-8').read()
+    function = re.search(r'^web_containers\(\) \{.*?^\}', src, re.S | re.M).group(0)
+    names = ('web zabbix/zabbix-web-nginx-pgsql:7.0-alpine-latest',
+             'reports zabbix/zabbix-web-service:alpine-7.0-latest',
+             'server zabbix/zabbix-server-pgsql:7.0-alpine-latest', 'own registry.local/zabbix-web-apache-mysql:8.0')
+    docker = "docker() { printf '%s\\n' " + ' '.join("'%s'" % n for n in names) + '; }\n'
+    res = subprocess.run(['sh', '-c', docker + function + '\nweb_containers'], capture_output=True, text=True)
+    assert res.stdout.split() == ['web', 'own'], (res.stdout, res.stderr)
+
+
 def test_path_refused():
     """--layout-dir / --host-dir: a path with a character that a Compose file (a variable with "$"), the YAML, sed
     or manifest.json would take for something else is refused before anything is done."""
@@ -327,6 +339,7 @@ if __name__ == '__main__':
     test_macro_refused()
     test_package_file()
     test_docker_mounts()
+    test_web_containers()
     test_path_refused()
     test_former_defaults_are_former()
     print('INSTALL TESTS PASSED')

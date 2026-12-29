@@ -610,12 +610,24 @@ class LinkLensViews {
 		]));
 	}
 
+	/** What the column "Status" shows of a port: up / down / admin-down / unknown. As portState() of linklens_util.js. */
+	public static function portState(array $p): string {
+		if (($p['admin'] ?? null) == 2) {
+			return 'admin-down';
+		}
+		if (($p['oper'] ?? null) == 1) {
+			return 'up';
+		}
+
+		return in_array((int) ($p['oper'] ?? 0), [2, 6, 7], true) ? 'down' : 'unknown';
+	}
+
 	/** The value of a row that the column $key sorts by. */
 	public static function sortValue(array $r, string $key) {
 		$n = $r['nbr'] ?? [];
 		switch ($key) {
 			case 'oper':
-				return self::status($r['oper']);
+				return self::portState($r);
 			case 'tagged_vlans':
 				return self::vlanList($r['tagged_vlans']);
 			case 'nbr_sysname':

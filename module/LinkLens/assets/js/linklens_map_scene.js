@@ -218,9 +218,15 @@ window.LinkLensMapScene = {create: function (viewer) {
 		}));
 	}
 
+	// width of a device; NODE_TEXT: of it, the room that is not for its name and address (icon, right margin)
+	const NODE_TEXT = 60;
 	function nodeW(n) {
-		return Math.max(118, Math.min(220, Math.max(textW(trunc(n.label, 22), 12.5), textW(n.sub, 10)) + 62));
+		return Math.max(118, Math.min(220, Math.max(textW(trunc(n.label, 22), 12.5), textW(n.sub, 10)) + NODE_TEXT + 2));
 	}
+
+	// the title of an area as it is drawn (with a link: marked), the width of its tag
+	const areaTitle = (a) => (a.title || tr('Area')) + (a.goto || a.url ? ' ↗' : '');
+	const areaTitleW = (a) => Math.max(60, textW(areaTitle(a), 12) + 28);
 
 	// size of a note on the map (w, h); bw, bh: its natural size (from the text), drawn scaled by k (note.scale)
 	function noteSize(n) {
@@ -244,6 +250,9 @@ window.LinkLensMapScene = {create: function (viewer) {
 		return out.slice(0, NOTE_LINES_MAX);
 	}
 
+	// where a curve is looked at for the bounding box (0..1 of its length)
+	const LINE_SPOTS = [0.2, 0.35, 0.5, 0.65, 0.8];
+
 	// bounding box of everything drawn (world coordinates), null when empty
 	function bbox(W) {
 		let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
@@ -256,7 +265,13 @@ window.LinkLensMapScene = {create: function (viewer) {
 			add(n.x - w / 2, n.y - NODE_H / 2 - 12, n.x + w / 2, n.y + NODE_H / 2);
 		});
 		const own = st.mode !== 'l3';  // areas, notes, background: of the physical view
-		if (own) st.layout.areas.forEach((a) => add(a.x, a.y - 16, a.x + a.w, a.y + a.h));
+		// the lines: bent ones, and those beside each other, reach out of the devices
+		W.links.forEach((l) => {
+			if (l.skip) return;
+			const g = lineGeom(W.nodes[l.a], W.nodes[l.b], l);
+			(g.points || LINE_SPOTS.map(g.at)).forEach((p) => add(p.x, p.y, p.x, p.y));
+		});
+		if (own) st.layout.areas.forEach((a) => add(a.x, a.y - 16, a.x + Math.max(a.w, 18 + areaTitleW(a)), a.y + a.h));
 		if (own) st.layout.notes.forEach((n) => { const s = noteSize(n); add(n.x, n.y, n.x + s.w, n.y + s.h); });
 		const B = own && st.layout.background;
 		if (B) add(B.x, B.y, B.x + B.w, B.y + B.h);
@@ -314,6 +329,6 @@ window.LinkLensMapScene = {create: function (viewer) {
 		});
 	}
 
-	return {problemListOf, severity, inkOn, bindings, ensureBound, world, isRouting, nodeW, noteSize, bbox,
+	return {problemListOf, severity, inkOn, bindings, ensureBound, world, isRouting, NODE_TEXT, nodeW, areaTitle, areaTitleW, noteSize, bbox,
 		isElbow, lineGeom, placeLabels};
 }};

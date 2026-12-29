@@ -25,7 +25,7 @@ window.LinkLensDemoServer = (function () {
 		const n = ipNum(ip);
 		return n !== null && numIp(n) === ip && ![0, 127].includes(n >>> 24) && n >>> 24 < 224 && n >>> 16 !== 0xa9fe;
 	};
-	const macHex = (s) => { const h = String(s == null ? '' : s).toLowerCase().replace(/[^0-9a-f]/g, ''); return h.length === 12 ? h : ''; };
+	const macHex = (s) => { const h = String(s == null || /^\d+(\.\d+){3}$/.test(s) ? '' : s).toLowerCase().replace(/[^0-9a-f]/g, ''); return h.length === 12 ? h : ''; };
 
 	// what a search text is: ['ip', address], ['ipprefix', '10.1.'], ['mac', 4 to 12 hex digits] or ['name', text]
 	// (EndpointFinder::classify())
@@ -47,6 +47,12 @@ window.LinkLensDemoServer = (function () {
 
 	// the port has a neighbor other than the device with the address itself (EndpointFinder::throughNeighbor())
 	const throughNeighbor = (p, mac) => (p.nbrs || []).some((n) => macHex(n.chassis_id) !== mac && macHex(n.port_id) !== mac);
+
+	// the ports of a host, a link aggregation with the neighbors of its ports too (EndpointFinder::withMemberNeighbors())
+	const withMemberNeighbors = (ports) => ports.map((p) => {
+		const nbrs = ports.filter((m) => m.lag && m.lag === p.name).flatMap((m) => m.nbrs || []);
+		return nbrs.length ? Object.assign({}, p, {nbrs: (p.nbrs || []).concat(nbrs)}) : p;
+	});
 
 	// an LLDP / CDP neighbor matches a search: management address (or its start), chassis ID / port ID as a MAC address
 	// (or a part of one), a part of its system name (case ignored) or the address of a Zabbix host with that name
@@ -251,7 +257,7 @@ window.LinkLensDemoServer = (function () {
 				out.tables = tables.length;
 				const hits = new Map();
 				if (wanted === null || wanted.size) {
-					tables.forEach((h) => h.ports.filter((p) => p.fdb).sort((a, b) => a.ifindex - b.ifindex).forEach((p) => {
+					tables.forEach((h) => withMemberNeighbors(h.ports).filter((p) => p.fdb).sort((a, b) => a.ifindex - b.ifindex).forEach((p) => {
 						(p.fdb.macs || []).forEach((mac) => {
 							if (wanted !== null ? !wanted.has(mac) : !macHasPart(mac, value)) return;
 							if (!hits.has(mac) && hits.size >= 100) { out.truncated = true; return; }

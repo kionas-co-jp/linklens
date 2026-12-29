@@ -6,7 +6,8 @@
  * (the demo page has no server). Both have the same functions:
  *   list()                                 the layouts: [{name, updated, updated_by(, owner, can_edit)}]
  *   load(name, scope)                      a layout, as the user may see it on the map of the hosts scope
- *   save(name, layout, base, force, seen)  base: "updated" of the version loaded, force: save over a later one, seen:
+ *   save(name, layout, base, force, seen)  base: "updated" of the version loaded (0: a new layout), force: save over
+ *                                          another version (else an error with the code "conflict"), seen:
  *                                          the ids of the entries the page was sent of that version (null: of none).
  *                                          Answers {name, updated, updated_by} and, from the server, skipped (the ids
  *                                          of the entries sent that were not saved as sent: {key: [id, ...]})
@@ -29,7 +30,13 @@ window.LinkLensMapEditStorage = {create: function (editor) {
 			if (j.error) throw Object.assign(new Error((j.error.messages || [j.error.title || 'error']).join(' / ')), j.error);
 			return j;
 		}
-		const get = async (params) => json(await fetch(H.zbxUrl('linklens.layout.get', params), {credentials: 'same-origin'}));
+		// posted when the URL would be too long for the web server (hundreds of hosts), as request() of linklens.js
+		const URL_MAX = 4000;
+		async function get(params) {
+			const action = 'linklens.layout.get', url = H.zbxUrl(action, params), opts = {credentials: 'same-origin'};
+			return json(await (url.length <= URL_MAX ? fetch(url, opts) : fetch(H.zbxUrl(action),
+				Object.assign(opts, {method: 'POST', body: new URLSearchParams(url.slice(url.indexOf('?') + 1))}))));
+		}
 		async function post(action, fields) {
 			const fd = new FormData();
 			for (const k in fields) fd.append(k, fields[k]);
@@ -62,7 +69,7 @@ window.LinkLensMapEditStorage = {create: function (editor) {
 			load: async (name) => all()[name] || null,
 			save: async (name, layout, base, force) => {
 				const o = all();
-				if (o[name] && !force && base && o[name].updated !== base) {
+				if (o[name] && !force && o[name].updated !== base) {
 					throw Object.assign(new Error('conflict'), {code: 'conflict', updated_by: o[name].updated_by});
 				}
 				const updated = Math.floor(Date.now() / 1000);

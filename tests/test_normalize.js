@@ -390,12 +390,13 @@ assert.deepStrictEqual(shownOf(['Lobby-AP', 'Local Area Connection - eth0', 'lob
     ['Lobby-AP', 'Local Area Connection - eth0', 'Nurse-station', 'Tuesday', 'Vl-x', 'lobby']);
 
 // the "Link down" trigger: a port that was not down goes to down, notPresent or lowerLayerDown; closed when the port is
-// no longer in one of the three, or was shut down
+// no longer in one of the three, or was shut down. Only a value that has just come in raises it: after "no shutdown" of
+// a port without a cable, the value before may be the "up" of the time before the shutdown
 const linkDown = tpl.match(/- uuid: [0-9a-f]+\n\s+expression: '([^\n]+)'\n\s+recovery_mode: RECOVERY_EXPRESSION\n\s+recovery_expression: '?([^\n]+?)'?\n\s+name: 'Port \{#IFNAME\}: Link down'/);
 const OPER = 'last(/LinkLens LLDP by SNMP/linklens.if.oper[{#IFINDEX}]';
 const ADMIN = 'last(/LinkLens LLDP by SNMP/linklens.if.admin[{#IFINDEX}])';
 assert.strictEqual(linkDown[1].replace(/''/g, "'"), '{$LINKLENS.LINKDOWN.ENABLED:"{#IFNAME}"}=1 and in(' + OPER + '),2,6,7)=1 and '
-    + ADMIN + '=1 and in(' + OPER + ',#2),2,6,7)=0');
+    + ADMIN + '=1 and in(' + OPER + ',#2),2,6,7)=0 and count(/LinkLens LLDP by SNMP/linklens.if.oper[{#IFINDEX}],5s)>0');
 assert.strictEqual(linkDown[2].replace(/''/g, "'"), 'in(' + OPER + '),2,6,7)=0 or ' + ADMIN + '<>1 or {$LINKLENS.LINKDOWN.ENABLED:"{#IFNAME}"}=0');
 
 // Buffalo BS series (BS-MS2008P): ifName is the name set on the port ("Port N" until changed), the SFP+ port is
@@ -525,5 +526,18 @@ const ownOf = (name) => JSON.parse(fn(ifRows(1).concat([`.1.3.6.1.2.1.1.5.0 = ST
     `.1.0.8802.1.1.2.1.3.1.0 = INTEGER: 7`, `.1.0.8802.1.1.2.1.3.2.0 = STRING: "${name}"`]).join('\n'))).local;
 assert.deepStrictEqual([ownOf('core-sw').sysname, ownOf('core-sw').chassis_id], ['core-sw', 'core-sw']);
 assert.deepStrictEqual([ownOf('n'.repeat(3000)).sysname.length, ownOf('c'.repeat(3000)).chassis_id.length], [255, 255]);
+
+// the item "Neighbor" holds 255 characters: a longer label is cut to them, and a change after the cut still changes it
+const manyNbrs = (last) => portsOf(ifRows(1).concat(...Array.from({length: 20}, (_, i) => [
+    REM + `9.0.1.${i + 1} = STRING: "${i === 19 ? last : 'access-switch-' + (10 + i)}"`,
+    REM + `7.0.1.${i + 1} = STRING: "GigabitEthernet1/0/${i + 1}"`]))).Gi1.nbr_label;
+assert.deepStrictEqual([manyNbrs('z-old').length, manyNbrs('z-old').slice(0, 14)], [255, 'access-switch-']);
+assert.ok(manyNbrs('z-old') === manyNbrs('z-old') && manyNbrs('z-old') !== manyNbrs('z-new'));
+// a port without a dot1qPvid: the one VLAN it sends untagged is its PVID; without an untagged VLAN there is none
+const NO_PVID = ['.1.3.6.1.2.1.17.1.4.1.2.1 = INTEGER: 1', '.1.3.6.1.2.1.17.1.4.1.2.2 = INTEGER: 2',
+    '.1.3.6.1.2.1.17.7.1.4.3.1.2.20 = Hex-STRING: C0 ', '.1.3.6.1.2.1.17.7.1.4.3.1.4.20 = Hex-STRING: 80 '];
+const noPvid = portsOf(ifRows(1).concat(ifRows(2), NO_PVID));
+assert.deepStrictEqual([noPvid.Gi1.pvid, noPvid.Gi1.tagged_vlans, noPvid.Gi2.pvid, noPvid.Gi2.tagged_vlans],
+    [20, '', null, '20']);
 
 console.error('ALL ASSERTIONS PASSED');

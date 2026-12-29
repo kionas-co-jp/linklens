@@ -145,12 +145,13 @@ MAP_SCOPES = [
 REQUESTED = ['a', 'b', 'a', 5, None] + ['10.0.0.%d' % i for i in range(105)]
 
 
-def graph_port(ifindex, name, descr='', nbr=None):
-    """A port of a host of GRAPHS; nbr: (hostid, port ID, port description) of its LLDP neighbor."""
+def graph_port(ifindex, name, descr='', nbr=None, mac='', show=1, subtype=5):
+    """A port of a host of GRAPHS; nbr: (hostid, port ID, port description) of its LLDP neighbor, subtype: of the port
+    ID."""
     nbrs = [{'hostid': nbr[0], 'node': 'h:' + nbr[0], 'host_name': 'sw' + nbr[0], 'host_tech': 'sw' + nbr[0],
-             'port_id': nbr[1], 'port_desc': nbr[2], 'port_subtype': 5}] if nbr else []
-    return {'ifindex': ifindex, 'name': name, 'descr': descr or name, 'mac': '', 'oper': 1, 'speed': 1e10, 'nbrs': nbrs,
-            'in_bps': None, 'out_bps': None, 'util_in': None, 'util_out': None, 'problem': None}
+             'port_id': nbr[1], 'port_desc': nbr[2], 'port_subtype': subtype}] if nbr else []
+    return {'ifindex': ifindex, 'name': name, 'descr': descr or name, 'mac': mac, 'show': show, 'oper': 1, 'speed': 1e10,
+            'nbrs': nbrs, 'in_bps': None, 'out_bps': None, 'util_in': None, 'util_out': None, 'problem': None}
 
 
 # the links of the map between two hosts (sw1, sw2), one per cable: (what, ports of sw1, ports of sw2, the ends of the
@@ -177,7 +178,75 @@ GRAPHS = [
      [graph_port(1, 'Gi1/0/1', nbr=('2', 'slot 7', 'uplink'))],
      [graph_port(7, 'eth7', 'uplink')],
      [('Gi1/0/1', 'eth7')]),
+    ('one MAC address on every port, announced as port ID: the port description',
+     [graph_port(1, 'Gi1', nbr=('2', '00:11:22:33:44:55', 'eth3'))],
+     [graph_port(2, 'eth2', mac='00:11:22:33:44:55'), graph_port(3, 'eth3', mac='00:11:22:33:44:55')],
+     [('Gi1', 'eth3')]),
+    ('one MAC address on every port and no description: the port that sees us',
+     [graph_port(1, 'Gi1', nbr=('2', '00:11:22:33:44:55', ''))],
+     [graph_port(2, 'eth2', mac='00:11:22:33:44:55'),
+      graph_port(3, 'eth3', nbr=('1', 'Gi1', ''), mac='00:11:22:33:44:55')],
+     [('Gi1', 'eth3')]),
+    ('one MAC address on every port, seen from one end only: no port is named',
+     [graph_port(1, 'Gi1', nbr=('2', '00:11:22:33:44:55', ''))],
+     [graph_port(2, 'eth2', mac='00:11:22:33:44:55'), graph_port(3, 'eth3', mac='00:11:22:33:44:55')],
+     [('Gi1', '00:11:22:33:44:55')]),
+    ('the MAC address of a port and of the VLAN interfaces that are not shown: the port',
+     [graph_port(1, 'Gi1', nbr=('2', '00:11:22:33:44:55', ''))],
+     [graph_port(2, 'vlan2', mac='00:11:22:33:44:55', show=0), graph_port(3, 'eth3', mac='00:11:22:33:44:55')],
+     [('Gi1', 'eth3')]),
+    ('a name of one port that is the description of another before it: the name',
+     [graph_port(1, 'Gi1', nbr=('2', 'eth3', ''))],
+     [graph_port(2, 'eth2', 'eth3'), graph_port(3, 'eth3')],
+     [('Gi1', 'eth3')]),
+    ('a port ID that is our ifIndex, in what the other end sees',
+     [graph_port(515, 'ge-0/0/1', nbr=('2', 'slot 3', ''))],
+     [graph_port(2, 'eth2'), graph_port(3, 'eth3', nbr=('1', '515', ''), subtype=7)],
+     [('ge-0/0/1', 'eth3')]),
 ]
+# the Zabbix host of a neighbor: (neighbor, {chassis ID: hostids}, {name: hostid}, {address: hostid}, hostid)
+NBR_HOSTS = [
+    ({'chassis_id': 'AA', 'sysname': 'sw2', 'mgmt_ip': '10.0.0.3'}, {'aa': ['1']}, {'sw2': '2'}, {'10.0.0.3': '3'}, '1'),
+    ({'chassis_id': 'AA', 'sysname': 'sw2.lan', 'mgmt_ip': ''}, {'aa': ['1', '2', '3']}, {'.sw2': '2'}, {}, '2'),
+    ({'chassis_id': 'AA', 'sysname': 'x', 'mgmt_ip': '10.0.0.1'}, {'aa': ['1', '2']}, {'x': '9'}, {'10.0.0.1': '1'}, '1'),
+    ({'chassis_id': 'AA', 'sysname': 'x', 'mgmt_ip': ''}, {'aa': ['1', '2']}, {'x': '9'}, {}, '2'),
+    ({'chassis_id': 'AA'}, {'aa': ['10', '9']}, {}, {}, '10'),
+    ({'chassis_id': 'bb', 'sysname': 'SW2', 'mgmt_ip': '10.0.0.3'}, {}, {'sw2': '2'}, {'10.0.0.3': '3'}, '2'),
+    ({'chassis_id': 'bb', 'sysname': '', 'mgmt_ip': '10.0.0.3'}, {}, {'sw2': '2'}, {'10.0.0.3': '3'}, '3'),
+    ({'chassis_id': 'bb', 'sysname': 'sw2.osaka', 'mgmt_ip': '10.0.0.3'}, {}, {'sw2.tokyo': '2', 'sw2.': '2'},
+     {'10.0.0.3': '3'}, '3'),
+    ({'chassis_id': 'bb'}, {}, {}, {}, None)]
+# the host of a neighbor by its name: (name announced, hosts as (hostid, host name, visible name), hostid)
+TOKYO, OSAKA = ('1', 'sw01.tokyo', 'sw01.tokyo'), ('2', 'sw01.osaka', 'sw01.osaka')
+NAME_HOSTS = [
+    ('sw01.osaka', [TOKYO], None), ('sw01.osaka', [TOKYO, OSAKA], '2'), ('SW01.Tokyo.', [OSAKA, TOKYO], '1'),
+    ('sw01', [TOKYO], '1'), ('sw01.', [TOKYO], '1'),
+    ('sw01', [TOKYO, OSAKA], None),                                         # can be any of them
+    ('sw01', [TOKYO, OSAKA, ('3', 'sw01.nagoya', 'x')], None),
+    ('sw01', [TOKYO, OSAKA, ('3', 'sw01', 'sw01')], '3'),
+    ('sw01', [('1', 'sw01.tokyo', 'a'), ('2', 'b', 'SW01.tokyo')], '1'),    # one device in Zabbix twice
+    ('sw01.osaka', [('10', 'sw01', 'sw01'), ('9', 'SW01', 'Core')], '9'),   # the host tells no domain part
+    ('sw01.osaka', [('1', 'sw01.tokyo', 'sw01')], None),                    # another name of the host does
+    ('sw01.tokyo', [('1', 'sw01.tokyo', 'sw01')], '1'), ('sw01', [('1', 'sw01.tokyo', 'sw01')], '1'),
+    ('sw01.tokyo.lan', [TOKYO, OSAKA], '1'),                                # one is the start of the other
+    ('sw01.tokyo', [('1', 'sw01.tokyo.lan', 'x'), ('2', 'sw01.osaka.lan', 'y')], '1'),
+    ('sw01.tokyo', [('1', 'sw01.tokyo.a', 'x'), ('2', 'sw01.tokyo.b', 'y')], None),
+    ('sw01.osaka.lan', [('1', 'sw01.tokyo.lan', 'x')], None), ('sw01.tok', [TOKYO], None),
+    ('sw01.tokyo(FOC1234ABCD)', [TOKYO, OSAKA], '1'), ('sw01(FOC1234ABCD)', [TOKYO], '1'),
+    ('sw01(a)', [('1', 'sw01', 'sw01'), ('2', 'sw01(a)', 'x')], '2'),
+    ('10.0.0.1', [('1', '10.0.0.2', 'x')], None), ('10.0.0.1', [('1', '10.0.0.1', 'x')], '1'),
+    ('123', [('1', '123.lan', 'x')], '1'), ('', [TOKYO], None), ('.', [TOKYO], None), (None, [TOKYO], None)]
+# what an address is compared by
+IP_KEYS = [('10.0.0.1', '10.0.0.1'), ('127.0.0.1', ''), ('169.254.1.1', ''), ('0.0.0.0', ''), ('224.0.0.1', ''),
+           ('2001:DB8:0:0:0:0:0:1', '2001:db8::1'), ('2001:db8::1', '2001:db8::1'), ('::1', ''), ('::', ''),
+           ('fe80::1', ''), ('FF02::1', ''), ('sw1', ''), ('a:b', ''), ('', '')]
+# a link aggregation has the neighbors of its ports: (ports, neighbors of each)
+LAG_PORTS = [{'name': 'Po1', 'nbrs': []}, {'name': 'Gi1', 'lag': 'Po1', 'nbrs': [{'sysname': 'a'}]},
+             {'name': 'Gi2', 'lag': 'Po1', 'nbrs': [{'sysname': 'b'}]}, {'name': 'Gi3', 'nbrs': [{'sysname': 'c'}]},
+             {'name': 'Po2', 'nbrs': []}, {'name': 'Gi4', 'lag': 'Po2', 'nbrs': []}]
+LAG_NBRS = [['a', 'b'], ['a'], ['b'], ['c'], [], []]
+MAC_HEXES = [('00:11:22:33:44:55', '001122334455'), ('0011.2233.4455', '001122334455'), ('192.168.100.200', ''),
+             ('10.0.0.1', ''), ('eth0', '')]
 
 
 def graph_hosts(case, order):
@@ -247,6 +316,15 @@ async def main():
             got = link_ends(pm.LinkLensRepository(api)._build_graph(out_hosts)[1].values())
             assert got == sorted(case[3]), (case[0], list(out_hosts), got)
 
+        # the Zabbix host of a neighbor, the neighbors of a link aggregation (also of the PHP module below)
+        assert [pm._match_neighbor(*c[:4]) for c in NBR_HOSTS] == [c[4] for c in NBR_HOSTS]
+        assert [pm.host_by_name(s, pm.index_host_names([dict(zip(('hostid', 'host', 'name'), h)) for h in hs]))
+                for s, hs, _ in NAME_HOSTS] == [w for _, _, w in NAME_HOSTS]
+        assert [pm.ip_key(ip) for ip, _ in IP_KEYS] == [k for _, k in IP_KEYS]
+        assert [pm.mac_hex(m) for m, _ in MAC_HEXES] == [h for _, h in MAC_HEXES]
+        assert [[n['sysname'] for n in p['nbrs']] for p in pm.with_member_neighbors(LAG_PORTS)] == LAG_NBRS
+        assert sorted(['SW10', 'sw2', 'Sw1'], key=pm.nat_key_nocase) == ['Sw1', 'sw2', 'SW10']
+
         # where a device is connected
         found = nbrs = 0
         for q in QUERIES:
@@ -272,7 +350,10 @@ async def main():
                          'mismatches': MISMATCHES, 'poes': POES, 'vendors': VENDOR_MACS, 'tables': TABLES,
                          'map_scopes': [[{h: {'name': h} for h, _ in rows}, {h: {'rows_all': n} for h, n in rows}, limit]
                                         for rows, limit, _ in MAP_SCOPES], 'requested': [REQUESTED],
-                         'graphs': [list(out_hosts.values()) for _, out_hosts in graphs]})
+                         'graphs': [list(out_hosts.values()) for _, out_hosts in graphs],
+                         'nbr_hosts': [c[:4] for c in NBR_HOSTS],
+                         'name_hosts': [c[:2] for c in NAME_HOSTS], 'ip_keys': [ip for ip, _ in IP_KEYS],
+                         'mac_hexes': [m for m, _ in MAC_HEXES], 'lag_ports': LAG_PORTS})
         if res is not None:
             assert res['tables'] == norm([pm.clean_table(t) for t in TABLES]), (res['tables'], [
                 pm.clean_table(t) for t in TABLES])
@@ -281,6 +362,12 @@ async def main():
             assert res['requested'] == [[texts[:100], len(texts) - 100]], res['requested']
             for (case, out_hosts), links in zip(graphs, res['graphs']):
                 assert link_ends(links) == sorted(case[3]), ('PHP', case[0], list(out_hosts), link_ends(links))
+            assert res['nbr_hosts'] == [c[4] for c in NBR_HOSTS], res['nbr_hosts']
+            assert res['name_hosts'] == [c[2] for c in NAME_HOSTS], res['name_hosts']
+            assert res['ip_keys'] == [k for _, k in IP_KEYS], res['ip_keys']
+            assert res['mac_hexes'] == [h for _, h in MAC_HEXES], res['mac_hexes']
+            assert [[n['sysname'] for n in p['nbrs']] for p in res['lag_ports']] == LAG_NBRS, res['lag_ports']
+            assert res['has_nbrs'] == [False, True, True], res['has_nbrs']
             assert res['classify'] == [list(pm.classify_query(q)) for q in TEXTS], res['classify']
             assert res['numbers'] == NUMBER_TEXTS, res['numbers']
             assert res['devices'] == [pm.device_fields(d) for d in DEVICES], res['devices']
